@@ -636,7 +636,9 @@ async function smGo(res) { // jump to {key, at}: switch to the file first when i
     try { if (!await switchTab(key)) return false } catch (e) { return false }
     if (doc !== docId || epoch !== openN || (activeFile || '') !== key) return false // a tab clicked meanwhile owns the editor now
   }
-  jumpPos(Math.max(0, Math.min(cm.state.doc.length, res.at)))
+  let at = Math.max(0, Math.min(cm.state.doc.length, res.at))
+  if (res.call && at > 0 && cm.state.doc.sliceString(at - 1, at) === '#') at-- // a span on a code call starts behind its hash: put the caret before it
+  jumpPos(at)
   return true
 }
 async function smClick(pi, items, x, y, sx, sy, cssW, cssH, cv) { // preview click -> editor; true when it moved
@@ -704,11 +706,12 @@ function smLineSpot(L, M, line) { // source line -> {pi, y} of its first word on
   return spot
 }
 function smScrollPv() { // editor middle -> preview middle (null: no anchor near, the caller falls back)
-  const M = smMapQuick(), L = smLinkData(M), pv = $('preview'), sc = cm.scrollDOM, doc = cm.state.doc
+  const span = spReady(), M = span ? null : smMapQuick(), L = span ? spLinkData() : smLinkData(M), pv = $('preview'), sc = cm.scrollDOM, doc = cm.state.doc // span anchors when the engine gave them, word alignment otherwise
+  const spot = l => span ? spLineSpot(L, l) : smLineSpot(L, M, l)
   const mid = sc.scrollTop + sc.clientHeight / 2, at = cm.lineBlockAtHeight(mid), line = doc.lineAt(at.from).number
   let a = null, b = null
-  for (let l = line; l >= Math.max(1, line - SM_LINK_LINES) && !a; l--) { const s = smLineSpot(L, M, l); if (s) a = { l, s } }
-  for (let l = line + 1; l <= Math.min(doc.lines, line + SM_LINK_LINES) && !b; l++) { const s = smLineSpot(L, M, l); if (s) b = { l, s } }
+  for (let l = line; l >= Math.max(1, line - SM_LINK_LINES) && !a; l--) { const s = spot(l); if (s) a = { l, s } }
+  for (let l = line + 1; l <= Math.min(doc.lines, line + SM_LINK_LINES) && !b; l++) { const s = spot(l); if (s) b = { l, s } }
   if (!a && !b) return null
   if ((!a || !b) && pvTextDone.some(d => !d)) return null // the other side may sit on a page that is still being indexed
   const pr = pv.getBoundingClientRect(), abs = s => { const box = smPageBox(pv, s.pi, pr); return box ? box.top + s.y * box.k : null }
@@ -720,7 +723,7 @@ function smScrollPv() { // editor middle -> preview middle (null: no anchor near
   return y - pv.clientHeight / 2
 }
 function smScrollEd(off, share) { // preview reading point -> editor middle (null: no anchor near, the caller falls back); share: reading column as a share of the page width
-  const M = smMapQuick(), L = smLinkData(M), pv = $('preview'), sc = cm.scrollDOM, pr = pv.getBoundingClientRect()
+  const L = spReady() ? spLinkData() : smLinkData(smMapQuick()), pv = $('preview'), sc = cm.scrollDOM, pr = pv.getBoundingClientRect()
   const mid = pv.scrollTop + pv.clientHeight / 2 + (off || 0), here = smPageAt(pv, mid, pr)
   if (!pvTextDone[here]) return null // the page under the reading point is still being indexed: the page follow retries once it is
   let a = null, b = null // nearest anchors above and below the reading point, across page breaks

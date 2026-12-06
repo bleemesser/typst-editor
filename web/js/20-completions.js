@@ -76,7 +76,7 @@ function typstComplete(ctx) {
       }
     return out.length ? { from: pos - rf[2].length - rf[1].length, filter: false, options: out.slice(0, 50) } : null
   }
-  const ct = before.match(/#cite\w*\(\s*<([^>\s]*)$/) // #cite(<: keys from all .bib (see shadowAll; vendor has no .bib view)
+  const ct = before.match(/#cite\w*\(\s*<([^>\s]*)$/) // #cite(<: keys from all .bib (see pvFilesOnce)
   if (ct) {
     if (!bibKeys.length) return null
     const q = ct[1].toLowerCase()

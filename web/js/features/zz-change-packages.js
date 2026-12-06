@@ -345,7 +345,7 @@ async function endChangeSession(discard = false, preserveView = false, mainText 
   clearTimeout(sessionStashTimer)
   packageDraft('delete', sessionStashKey(s)).catch(() => {})
   try { localStorage.removeItem(sessionStashKey(s)) } catch (e) {}
-  filesDirty = true; fileCache.clear(); shadowSig = ''; pvSentSig = ''; pvMapped = false; tabSig = ''
+  filesDirty = true; fileCache.clear(); pvSentSig = ''; pvMapped = false; tabSig = ''
   const current = docId, key = addedTab ? '' : activeFile
   if (addedTab) activeFile = ''
   if (current) {

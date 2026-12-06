@@ -227,7 +227,7 @@ async function refreshSidebar() {
     projects = pr.projects
     globalThis.syncZoteroToolbarState?.() // a background sync error changes no file version: the toolbar repaints from the link
     const folder = projects.find(p => p.id === docProject)?.documents?.find(x => x.id === docId)?.folder
-    if (folder != null && folder !== docFolder) { docFolder = folder; shadowSig = ''; queueRender() } // moved: relative paths start in the new folder
+    if (folder != null && folder !== docFolder) { docFolder = folder; pvMapped = false; queueRender() } // moved: relative paths start in the new folder
     paintSuggestionControls()
     if (id !== sideN) return
   }
@@ -769,7 +769,7 @@ function leaveDoc() { // reset sync/peers/threads/media (openTpl/openDoc/del)
   $('tabs').style.display = 'none'
   fileCache.clear(); lastMedia = ''; lastFiles = []; mediaOpen = false
   projectFontByPath.clear(); projectFontFamilies = []; pvFontMetaSig = ''
-  filesDirty = true; filesAt = 0; shadowSig = ''; lastPres = ''; lastErrToast = '' // next doc: fresh list + full shadow remap + presence
+  filesDirty = true; filesAt = 0; lastPres = ''; lastErrToast = '' // next doc: fresh list + full shadow remap + presence
   $('media').style.display = 'none'; closePop()
   cm.dispatch({ effects: setPeer.of(RangeSet.of([])) })
   $('peers').replaceChildren()

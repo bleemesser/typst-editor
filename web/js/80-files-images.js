@@ -36,7 +36,7 @@ function mediaInsert(name) { // manager chip: loader matches kind (csv is data, 
 }
 function renderMediaChips(files) {
   lastFiles = files
-  paintTabs() // tabs follow file list (only on change, see shadowAll)
+  paintTabs() // tabs follow file list (only on change, see pvFilesOnce)
   const bar = $('media'); bar.replaceChildren()
   if (openedTrashed) { bar.style.display = 'none'; return } // trash: no manager at all
   bar.style.display = mediaOpen ? '' : 'none'

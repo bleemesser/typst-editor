@@ -68,7 +68,7 @@ def test_10_hundred_page_doc_stays_usable(page):
     expect(page.locator("#cm .cm-content")).to_contain_text("Page 100")
     slots = page.locator("#preview .pvPage")
     expect(slots).to_have_count(100, timeout=BIG_TIMEOUT)
-    old = slots.first.element_handle()  # the re-render below must swap the slots (proves it landed)
+    old = page.locator("#preview").get_attribute("data-shown")  # the re-render below must bump it (proves it landed)
     widths = page.locator("#preview .pvPage canvas").evaluate_all("els => els.map(e => e.width)")
     big_n = sum(1 for w in widths if w > 16)
     assert 1 <= big_n <= 12, f"virtualization off: {big_n} of {len(widths)} pages rasterized"
@@ -80,7 +80,7 @@ def test_10_hundred_page_doc_stays_usable(page):
     page.keyboard.press("ControlOrMeta+Home")
     page.keyboard.type("Q")
     expect(page.locator("#cm .cm-content")).to_contain_text("Q= Page 1")
-    page.wait_for_function("(el) => !el.isConnected", arg=old, timeout=BIG_TIMEOUT)  # old slots detached = re-render landed
+    page.wait_for_function("(old) => document.getElementById('preview').dataset.shown !== old", arg=old, timeout=BIG_TIMEOUT)  # re-render landed
     after = page.locator("#preview").evaluate("el => el.scrollTop")
     assert abs(after - before) < 400, f"scroll lost on re-render: {before} -> {after}"
 
@@ -94,10 +94,10 @@ def test_11_image_survives_incremental_compile(page, tmp_path):
     type_source(page, '= Pic\n\n#image("t11.png", width: 80%)')
     expect(page.locator("#preview .pvPage[data-done]").first).to_be_visible(timeout=PREVIEW_TIMEOUT)
     expect(page.locator("#eBadge")).to_be_hidden()  # image resolved on the full remap
-    old = page.locator("#preview .pvPage").first.element_handle()
+    old = page.locator("#preview").get_attribute("data-shown")
     page.click("#cm .cm-content")  # one more char: same file sig, worker must keep the shadow
     page.keyboard.press("ControlOrMeta+End")
     page.keyboard.type("!")
-    page.wait_for_function("(el) => !el.isConnected", arg=old, timeout=PREVIEW_TIMEOUT)  # swap = second compile landed
+    page.wait_for_function("(old) => document.getElementById('preview').dataset.shown !== old", arg=old, timeout=PREVIEW_TIMEOUT)  # second compile landed
     page.wait_for_timeout(4_000)  # settle: a late first-compile swap must not mask the second compile's badge
     expect(page.locator("#eBadge")).to_be_hidden()  # wiped shadow would say "file not found" here

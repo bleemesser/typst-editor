@@ -85,6 +85,8 @@ def build() -> str:
     out = GLOB_MARK.sub(sub_glob, out)
     out = out.replace("@@typstyle-wasm@@", _vendor_url("typstyle-wasm"))
     out = out.replace("@@typstyle-glue@@", _vendor_url("typstyle-glue"))
+    out = out.replace("@@typst-editor-wasm@@", _vendor_url("typst-editor-wasm"))
+    out = out.replace("@@typst-editor-wasm-bg@@", _vendor_url("typst-editor-wasm-bg"))
     return I18N_MARK.sub(lambda _: _i18n_tag(), out)
 
 

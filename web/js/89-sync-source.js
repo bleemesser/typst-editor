@@ -1205,9 +1205,15 @@ function syncToPv(force) { // force: explicit navigation (outline/find), works e
   const pv = $('preview')
   if (!pv.scrollHeight || document.body.classList.contains('editonly')) return
   if (edge && !fileTab) { syncView = -1; syncMiss = false; smoothFollow(pv, edge < 0 ? 0 : pv.scrollHeight - pv.clientHeight); return } // the first or last line of the document is on screen: so is the first or last page
-  const lines = getT().split('\n'), at = syncView >= 0 ? syncView : cm.state.selection.main.head
-  const line = cm.state.doc.lineAt(Math.max(0, Math.min(cm.state.doc.length, at))).number
+  const at = syncView >= 0 ? syncView : cm.state.selection.main.head
   syncView = -1
+  if (spReady()) { spFollow(at, fileTab).then(ok => { if (!ok) syncToPvGuess(at, fileTab) }).catch(() => {}); return } // exact span first, the word alignment only when nothing printed the cursor
+  syncToPvGuess(at, fileTab)
+}
+function syncToPvGuess(at, fileTab) { // heuristic cursor follow: the word, figure or section around the cursor on paper
+  const pv = $('preview')
+  const lines = getT().split('\n')
+  const line = cm.state.doc.lineAt(Math.max(0, Math.min(cm.state.doc.length, at))).number
   const sec = pvSecAtLine(line)
   const obj = pvImgLineHit(line) || pvMathLineHit(line) // image/formula line: its own box beats any nearby text
   if (obj) { syncMiss = false; pvScrollBox(obj); return }
@@ -1216,7 +1222,7 @@ function syncToPv(force) { // force: explicit navigation (outline/find), works e
     hit = pvFigureHint(lines, line)
     if (!hit) { // blank/command line: the spot between its neighbours, else a proportional estimate
       const win0 = sec ? Math.max(0, sec.page) : 0, win1 = sec ? Math.min(pvTexts.length - 1, sec.endPage) : pvTexts.length - 1
-      let pending = false // a render is still indexing its pages: no proportional jump now, the retry in pvTextAll follows with real text
+      let pending = false // a render is still indexing its pages: no proportional jump now, the idle anchor refresh retries
       for (let k = win0; k <= win1; k++) if (!pvTextDone[k]) { pending = true; break }
       const near = pvGuessBetween(syncNearPair(lines, line))
       const guess = near || (pending ? null : (fileTab && !sec ? null : pvGuessLine(line, sec))) // a file line has no ratio on the main document
@@ -1225,7 +1231,7 @@ function syncToPv(force) { // force: explicit navigation (outline/find), works e
     }
   }
   if (!hit) { // no matching words: still show the section page, but never yank the preview out of it
-    syncMiss = true // a render still in flight gets one retry (see pvTextAll)
+    syncMiss = true // a render still in flight gets one retry (see pvMetaSoon)
     const at = pvViewPage(pv)
     if (sec && at >= 0 && (at < sec.page || at > sec.endPage)) pvGotoTarget({ page: sec.page, top: null })
     return
@@ -1243,6 +1249,7 @@ function syncToPv(force) { // force: explicit navigation (outline/find), works e
 }
 async function pvSyncDest(dest) { // internal PDF link: the editor cursor follows the same destination
   if (!syncOn || !docId || tplName || !dest) return // a link click is a click: the eye does not gate it
+  if (await spDest(dest)) return
   const items = pvTexts[dest.page] || [], slot = pvSlots[dest.page]
   if (!items.length || !slot) return
   const hPt = (+slot.dataset.w || 0) * (+slot.dataset.r || 0)

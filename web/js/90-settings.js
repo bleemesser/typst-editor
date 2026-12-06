@@ -860,6 +860,7 @@ $('preview').addEventListener('click', async e => { // preview -> editor: the wo
   const vh = (items[0] && items[0].vh) || cv.height || 1
   syncEdOff = Math.max(1 - pv.clientHeight / 2, Math.min(pv.clientHeight / 2 - 1, e.clientY - (pv.getBoundingClientRect().top + pv.clientHeight / 2)))
   syncEdX = x / (r.width || 1) // the clicked column keeps owning follow on two-column pages
+  if (await spClick(pi, x, y, r.width, r.height)) return // exact: the compiler knows which letter it put there
   if (await smClick(pi, items, x, y, r.width / vw, r.height / vh, r.width, r.height, cv) || activeFile) return
   const at = pvSecAtY(pi, y / (r.height || 1) * vh) // a page without text (pagebreaks, a full-page drawing): the section it belongs to
   if (at && at.sec) jumpPos(posOfLine(getT(), at.sec.line))

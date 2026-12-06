@@ -36,7 +36,8 @@ async function dlPngClient() { // page currently in view, straight from canvas
   for (const x of cs) { const r = x.getBoundingClientRect(), vis = Math.min(r.bottom, pr.bottom) - Math.max(r.top, pr.top); if (vis > best) { best = vis; c = x } }
   const n = cs.indexOf(c) + 1
   const slot = c.closest('.pvPage')
-  if (slot && !slot.dataset.done) { try { await pvDraw(slot, oldPdf, renderId) } catch (e) { toast(t('downloads.pngError')); return } }
+  if (slot && !slot.dataset.done) { try { await pvDraw(slot, null, pvSessGen) } catch (e) { toast(t('downloads.pngError')); return } }
+  if (slot) c = slot.firstChild // a first paint swaps in a new canvas
   if (doc !== docId || epoch !== openN || renderId !== renderN || !c.isConnected || (slot && !slot.dataset.done)) return
   c.toBlob(b => {
     if (!b) { toast(t('downloads.pngError'), () => $('dlPng').click()); return }
@@ -49,10 +50,7 @@ async function dlSvgClient() {
   if (!typstReady()) { ensureTypst().catch(() => {}); toast(t('downloads.compilerLoading'), () => $('dlSvg').click()); return }
   const doc = docId, epoch = openN, name = dlName('.svg')
   try {
-    if (!$typst.svg) throw new Error(t('downloads.svgUnknown'))
-    if (!await shadowAll(activeFile ? shadow : getT()) || doc !== docId || epoch !== openN) return
-    const svg = (await $typst.svg({ mainFilePath: docMain() }))
-      .replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/g, '&amp;') // raw & (text/CSV/URL) breaks XML
+    const svg = await pvExport('svg')
     if (doc !== docId || epoch !== openN) return
     dlBlob(new Blob([svg], { type: 'image/svg+xml' }), name)
   } catch (e) { toast(t('downloads.svgError', { msg: e.message })) }
@@ -62,8 +60,7 @@ async function dlPdfClient() {
   if (!typstReady()) { ensureTypst().catch(() => {}); toast(t('downloads.compilerLoading'), () => $('dlPdf').click()); return }
   const doc = docId, epoch = openN, name = dlName('.pdf')
   try {
-    if (!await shadowAll(activeFile ? shadow : getT()) || doc !== docId || epoch !== openN) return
-    const pdf = await $typst.pdf({ mainFilePath: docMain() })
+    const pdf = await pvExport('pdf')
     if (doc !== docId || epoch !== openN) return
     dlBlob(new Blob([pdf], { type: 'application/pdf' }), name)
   } catch (e) { toast(t('downloads.pdfError', { msg: e.message })) }

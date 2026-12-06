@@ -50,14 +50,6 @@ _FONTS: tuple[str, ...] = (
 ENTRIES: tuple[tuple[str, str, str, str, str], ...] = (
     ("yjs", "https://esm.sh/yjs@13.6.27", "esm", "yjs-13.6.27", ".js"),
     ("y-websocket", "https://esm.sh/y-websocket@1.5.0?deps=yjs@13.6.27", "esm", "y-websocket-1.5.0", ".js"),
-    ("typst", "https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-all-in-one.ts@0.8.0-rc3/dist/esm/index.js",
-     "file", "typst-all-in-one-0.8.0-rc3", ".js"),
-    ("typst-compiler-wasm",
-     "https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-web-compiler@0.8.0-rc3/pkg/typst_ts_web_compiler_bg.wasm",
-     "file", "typst-compiler-0.8.0-rc3", ".wasm"),
-    ("typst-renderer-wasm",
-     "https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-renderer@0.8.0-rc3/pkg/typst_ts_renderer_bg.wasm",
-     "file", "typst-renderer-0.8.0-rc3", ".wasm"),
     ("pdf", "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js",
      "file", "pdf-3.11.174", ".min.js"),
     ("pdf-worker", "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js",
@@ -147,9 +139,22 @@ class Mirror:
         return name
 
 
+# Built locally by wasm/build.sh, not downloaded: kept across vendor.py runs.
+LOCAL_KEYS = ("typst-editor-wasm", "typst-editor-wasm-bg")
+
+
 def build() -> dict[str, object]:
     mirror = Mirror()
     entry: dict[str, str] = {}
+    try:
+        old_entry = json.loads(MANIFEST.read_text(encoding="utf-8")).get("entry", {})
+    except (OSError, ValueError):
+        old_entry = {}
+    for key in LOCAL_KEYS:
+        name = old_entry.get(key)
+        if name and (VENDOR / name).is_file():
+            entry[key] = name
+            mirror.blobs[name] = (VENDOR / name).read_bytes()
     for key, url, kind, stem, ext in ENTRIES:
         if kind == "esm":
             entry[key] = mirror.mirror_esm(url)

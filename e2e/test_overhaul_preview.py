@@ -97,7 +97,7 @@ def test_pv3_long_doc_virtualized_anchor_and_follow(page):
             break
         page.wait_for_timeout(100)
     assert 1 <= big_n <= 12, f"virtualization off: {big_n} of {len(widths)} rasterized"
-    old = slots.first.element_handle()
+    old = page.locator("#preview").get_attribute("data-shown")
     page.click("#followBtn")  # follow off: isolate scroll preservation
     page.locator("#preview").evaluate("el => el.scrollTo(0, el.scrollHeight)")
     page.wait_for_timeout(500)
@@ -107,7 +107,7 @@ def test_pv3_long_doc_virtualized_anchor_and_follow(page):
     page.keyboard.press("ControlOrMeta+Home")
     page.keyboard.type("Q")
     expect(page.locator("#cm .cm-content")).to_contain_text("Q= Page 1")
-    page.wait_for_function("(el) => !el.isConnected", arg=old, timeout=BIG_TIMEOUT)
+    page.wait_for_function("(old) => document.getElementById('preview').dataset.shown !== old", arg=old, timeout=BIG_TIMEOUT)
     after = page.locator("#preview").evaluate("el => el.scrollTop")
     assert abs(after - before) < 600, f"scroll lost on re-render: {before} -> {after}"
     page.click("#followBtn")  # follow on: cursor jumps move the preview

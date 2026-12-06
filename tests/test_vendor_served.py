@@ -16,8 +16,8 @@ def _page_urls() -> list[str]:
 
 def test_vendor_manifest_matches_disk():
     manifest = json.loads((ROOT / "vendor" / "manifest.json").read_text(encoding="utf-8"))
-    assert set(manifest["entry"]) >= {"yjs", "y-websocket", "typst", "typst-compiler-wasm",
-                                      "typst-renderer-wasm", "pdf", "pdf-worker"}
+    assert set(manifest["entry"]) >= {"yjs", "y-websocket", "typst-editor-wasm",
+                                      "typst-editor-wasm-bg", "pdf", "pdf-worker"}
     assert set(manifest["files"]) >= set(manifest["entry"].values())
     for name in manifest["files"]:
         assert re.search(r"-[0-9a-f]{12,}\.", name), f"no content hash: {name}"
@@ -37,7 +37,7 @@ def test_vendor_page_urls_served_immutable(c):
     js = c.get("/vendor/" + next(n for n in names if n.startswith("yjs-13")))
     assert js.headers.get("content-type", "").split(";")[0] in {"text/javascript", "application/javascript"}
     wasm_names = [n for n in names if n.endswith(".wasm")]
-    assert len(wasm_names) >= 2  # compiler + renderer, plus typstyle (Wave 2B)
+    assert len(wasm_names) >= 2  # Typst engine plus typstyle
     for name in wasm_names:
         assert "wasm" in c.get(f"/vendor/{name}").headers.get("content-type", ""), name
 
