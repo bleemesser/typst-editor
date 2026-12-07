@@ -21,7 +21,7 @@ def _manifest(name: str) -> dict[str, Any]:
 
 def test_vendor_manifest_matches_disk():
     manifest, engine = _manifest("manifest.json"), _manifest("engine.json")
-    assert set(manifest["entry"]) >= {"yjs", "y-websocket", "pdf", "pdf-worker"}
+    assert set(manifest["entry"]) >= {"yjs", "y-websocket"}
     assert set(engine["entry"]) == {"typst-editor-wasm", "typst-editor-wasm-bg"}
     for m in (manifest, engine):
         assert set(m["files"]) >= set(m["entry"].values())

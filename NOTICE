@@ -21,10 +21,7 @@ Third-party components:
 4. y-websocket 1.5.0 - MIT
    WebSocket provider for Yjs.
 
-5. pdf.js 3.11.174 - Apache-2.0
-   PDF rendering in the browser.
-
-6. Typst 0.15.1 crates (typst, typst-ide, typst-layout, typst-pdf,
+5. Typst 0.15.1 crates (typst, typst-ide, typst-layout, typst-pdf,
    typst-render, typst-svg) - Apache-2.0
    https://github.com/typst/typst
    Built to WebAssembly from wasm/ as the in-browser engine. The build
@@ -32,7 +29,7 @@ Third-party components:
    Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, Unicode-3.0, 0BSD,
    CC0-1.0, BSL-1.0, Unlicense). wasm/Cargo.lock lists every crate.
 
-7. @typstyle/typstyle-wasm-bundler 0.15.1 - Apache-2.0
+6. @typstyle/typstyle-wasm-bundler 0.15.1 - Apache-2.0
    Typst code formatter (WASM, 643 KB), self-hosted in vendor/.
    https://github.com/typstyle-rs/typstyle
 

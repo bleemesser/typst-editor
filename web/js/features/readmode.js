@@ -26,7 +26,7 @@ async function openReadView(token) {
   meta.append(el('h1', null, data.title || ''), el('span', null, t('share.readBy', { owner: data.owner })))
   left.append(brand, meta)
   const right = el('div', 'readActs')
-  let scale = 1.25, pdfBytes = null, pdfDoc = null, paintGen = 0
+  let scale = 1.25, pdfBytes = null, pages = null, paintGen = 0 // scale: CSS px per point (1.25 shows as 100%)
   const zm = el('button', null, '−'), zv = el('span', 'readZoom', '100%'), zp = el('button', null, '+')
   zm.type = zp.type = 'button'
   zm.setAttribute('aria-label', t('settings.zoomMinus')); zp.setAttribute('aria-label', t('settings.zoomPlus'))
@@ -46,30 +46,32 @@ async function openReadView(token) {
   host.replaceChildren(head, body)
 
   async function paintPages() {
-    if (!pdfDoc) return
+    if (!pages) return
     const gen = ++paintGen
     zv.textContent = Math.round((scale / 1.25) * 100) + '%'
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const dpr = window.devicePixelRatio || 1
     body.replaceChildren()
-    for (let i = 1; i <= pdfDoc.numPages; i++) {
-      const page = await pdfDoc.getPage(i)
-      if (gen !== paintGen) return
-      const vp = page.getViewport({ scale })
+    for (let i = 0; i < pages.length; i++) {
+      const p = pages[i], cap = Math.sqrt(PV_RASTER_MAX_PX / Math.max(1, p.w * p.h))
       const c = el('canvas', 'readPage')
-      c.width = Math.ceil(vp.width * dpr); c.height = Math.ceil(vp.height * dpr)
-      c.style.width = Math.ceil(vp.width) + 'px'; c.style.height = Math.ceil(vp.height) + 'px'
+      c.style.width = p.w * scale + 'px'; c.style.height = p.h * scale + 'px'
       body.appendChild(c)
-      await page.render({ canvasContext: c.getContext('2d'), viewport: page.getViewport({ scale: scale * dpr }) }).promise
-      if (gen !== paintGen) return
+      const m = await pvJob({ cmd: 'render', pages: [{ i, ppp: Math.min(scale * dpr, cap) }] })
+      const b = m && m.bitmaps && m.bitmaps[0]
+      if (gen !== paintGen) { try { b?.bmp.close() } catch (e) {} return }
+      if (!b) continue
+      c.width = b.bmp.width; c.height = b.bmp.height
+      c.getContext('2d').drawImage(b.bmp, 0, 0)
+      try { b.bmp.close() } catch (e) {}
     }
   }
   zm.onclick = () => { scale = Math.max(0.6, +(scale - 0.15).toFixed(2)); paintPages() }
   zp.onclick = () => { scale = Math.min(2.5, +(scale + 0.15).toFixed(2)); paintPages() }
 
   try {
-    pdfBytes = await pvStandalonePdf(data.content || '')
-    if (!pdfBytes || !window.pdfjsLib) throw new Error('pdf')
-    pdfDoc = await window.pdfjsLib.getDocument({ data: pdfBytes.slice() }).promise
+    const doc = await pvStandalone(data.content || '')
+    if (!doc || !doc.pdf || !doc.pages?.length) throw new Error('pdf')
+    pdfBytes = doc.pdf; pages = doc.pages
     dl.disabled = false
     await paintPages()
   } catch (e) {

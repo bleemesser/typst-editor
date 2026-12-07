@@ -14,8 +14,8 @@ use typst_ide::IdeWorld;
 /// Files of one unpacked package, keyed by path inside the package.
 type PackageFiles = HashMap<String, Bytes>;
 
-/// Fetch a URL synchronously and return its bytes, or `None` on failure.
-pub type Fetcher = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
+/// Fetch a URL synchronously. `Err` holds the HTTP status, or 0 when the request failed.
+pub type Fetcher = Box<dyn Fn(&str) -> Result<Vec<u8>, u16>>;
 
 thread_local! {
     static FETCHER: std::cell::RefCell<Option<Fetcher>> = const { std::cell::RefCell::new(None) };
@@ -88,14 +88,6 @@ impl EditorWorld {
         Ok(())
     }
 
-    /// Remove a project file.
-    pub fn remove_file(&mut self, path: &str) -> Result<(), String> {
-        let id = project_id(path)?;
-        self.sources.remove(&id);
-        self.files.remove(&id);
-        Ok(())
-    }
-
     /// Remove every project file.
     pub fn clear_files(&mut self) {
         self.sources.clear();
@@ -126,10 +118,15 @@ impl EditorWorld {
 
     fn package_file(&self, spec: &PackageSpec, path: &str) -> FileResult<Bytes> {
         let mut cache = self.packages.lock().unwrap();
-        let entry = cache
-            .entry(spec.clone())
-            .or_insert_with(|| load_package(spec));
-        match entry {
+        if !cache.contains_key(spec) {
+            let loaded = load_package(spec);
+            // a network failure is retried on the next compile, a missing package is not
+            if let Err(PackageError::NetworkFailed(_)) = loaded {
+                return Err(FileError::Package(loaded.unwrap_err()));
+            }
+            cache.insert(spec.clone(), loaded);
+        }
+        match &cache[spec] {
             Ok(files) => files
                 .get(path)
                 .cloned()
@@ -235,14 +232,21 @@ fn package_of(id: FileId) -> Option<&'static PackageSpec> {
 }
 
 fn load_package(spec: &PackageSpec) -> Result<PackageFiles, PackageError> {
+    if spec.namespace != "preview" {
+        return Err(PackageError::NotFound(spec.clone()));
+    }
     let url = format!(
-        "https://packages.typst.org/{}/{}-{}.tar.gz",
-        spec.namespace, spec.name, spec.version
+        "https://packages.typst.org/preview/{}-{}.tar.gz",
+        spec.name, spec.version
     );
     let data = FETCHER
         .with(|cell| cell.borrow().as_ref().map(|f| f(&url)))
         .ok_or_else(|| PackageError::NetworkFailed(Some("no package fetcher".into())))?
-        .ok_or_else(|| PackageError::NotFound(spec.clone()))?;
+        .map_err(|status| match status {
+            404 => PackageError::NotFound(spec.clone()),
+            0 => PackageError::NetworkFailed(None),
+            s => PackageError::NetworkFailed(Some(format!("HTTP {s}").into())),
+        })?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data.as_slice()));
     let mut files = PackageFiles::new();
     let malformed = |e: std::io::Error| PackageError::MalformedArchive(Some(e.to_string().into()));

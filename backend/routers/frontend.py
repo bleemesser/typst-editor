@@ -18,11 +18,11 @@ FRONT_FILES = deps.IMMUTABLE_SHELL  # one asset set: served files = immutable-ca
 
 
 _GZ: dict[Path, tuple[int, bytes]] = {}  # path -> (mtime_ns, gzip body): one version per file, a rebuilt index.html replaces its entry
-_GZ_LOCK = threading.Lock()  # one compression at a time: parallel cold requests never compress the same 40 MB bundle twice
+_GZ_LOCK = threading.Lock()  # one compression at a time: parallel cold requests never compress the same 28 MB engine twice
 
 
 def _gz(p: Path) -> bytes:
-    """Once per file and version (vendor/ is ~70 MB, ~27 MB compressed), not per client."""
+    """Once per file and version (vendor/ is ~36 MB, ~16 MB compressed), not per client."""
     m = p.stat().st_mtime_ns
     with _GZ_LOCK:
         hit = _GZ.get(p)

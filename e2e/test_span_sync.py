@@ -1,6 +1,7 @@
 """Span sync: preview clicks land on the exact letter through compiler spans, cursor follow, packages, worker exports."""
 import re
 import urllib.request
+from pathlib import Path
 
 import pytest
 from helpers import create_doc, doc_project, put_file, put_source, register
@@ -139,5 +140,5 @@ def test_client_export_runs_through_the_worker(page, fmt, magic):
     page.evaluate(f"document.getElementById('dl{fmt.capitalize()}').click()")
     with page.expect_download(timeout=30_000) as dl:
         page.locator('#exportPop .expAct button.primary').click()
-    data = open(dl.value.path(), 'rb').read()
+    data = Path(dl.value.path()).read_bytes()
     assert magic in data[:400], data[:80]

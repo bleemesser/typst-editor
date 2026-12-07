@@ -6,6 +6,10 @@ function spReady() { // span anchors exist for the document on screen (a suggest
   for (let i = 0; i < pvTexts.length; i++) { const p = pvTexts[i]; if (p && p.length && p.some(it => it.src)) return true }
   return false
 }
+function spHere() { // true while the same document, open and tab are on screen
+  const doc = docId, epoch = openN, tab = activeFile || ''
+  return () => doc === docId && epoch === openN && tab === (activeFile || '')
+}
 const spNorm = t => String(t || '').normalize('NFKC').toLowerCase()
 function spText(key) { // source text of a tab key as the editor holds it
   if (key === (activeFile || '')) return getT()
@@ -53,8 +57,10 @@ function spWordMatch(clicked, key, at) { // the clicked word is the source word 
 async function spClick(pi, x, y, cssW, cssH) { // preview click -> the clicked letter in its file (false: nothing under the click, or generated text)
   const info = pvPageInfo[pi]
   if (!info || !spReady()) return false
+  const here = spHere()
   let r = null
   try { r = await pvJob({ cmd: 'jump', page: pi, x: x / (cssW || 1) * info.w, y: y / (cssH || 1) * info.h }) } catch (e) { return false }
+  if (!here()) return true // another document or tab took over: the click is spent
   const j = r && r.jump
   if (!j) return false
   if (j.kind === 'file') {
@@ -69,10 +75,10 @@ async function spClick(pi, x, y, cssW, cssH) { // preview click -> the clicked l
 }
 async function spFollow(at, fileTab) { // cursor -> its glyph on paper, centered in the preview (false: no span printed it)
   if (!spReady() || (activeFile && !fileTab)) return false
-  const seq = ++spSeq
+  const seq = ++spSeq, here = spHere()
   let r = null
   try { r = await pvJob({ cmd: 'cursor', path: spPath(activeFile || ''), offset: at }) } catch (e) { return false }
-  if (seq !== spSeq) return true // a newer cursor move owns the preview
+  if (seq !== spSeq || !here()) return true // a newer cursor move, document or tab owns the preview
   const spots = (r && r.spots) || []
   if (!spots.length) return false
   const pv = $('preview'), pr = pv.getBoundingClientRect(), mid = pv.scrollTop + pv.clientHeight / 2
@@ -94,7 +100,10 @@ async function spFollow(at, fileTab) { // cursor -> its glyph on paper, centered
 }
 function spLinkData() { // anchors of the open file per page (scroll link), memo per anchor version and tab
   const key = activeFile || ''
-  if (spMemo && spMemo.ver === pvMetaVer && spMemo.key === key && spMemo.n === pvTexts.length) return spMemo
+  if (spMemo && spMemo.ver === pvMetaVer && spMemo.key === key && spMemo.n === pvTexts.length) {
+    if (spMemo.doc !== cm.state.doc) { spMemo.doc = cm.state.doc; spMemo.lines.clear() } // line numbers move with every edit
+    return spMemo
+  }
   const pages = pvTexts.map(() => []), byPos = []
   pvTexts.forEach((items, pi) => {
     for (const it of items || []) {
@@ -106,7 +115,7 @@ function spLinkData() { // anchors of the open file per page (scroll link), memo
   })
   for (const a of pages) a.sort((p, q) => p.y - q.y)
   byPos.sort((a, b) => a.pos - b.pos || a.pi - b.pi || a.y - b.y)
-  return (spMemo = { ver: pvMetaVer, key, n: pvTexts.length, pages, byPos, lines: new Map() })
+  return (spMemo = { ver: pvMetaVer, key, n: pvTexts.length, doc: cm.state.doc, pages, byPos, lines: new Map() })
 }
 function spLineSpot(L, line) { // source line -> {pi, y} of the first glyph it printed
   if (L.lines.has(line)) return L.lines.get(line)

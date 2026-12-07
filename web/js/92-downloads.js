@@ -26,23 +26,28 @@ function expMsg(raw) { // {"detail": "..."} or {"detail": {"message": ...}} -> r
     return String((d && d.message) || d || raw).slice(0, 160)
   } catch (e) { return raw.slice(0, 160) }
 }
-async function dlPngClient() { // page currently in view, straight from canvas
+const DL_PNG_PPP = 2 // 144 dpi, whatever the preview zoom
+async function dlPngClient() { // page currently in view, rendered by the engine
   if (!docId) return
-  const doc = docId, epoch = openN, renderId = renderN, filename = dlName('.png')
-  const cs = [...document.querySelectorAll('#preview canvas')]
-  if (!cs.length) { toast(t('downloads.noRender'), () => $('dlPng').click()); return }
+  const doc = docId, epoch = openN, filename = dlName('.png')
+  const slots = pvSlots.filter(s => s.isConnected)
+  if (!slots.length) { toast(t('downloads.noRender'), () => $('dlPng').click()); return }
   const pr = $('preview').getBoundingClientRect()
-  let c = cs[0], best = -Infinity
-  for (const x of cs) { const r = x.getBoundingClientRect(), vis = Math.min(r.bottom, pr.bottom) - Math.max(r.top, pr.top); if (vis > best) { best = vis; c = x } }
-  const n = cs.indexOf(c) + 1
-  const slot = c.closest('.pvPage')
-  if (slot && !slot.dataset.done) { try { await pvDraw(slot, null, pvSessGen) } catch (e) { toast(t('downloads.pngError')); return } }
-  if (slot) c = slot.firstChild // a first paint swaps in a new canvas
-  if (doc !== docId || epoch !== openN || renderId !== renderN || !c.isConnected || (slot && !slot.dataset.done)) return
-  c.toBlob(b => {
-    if (!b) { toast(t('downloads.pngError'), () => $('dlPng').click()); return }
-    dlBlob(b, cs.length > 1 ? filename.replace(/\.png$/, '-p' + n + '.png') : filename)
-    if (cs.length > 1) toast(t('downloads.pngPage', { n, total: cs.length }))
+  let slot = slots[0], best = -Infinity
+  for (const x of slots) { const r = x.getBoundingClientRect(), vis = Math.min(r.bottom, pr.bottom) - Math.max(r.top, pr.top); if (vis > best) { best = vis; slot = x } }
+  const n = +slot.dataset.page
+  let b = null
+  try { b = ((await pvJob({ cmd: 'render', pages: [{ i: n - 1, ppp: DL_PNG_PPP }] })) || {}).bitmaps?.[0] } catch (e) {}
+  if (!b) { toast(t('downloads.pngError'), () => $('dlPng').click()); return }
+  const c = document.createElement('canvas')
+  c.width = b.bmp.width; c.height = b.bmp.height
+  c.getContext('2d').drawImage(b.bmp, 0, 0)
+  try { b.bmp.close() } catch (e) {}
+  if (doc !== docId || epoch !== openN) return
+  c.toBlob(blob => {
+    if (!blob) { toast(t('downloads.pngError'), () => $('dlPng').click()); return }
+    dlBlob(blob, slots.length > 1 ? filename.replace(/\.png$/, '-p' + n + '.png') : filename)
+    if (slots.length > 1) toast(t('downloads.pngPage', { n, total: slots.length }))
   })
 }
 async function dlSvgClient() {

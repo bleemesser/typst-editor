@@ -10,7 +10,7 @@ web/js/50-preview.js. esm.sh entries are mirrored recursively: their
 absolute /pkg@ver/... imports are rewritten to relative ./<file> so the
 whole closure is self-hosted with one shared copy per module (a single
 Yjs instance for yjs + y-websocket matters for sync). Single-file assets
-(pdf.js, Typst bundle, WASM) are stored byte-identical.
+(fonts, typstyle WASM) are stored byte-identical.
 
 Output: vendor/<stem>-<sha256[:12]>.<ext> plus vendor/manifest.json
 (entry name -> file, and the full servable file list for the backend).
@@ -51,10 +51,6 @@ _FONTS: tuple[str, ...] = (
 ENTRIES: tuple[tuple[str, str, str, str, str], ...] = (
     ("yjs", "https://esm.sh/yjs@13.6.27", "esm", "yjs-13.6.27", ".js"),
     ("y-websocket", "https://esm.sh/y-websocket@1.5.0?deps=yjs@13.6.27", "esm", "y-websocket-1.5.0", ".js"),
-    ("pdf", "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js",
-     "file", "pdf-3.11.174", ".min.js"),
-    ("pdf-worker", "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js",
-     "file", "pdf-worker-3.11.174", ".min.js"),
     ("typstyle-wasm",
      "https://cdn.jsdelivr.net/npm/@typstyle/typstyle-wasm-bundler@0.15.1/typstyle_wasm_bg.wasm",
      "file", "typstyle-wasm-0.15.1", ".wasm"),

@@ -68,7 +68,6 @@ ALLOW_EXACT = {
     "anchor save failed", "file list stale, using cache", "shares failed",
     "invites failed", "comments failed", "comments poll failed",
     "session restore failed", "watchSidebar",
-    "Compiler still loading - network/adblock issue.",
     # protocol / technical
     "HTTP ", "Content-Type", "application/json", "text/plain;charset=utf-8",
     "image/svg+xml", "application/pdf", "text/plain", "use strict", "noopener noreferrer",

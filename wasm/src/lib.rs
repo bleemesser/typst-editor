@@ -56,11 +56,6 @@ impl Engine {
             .map_err(|e| JsError::new(&e))
     }
 
-    /// Remove a project file.
-    pub fn remove_file(&mut self, path: &str) -> Result<(), JsError> {
-        self.world.remove_file(path).map_err(|e| JsError::new(&e))
-    }
-
     /// Remove every project file.
     pub fn clear_files(&mut self) {
         self.world.clear_files();
@@ -73,14 +68,18 @@ impl Engine {
             .map_err(|e| JsError::new(&e))
     }
 
-    /// Install `f(url) -> Uint8Array | null`, called synchronously for package archives.
+    /// Install `f(url) -> Uint8Array | number`, called synchronously for package archives.
+    /// A number is the HTTP status of a failed request, or 0 when the request did not complete.
     pub fn set_package_fetcher(&mut self, f: js_sys::Function) {
         world::set_fetcher(Box::new(move |url: &str| {
-            let out = f.call1(&JsValue::NULL, &JsValue::from_str(url)).ok()?;
-            if out.is_null() || out.is_undefined() {
-                return None;
+            let out = f
+                .call1(&JsValue::NULL, &JsValue::from_str(url))
+                .map_err(|_| 0u16)?;
+            match out.as_f64() {
+                Some(status) => Err(status as u16),
+                None if out.is_object() => Ok(js_sys::Uint8Array::new(&out).to_vec()),
+                None => Err(0),
             }
-            Some(js_sys::Uint8Array::new(&out).to_vec())
         }));
     }
 
@@ -208,14 +207,6 @@ impl Engine {
             .map_err(|errs| JsError::new(&join_messages(&errs)))
     }
 
-    /// Export one page as SVG.
-    pub fn svg(&self, index: usize) -> Result<String, JsError> {
-        Ok(typst_svg::svg(
-            self.page(index)?,
-            &typst_svg::SvgOptions::default(),
-        ))
-    }
-
     /// Export all pages stacked into one SVG.
     pub fn svg_merged(&self) -> Result<String, JsError> {
         Ok(typst_svg::svg_merged(
@@ -223,12 +214,6 @@ impl Engine {
             &typst_svg::SvgOptions::default(),
             Abs::pt(SVG_GAP_PT),
         ))
-    }
-
-    /// Drop memoized results and the last document.
-    pub fn reset(&mut self) {
-        comemo::evict(0);
-        self.doc = None;
     }
 }
 

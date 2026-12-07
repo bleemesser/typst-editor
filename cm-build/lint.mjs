@@ -42,7 +42,7 @@ for (const s of scripts()) {
     text += src.endsWith('\n') ? src : src + '\n'
     line += (src.endsWith('\n') ? src : src + '\n').split('\n').length - 1
   }
-  const config = { languageOptions: { ecmaVersion: 'latest', sourceType: s.module ? 'module' : 'script', globals: { ...globals.browser, pdfjsLib: 'readonly', $typst: 'readonly' } } }
+  const config = { languageOptions: { ecmaVersion: 'latest', sourceType: s.module ? 'module' : 'script', globals: { ...globals.browser } } }
   const [res] = await new ESLint({ overrideConfigFile: true, overrideConfig: { ...config, rules: RULES } }).lintText(text, { filePath: 'web/app.js' })
   for (const m of res.messages) {
     const [start, file] = spans.findLast(([l]) => l <= m.line) || [1, '?']
