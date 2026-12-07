@@ -26,8 +26,11 @@ jobs:
       - name: Install toolchain
         run: |
           rustup target add wasm32-unknown-unknown
-          want=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' wasm/Cargo.lock)
+          rustup component add rustfmt clippy
+          want=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q;}' wasm/Cargo.lock)
           wasm-bindgen --version | grep -qx "wasm-bindgen $want" || cargo install wasm-bindgen-cli --locked --force --version "$want"
+      - run: cargo fmt --check --manifest-path wasm/Cargo.toml
+      - run: cargo clippy --locked --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml -- -D warnings
       # no wasm-opt here: the tests do not care about size, the Docker build optimizes
       - run: wasm/build.sh
       - uses: actions/upload-artifact@v7

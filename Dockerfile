@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends binaryen python
 RUN rustup target add wasm32-unknown-unknown
 COPY wasm/Cargo.lock ./wasm/
 # wasm-bindgen-cli must match the wasm-bindgen crate in Cargo.lock
-RUN cargo install wasm-bindgen-cli --locked --version "$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' wasm/Cargo.lock)"
+RUN cargo install wasm-bindgen-cli --locked --version "$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q;}' wasm/Cargo.lock)"
 COPY wasm/ ./wasm/
 RUN mkdir vendor && wasm/build.sh
 
