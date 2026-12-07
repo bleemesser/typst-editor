@@ -1351,7 +1351,7 @@ function pvRerasterSoon() { // after zoom or DPR changes settle, redraw visible 
       const r = s.getBoundingClientRect()
       if (r.bottom < pr.top - pr.height || r.top > pr.bottom + pr.height) { pvEvict(s); continue } // offscreen: redraws on scroll at the new scale
       const want = pvRaster({ width: +s.dataset.w, height: +s.dataset.w * +s.dataset.r }), have = +c.dataset.s || 0
-      if (have < want * 0.95 || have > want * 1.6) pvDraw(s, null, id, false, true).catch(() => {})
+      if (have !== want) pvDraw(s, null, id, false, true).catch(() => {}) // a larger raster shrunk by the browser looks soft too
     }
   }, 150)
 }
