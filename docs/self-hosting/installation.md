@@ -98,13 +98,14 @@ The entrypoint exits with a clear message if the data directory is not writable.
 
 ## Running without Docker
 
-You can run the backend directly with Python 3.11 or newer:
+You can run the backend directly with Python 3.11 or newer. To build the Typst engine for the preview, you also need Rust and the tools in [Building the Typst engine](../development/development.md#building-the-typst-engine).
 
 ```bash
 git clone https://github.com/fl-grtg/typst-editor.git
 cd typst-editor
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+make engine                          # builds the Typst engine into vendor/
 python web/build.py                  # builds the frontend (index.html)
 cp config.example.toml config.toml   # optional, edit as needed
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8978 --workers 1 --no-proxy-headers

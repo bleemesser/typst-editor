@@ -24,17 +24,15 @@ Third-party components:
 5. pdf.js 3.11.174 - Apache-2.0
    PDF rendering in the browser.
 
-6. @myriaddreamin/typst-all-in-one.ts 0.8.0-rc3 - Apache-2.0
-   Typst compiler and renderer (WASM), bundles Typst 0.15.1 (= CLI).
-   RC chosen deliberately: latest stable (0.7.0) still bundles Typst 0.14.2.
+6. Typst 0.15.1 crates (typst, typst-ide, typst-layout, typst-pdf,
+   typst-render, typst-svg) - Apache-2.0
+   https://github.com/typst/typst
+   Built to WebAssembly from wasm/ as the in-browser engine. The build
+   also includes about 300 Rust crates under permissive licenses (MIT,
+   Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, Unicode-3.0, 0BSD,
+   CC0-1.0, BSL-1.0, Unlicense). wasm/Cargo.lock lists every crate.
 
-7. @myriaddreamin/typst-ts-web-compiler 0.8.0-rc3 - Apache-2.0
-   Typst compiler WASM, loaded from jsDelivr.
-
-8. @myriaddreamin/typst-ts-renderer 0.8.0-rc3 - Apache-2.0
-   Typst renderer WASM, loaded from jsDelivr.
-
-9. @typstyle/typstyle-wasm-bundler 0.15.1 - Apache-2.0
+7. @typstyle/typstyle-wasm-bundler 0.15.1 - Apache-2.0
    Typst code formatter (WASM, 643 KB), self-hosted in vendor/.
    https://github.com/typstyle-rs/typstyle
 

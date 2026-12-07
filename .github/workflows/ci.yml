@@ -8,7 +8,37 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry
+            wasm/target
+          key: engine-${{ runner.os }}-${{ hashFiles('wasm/Cargo.lock') }}
+          restore-keys: engine-${{ runner.os }}-
+      - name: Install toolchain
+        run: |
+          rustup target add wasm32-unknown-unknown
+          want=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' wasm/Cargo.lock)
+          wasm-bindgen --version | grep -qx "wasm-bindgen $want" || cargo install wasm-bindgen-cli --locked --force --version "$want"
+      # no wasm-opt here: the tests do not care about size, the Docker build optimizes
+      - run: wasm/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engine
+          path: |
+            vendor/engine.json
+            vendor/typst-editor-wasm-*
+          retention-days: 1
   test:
+    needs: engine
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -27,6 +57,10 @@ jobs:
           tar -xJf /tmp/typst.tar.xz -C /tmp
           sudo install /tmp/typst-x86_64-unknown-linux-musl/typst /usr/local/bin/typst
           typst --version
+      - uses: actions/download-artifact@v8
+        with:
+          name: engine
+          path: vendor
       - run: python web/build.py
       - run: pytest -q
         env:
@@ -49,7 +83,7 @@ jobs:
       - run: python web/check_i18n.py
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -105,6 +139,7 @@ jobs:
           test "$sz" -le 716800
   e2e:
     # Browser regressions are required for a release candidate.
+    needs: engine
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -126,6 +161,10 @@ jobs:
           curl -fsSL --retry 3 -o /tmp/typst.tar.xz https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-unknown-linux-musl.tar.xz
           tar -xJf /tmp/typst.tar.xz -C /tmp
           sudo install /tmp/typst-x86_64-unknown-linux-musl/typst /usr/local/bin/typst
+      - uses: actions/download-artifact@v8
+        with:
+          name: engine
+          path: vendor
       # Split evenly across 3 runners x 2 workers (6 workers / 12 vCPUs) to cut
       # wall-clock time and avoid 4-way CPU contention on a single runner.
       - run: python web/build.py

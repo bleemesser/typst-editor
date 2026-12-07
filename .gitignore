@@ -4,6 +4,8 @@ __pycache__/
 .coverage
 htmlcov/
 /index.html
+/vendor/engine.json
+/vendor/typst-editor-wasm-*
 data/
 data-*/
 .env

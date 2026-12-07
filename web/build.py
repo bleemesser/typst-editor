@@ -50,14 +50,14 @@ def _i18n_tag() -> str:
     return f'<script id="i18n-data" type="application/json">{payload}</script>\n'
 
 
-def _vendor_url(key: str) -> str:
-    # Resolve a vendor asset (see scripts/vendor.py) to its
+def _vendor_url(key: str, manifest_name: str = "manifest.json", fix: str = "python scripts/vendor.py") -> str:
+    # Resolve a vendor asset (see scripts/vendor.py, or wasm/build.sh for the engine) to its
     # self-hosted /vendor/ URL, so feature JS never hardcodes hashed names.
     try:
-        manifest = json.loads(_read(WEB.parent / "vendor" / "manifest.json"))
+        manifest = json.loads(_read(WEB.parent / "vendor" / manifest_name))
         name = manifest["entry"][key]
     except (OSError, ValueError, KeyError, TypeError) as e:
-        raise SystemExit(f"vendor asset missing for key '{key}': {e} (run: python scripts/vendor.py)") from e
+        raise SystemExit(f"vendor asset missing for key '{key}': {e} (run: {fix})") from e
     if not isinstance(name, str) or "/" in name or ".." in name:
         raise SystemExit(f"vendor asset unsafe for key '{key}': {name!r}")
     return "/vendor/" + name
@@ -85,8 +85,8 @@ def build() -> str:
     out = GLOB_MARK.sub(sub_glob, out)
     out = out.replace("@@typstyle-wasm@@", _vendor_url("typstyle-wasm"))
     out = out.replace("@@typstyle-glue@@", _vendor_url("typstyle-glue"))
-    out = out.replace("@@typst-editor-wasm@@", _vendor_url("typst-editor-wasm"))
-    out = out.replace("@@typst-editor-wasm-bg@@", _vendor_url("typst-editor-wasm-bg"))
+    for key in ("typst-editor-wasm", "typst-editor-wasm-bg"):
+        out = out.replace(f"@@{key}@@", _vendor_url(key, "engine.json", "make engine"))
     return I18N_MARK.sub(lambda _: _i18n_tag(), out)
 
 

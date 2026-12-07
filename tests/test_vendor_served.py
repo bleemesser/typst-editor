@@ -2,6 +2,7 @@
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from backend import deps
 
@@ -14,21 +15,26 @@ def _page_urls() -> list[str]:
     return sorted(set(VENDOR_URL.findall(html)))
 
 
+def _manifest(name: str) -> dict[str, Any]:
+    return json.loads((ROOT / "vendor" / name).read_text(encoding="utf-8"))
+
+
 def test_vendor_manifest_matches_disk():
-    manifest = json.loads((ROOT / "vendor" / "manifest.json").read_text(encoding="utf-8"))
-    assert set(manifest["entry"]) >= {"yjs", "y-websocket", "typst-editor-wasm",
-                                      "typst-editor-wasm-bg", "pdf", "pdf-worker"}
-    assert set(manifest["files"]) >= set(manifest["entry"].values())
-    for name in manifest["files"]:
-        assert re.search(r"-[0-9a-f]{12,}\.", name), f"no content hash: {name}"
-        assert (ROOT / "vendor" / name).is_file(), f"missing: {name}"
-    assert set(deps.VENDOR_FILES) == set(manifest["files"])
+    manifest, engine = _manifest("manifest.json"), _manifest("engine.json")
+    assert set(manifest["entry"]) >= {"yjs", "y-websocket", "pdf", "pdf-worker"}
+    assert set(engine["entry"]) == {"typst-editor-wasm", "typst-editor-wasm-bg"}
+    for m in (manifest, engine):
+        assert set(m["files"]) >= set(m["entry"].values())
+        for name in m["files"]:
+            assert re.search(r"-[0-9a-f]{12,}\.", name), f"no content hash: {name}"
+            assert (ROOT / "vendor" / name).is_file(), f"missing: {name}"
+    assert set(deps.VENDOR_FILES) == set(manifest["files"]) | set(engine["files"])
 
 
 def test_vendor_page_urls_served_immutable(c):
     names = _page_urls()
-    manifest = json.loads((ROOT / "vendor" / "manifest.json").read_text(encoding="utf-8"))
-    for name in manifest["entry"].values():  # every primary asset is referenced by the page
+    entries = [*_manifest("manifest.json")["entry"].values(), *_manifest("engine.json")["entry"].values()]
+    for name in entries:  # every primary asset is referenced by the page
         assert name in names, name
     for name in names:
         r = c.get(f"/vendor/{name}")
@@ -45,6 +51,7 @@ def test_vendor_page_urls_served_immutable(c):
 def test_vendor_unknown_is_404(c):
     assert c.get("/vendor/nope-1234.js").status_code == 404
     assert c.get("/vendor/manifest.json").status_code == 404
+    assert c.get("/vendor/engine.json").status_code == 404
     assert c.get("/vendor/../index.html").status_code in (404, 307, 308)
 
 

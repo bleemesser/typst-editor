@@ -31,6 +31,7 @@ from urllib.parse import urljoin, urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR = ROOT / "vendor"
 MANIFEST = VENDOR / "manifest.json"
+ENGINE_MANIFEST = VENDOR / "engine.json"  # written by wasm/build.sh, not by this script
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
 # (manifest key, source URL, kind, filename stem, extension)
@@ -139,22 +140,9 @@ class Mirror:
         return name
 
 
-# Built locally by wasm/build.sh, not downloaded: kept across vendor.py runs.
-LOCAL_KEYS = ("typst-editor-wasm", "typst-editor-wasm-bg")
-
-
 def build() -> dict[str, object]:
     mirror = Mirror()
     entry: dict[str, str] = {}
-    try:
-        old_entry = json.loads(MANIFEST.read_text(encoding="utf-8")).get("entry", {})
-    except (OSError, ValueError):
-        old_entry = {}
-    for key in LOCAL_KEYS:
-        name = old_entry.get(key)
-        if name and (VENDOR / name).is_file():
-            entry[key] = name
-            mirror.blobs[name] = (VENDOR / name).read_bytes()
     for key, url, kind, stem, ext in ENTRIES:
         if kind == "esm":
             entry[key] = mirror.mirror_esm(url)
@@ -168,8 +156,12 @@ def build() -> dict[str, object]:
     manifest: dict[str, object] = {"generated_by": "scripts/vendor.py",
                 "entry": entry, "files": sorted(mirror.blobs)}
     MANIFEST.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    stale = [p for p in VENDOR.iterdir()
-             if p.is_file() and p.name != MANIFEST.name and p.name not in mirror.blobs]
+    try:
+        engine = set(json.loads(ENGINE_MANIFEST.read_text(encoding="utf-8")).get("files", []))
+    except (OSError, ValueError):
+        engine = set()
+    keep = {MANIFEST.name, ENGINE_MANIFEST.name} | engine | set(mirror.blobs)
+    stale = [p for p in VENDOR.iterdir() if p.is_file() and p.name not in keep]
     for p in stale:
         p.unlink()
         print(f"removed stale {p.name}")

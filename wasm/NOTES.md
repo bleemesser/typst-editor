@@ -3,16 +3,14 @@
 This crate builds the Typst engine that the preview worker uses. It compiles, renders pages, and maps between the source and the pages. It uses the official Typst crates directly. To move to a new Typst release, do these steps:
 
 1. Change the Typst crate versions with `cargo add`.
-2. Run `wasm/build.sh`.
+2. Run `make engine`.
 3. Set `TYPST_VERSION` in the `Dockerfile` to the same version.
 
 ## Build
 
-Run `wasm/build.sh`. It needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` with the same version as the `wasm-bindgen` crate. If `wasm-opt` is on the `PATH`, the script also runs it. The script writes two files with content-hash names into `vendor/` and records them in `vendor/manifest.json` under the keys `typst-editor-wasm` (JS glue) and `typst-editor-wasm-bg` (WebAssembly).
+Run `make engine` from the repository root. It runs `wasm/build.sh` when a source file changed. For the tools that the build needs, see [Building the Typst engine](../docs/development/development.md#building-the-typst-engine).
 
-`scripts/vendor.py` (without `--check`) removes every vendor file that it did not download itself. If you run it, run `wasm/build.sh` again afterwards.
-
-The server reads `vendor/manifest.json` at startup. After a rebuild, restart it, or it does not serve the new files.
+The script writes two files with content-hash names into `vendor/` and lists them in `vendor/engine.json` under the keys `typst-editor-wasm` (JS glue) and `typst-editor-wasm-bg` (WebAssembly). None of these files is committed. `web/build.py` puts the two URLs into `index.html`, and the server serves the files that `vendor/engine.json` lists.
 
 ## Loading
 

@@ -4,6 +4,8 @@ Thanks for helping! This project aims to stay small enough to read in one sittin
 
 ## Quick start
 
+You need Python and a Rust toolchain for the Typst engine in `wasm/` (see [Development](docs/development/development.md#building-the-typst-engine)).
+
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt -r requirements-dev.txt
@@ -24,6 +26,7 @@ make check        # lint + type check + tests + frontend build check
 | `web/` | **Source of the frontend** (see `web/README.md`) |
 | `index.html` | Generated single-file frontend, not committed (`python web/build.py`) |
 | `cm-build/`, `vendor-cm.js` | CodeMirror bundle and its build |
+| `wasm/` | Typst engine built to WebAssembly, not committed (`make engine`) |
 | `tests/` | Backend tests (`pytest`) |
 | `e2e/` | Browser smoke tests (Playwright, opt-in, not part of the default `pytest` run) |
 
@@ -40,7 +43,7 @@ python web/build.py          # regenerate index.html (not committed)
 ```bash
 pytest -q                    # backend tests, no browser needed
 pip install -r requirements-e2e.txt && playwright install chromium
-pytest e2e -q -n 4     # browser smoke tests (own server per worker; needs outbound internet for the Typst compiler CDN)
+pytest e2e -q -n 4     # browser smoke tests (own server per worker; one test needs internet for a Typst package)
 ```
 
 Every behaviour change needs a test. Bug fixes should come with a regression test.

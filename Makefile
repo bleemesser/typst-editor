@@ -1,4 +1,4 @@
-.PHONY: help dev test lint js-lint typecheck web i18n-check vendor e2e check
+.PHONY: help dev test lint js-lint typecheck web engine i18n-check vendor e2e check
 
 PY ?= python
 REGISTRATION ?= open
@@ -21,8 +21,13 @@ js-lint: ## eslint over web/js as the browser joins it (needs: cd cm-build && np
 typecheck: ## mypy
 	$(PY) -m mypy backend/ scripts/ tests/ e2e/
 
-web: ## build index.html from web/
+web: vendor/engine.json ## build index.html from web/
 	$(PY) web/build.py
+
+engine: vendor/engine.json ## build the Typst engine into vendor/ (needs Rust, see wasm/NOTES.md)
+
+vendor/engine.json: wasm/build.sh wasm/Cargo.toml wasm/Cargo.lock $(wildcard wasm/src/*.rs)
+	wasm/build.sh
 
 i18n-check: ## fail if i18n keys are missing or strings hardcoded
 	$(PY) web/check_i18n.py

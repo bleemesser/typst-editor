@@ -14,4 +14,8 @@ scripts/*
 !icon-512.png
 !docker-entrypoint.sh
 !vendor/
+vendor/engine.json
+vendor/typst-editor-wasm-*
+!wasm/
+wasm/target
 **/__pycache__

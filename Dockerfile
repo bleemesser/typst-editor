@@ -1,9 +1,21 @@
-# Digest pin: check `docker buildx imagetools inspect` for the tag below before release,
-# Dependabot (docker ecosystem) bumps the pin automatically.
+# Digest pins: check `docker buildx imagetools inspect` for the tags below before release,
+# Dependabot (docker ecosystem) bumps the pins automatically.
+# The engine is WebAssembly, the same on every target: build it once on the build platform.
+FROM --platform=$BUILDPLATFORM rust:1.100-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS engine
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends binaryen python3 && rm -rf /var/lib/apt/lists/*
+RUN rustup target add wasm32-unknown-unknown
+COPY wasm/Cargo.lock ./wasm/
+# wasm-bindgen-cli must match the wasm-bindgen crate in Cargo.lock
+RUN cargo install wasm-bindgen-cli --locked --version "$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' wasm/Cargo.lock)"
+COPY wasm/ ./wasm/
+RUN mkdir vendor && wasm/build.sh
+
 FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS web
 WORKDIR /app
 COPY web/ ./web/
 COPY vendor/manifest.json ./vendor/
+COPY --from=engine /src/vendor/engine.json ./vendor/
 RUN python web/build.py
 
 FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
@@ -29,12 +41,13 @@ RUN set -eux; \
     apt-get purge -y --auto-remove curl xz-utils; \
     rm -rf /var/lib/apt/lists/*; \
     typst --version
-# Runtime contents: the backend, the backup and password reset scripts, the built frontend (FRONT_FILES in backend/routers/frontend.py) and vendor/
+# Runtime contents: the backend, the backup and password reset scripts, the built frontend (FRONT_FILES in backend/routers/frontend.py), vendor/ and the built engine
 COPY backend/ ./backend/
 COPY scripts/backup.py scripts/reset_password.py ./scripts/
 COPY --from=web /app/index.html ./
 COPY vendor-cm.js manifest.json icon.svg icon-192.png icon-512.png docker-entrypoint.sh ./
 COPY vendor/ ./vendor/
+COPY --from=engine /src/vendor/ ./vendor/
 ENV DATA_DIR=/app/data
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
