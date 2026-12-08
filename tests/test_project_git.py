@@ -3,7 +3,7 @@ import shutil
 import subprocess
 
 import pytest
-from conftest import login, put_file, register_user
+from conftest import files_in, login, put_file, register_user
 
 from backend import db
 from backend.services import project_git, project_history
@@ -139,7 +139,7 @@ def test_tree_lays_out_documents_next_to_files():
                            {"id": "d_2", "title": "notes", "folder": "ch", "content": "b"},
                            {"id": "d_3", "title": "../x", "folder": "", "content": "c"}],
              "files": {"Main.typ": "eA==", "ch/img.png": "AA=="}}
-    assert project_git.tree(state) == {"Main.typ": b"x", "ch/img.png": b"\x00", "Main_d_1.typ": b"a", "ch/notes.typ": b"b", "x.typ": b"c"}
+    assert project_git.tree(state) == {"Main.typ": b"x", "ch/img.png": b"\x00", "Main_d_1.typ": b"a", "ch/notes.typ": b"b", "_x.typ": b"c"}
 
 
 @needs_git
@@ -310,7 +310,7 @@ def test_export_carries_git_history_and_import_takes_it_over(c, monkeypatch, tmp
     assert not any(n.startswith(".git/") for n in preview["others"])
     out = c.post("/api/docs/import-zip", files={"f": ("thesis.zip", data)}, data={"name": "thesis.zip", "documents": json.dumps(["Main.typ"])}).json()
     new = out["project_id"]
-    assert c.get(f"/api/projects/{new}").json()["files"] == []  # .git never becomes project files
+    assert files_in(c.get(f"/api/projects/{new}").json()) == []  # .git never becomes project files
     s = c.get(f"/api/projects/{new}/versioning").json()
     assert (s["git"], s["remote"], s["branch"], s["has_token"], s["push"]) == (True, "https://example.org/me/thesis.git", "drafts", False, False)
     project_git.drain()
@@ -380,3 +380,33 @@ def test_push_refuses_a_git_that_would_ignore_the_address_pin(monkeypatch):
     with pytest.raises(Exception) as error:
         project_git._pin("https://10.0.0.5/r.git")
     assert getattr(error.value, "status_code", None) == 400
+
+
+@needs_git
+def test_a_version_that_cannot_be_committed_is_reported_and_skipped(c, monkeypatch):
+    pid, did = _project(c)
+    assert c.put(f"/api/projects/{pid}/versioning", json=_settings(git=True)).status_code == 200
+    project_git.drain()
+    commit = project_git._commit
+
+    def broken(con, repo, row, owner):
+        if row["label"] == "Bad":
+            raise OSError("a file and a folder share a name")
+        return commit(con, repo, row, owner)
+
+    monkeypatch.setattr(project_git, "_commit", broken)
+    monkeypatch.setattr(project_git, "COMMIT_TRIES", 2)
+    assert c.post(f"/api/projects/{pid}/snapshots", json={"label": "Bad"}).status_code == 200
+    project_git.drain()
+    status = db.connect().execute("SELECT push_status FROM project_versioning WHERE project_id=?", (pid,)).fetchone()[0]
+    assert "could not be committed" in status
+    assert c.post(f"/api/docs/{did}/save", json={"content": "two"}).status_code == 200
+    assert c.post(f"/api/projects/{pid}/snapshots", json={"label": "Good"}).status_code == 200  # the second try skips Bad
+    project_git.drain()
+    log = _git(pid, "log", "--format=%s").splitlines()
+    assert "Good" in log and "Bad" not in log  # the mirror moved past the broken version
+
+
+def test_tree_keeps_exact_document_names():
+    state = {"documents": [{"id": "d_1", "title": "Chapter 1", "folder": "Teil A", "content": "a"}], "files": {}}
+    assert project_git.tree(state) == {"Teil A/Chapter 1.typ": b"a"}

@@ -5,7 +5,6 @@ a relative "a/b/c.png" style path.
 """
 from __future__ import annotations
 
-import abc
 import logging
 import os
 import secrets
@@ -27,44 +26,9 @@ class FileEntry(NamedTuple):
     mtime: float
 
 
-class FileStore(abc.ABC):
-    """Layout + atomic writes for project files. Local disk for now;
-    a later object store only replaces this interface."""
+class FileStore:
+    """Project file bytes on local disk at <root>/<key>/<path>, written atomically."""
 
-    @abc.abstractmethod
-    def doc_path(self, doc_id: str, path: str) -> Path:
-        """Final on-disk location (inside the store, traversal-safe)."""
-
-    @abc.abstractmethod
-    def tmp_path(self, doc_id: str, path: str) -> Path:
-        """Fresh hidden tmp sibling for atomic upload (never listed/counted)."""
-
-    @abc.abstractmethod
-    def publish(self, tmp: Path, doc_id: str, path: str) -> None:
-        """mkdir parents + atomic replace tmp -> final."""
-
-    @abc.abstractmethod
-    def put(self, doc_id: str, path: str, data: bytes) -> int:
-        """Atomic small write (text saves). Returns the size."""
-
-    @abc.abstractmethod
-    def get(self, doc_id: str, path: str) -> bytes:
-        """Raises FileNotFoundError when gone."""
-
-    @abc.abstractmethod
-    def delete(self, doc_id: str, path: str) -> bool:
-        """True when something was removed."""
-
-    @abc.abstractmethod
-    def list(self, doc_id: str) -> list[FileEntry]:
-        """Recursive, sorted by path; skips hidden and *.tmp.* files."""
-
-    @abc.abstractmethod
-    def stat(self, doc_id: str, path: str) -> FileEntry | None:
-        ...
-
-
-class LocalFileStore(FileStore):
     def __init__(self, base: Path | None = None) -> None:
         self._base = base
 
@@ -74,6 +38,7 @@ class LocalFileStore(FileStore):
         return deps.get_files_dir()
 
     def doc_path(self, doc_id: str, path: str) -> Path:
+        """Return the on-disk location, refusing paths outside the store."""
         root = (self._root() / doc_id).resolve()
         base = self._root().resolve()
         if root != base and base not in root.parents:
@@ -83,21 +48,14 @@ class LocalFileStore(FileStore):
             raise HTTPException(400, "Bad file name")
         return p
 
-    def tmp_path(self, doc_id: str, path: str) -> Path:
-        final = self.doc_path(doc_id, path)
-        return final.parent / f"{final.name}.tmp.{secrets.token_hex(8)}"
-
-    def publish(self, tmp: Path, doc_id: str, path: str) -> None:
-        final = self.doc_path(doc_id, path)
-        final.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(tmp, final)
-
     def put(self, doc_id: str, path: str, data: bytes) -> int:
-        tmp = self.tmp_path(doc_id, path)
+        """Write atomically through a hidden tmp sibling and return the size."""
+        final = self.doc_path(doc_id, path)
+        tmp = final.parent / f"{final.name}.tmp.{secrets.token_hex(8)}"
         try:
             tmp.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_bytes(data)
-            self.publish(tmp, doc_id, path)
+            os.replace(tmp, final)
         except OSError:
             try:
                 tmp.unlink(missing_ok=True)
@@ -107,12 +65,14 @@ class LocalFileStore(FileStore):
         return len(data)
 
     def get(self, doc_id: str, path: str) -> bytes:
+        """Read a file. Raise FileNotFoundError when it is gone."""
         p = self.doc_path(doc_id, path)
         if not p.is_file():
             raise FileNotFoundError(path)
         return p.read_bytes()
 
     def delete(self, doc_id: str, path: str) -> bool:
+        """Delete a file and its emptied folders. Return False when nothing was there."""
         p = self.doc_path(doc_id, path)
         try:
             p.unlink()
@@ -130,6 +90,7 @@ class LocalFileStore(FileStore):
         return True
 
     def list(self, doc_id: str) -> list[FileEntry]:
+        """List the files below a key, sorted, without hidden, tmp and symlinked entries."""
         d = self._root() / doc_id
         out: list[FileEntry] = []
         if not d.is_dir():
@@ -152,15 +113,7 @@ class LocalFileStore(FileStore):
         out.sort()
         return out
 
-    def stat(self, doc_id: str, path: str) -> FileEntry | None:
-        try:
-            st = self.doc_path(doc_id, path).stat()
-        except OSError:
-            return None
-        return FileEntry(path, st.st_size, st.st_mtime)
-
-
-store: FileStore = LocalFileStore()
+store = FileStore()
 
 
 def file_type(path: str) -> str:

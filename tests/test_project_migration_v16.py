@@ -1,4 +1,4 @@
-from conftest import login, put_file, register_user
+from conftest import docs_in, files_in, login, put_file, register_user
 
 from backend import db
 
@@ -9,8 +9,8 @@ def test_creation_snapshots_private_and_guest_drawer(c):
     c.post('/api/templates', json={'name': 'secret.typ', 'content': 'secret'})
     did = c.post('/api/docs/create', json={'title': 'First', 'content': '#include "used.typ"'}).json()['id']
     p = next(p for p in c.get('/api/projects').json()['projects'] if p['title'] == 'First')
-    assert p['documents'][0]['id'] == did
-    assert [f['path'] for f in p['files']] == ['used.typ']
+    assert docs_in(p)[0]['id'] == did
+    assert [f['path'] for f in files_in(p)] == ['used.typ']
     pid = p['id']
     c.post(f'/api/projects/{pid}/docs', json={'title': 'Other'})
     put_file(c, pid, 'other.typ', b'private project')
@@ -21,8 +21,8 @@ def test_creation_snapshots_private_and_guest_drawer(c):
     p = c.get(f'/api/projects/{pid}').json()
     assert p['role'] == 'guest'
     assert not p['can_edit_library']
-    assert [d['id'] for d in p['documents']] == [did]
-    assert [f['path'] for f in p['files']] == ['used.typ']
+    assert [d['id'] for d in docs_in(p)] == [did]
+    assert [f['path'] for f in files_in(p)] == ['used.typ']
     login(c, 'alice')
     c.post(f'/api/docs/{did}/share', json={'username': 'bob', 'role': 'editor'})
     login(c, 'bob')
@@ -31,7 +31,7 @@ def test_creation_snapshots_private_and_guest_drawer(c):
     copied = c.get('/api/projects').json()['projects']
     owned = [p for p in copied if p['role'] == 'owner']
     copied = next(p for p in owned if p['title'] != 'Tutorial')
-    assert [f['path'] for f in copied['files']] == ['used.typ']
+    assert [f['path'] for f in files_in(copied)] == ['used.typ']
 
 
 def test_v16_migration_keeps_ids_and_snapshots_templates(c, monkeypatch):

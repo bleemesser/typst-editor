@@ -13,8 +13,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from backend import db, deps, sync
-from backend.constants import MAX_FOLDER_DEPTH
-from backend.services import project_files, projects, quota, trash
+from backend.constants import MAX_FOLDER_DEPTH, ROWS_MAX
+from backend.services import project_files, projects, quota, trash, tree
 from backend.services.docfiles import safe_name
 from backend.services.sidebar import notify_sidebar
 
@@ -73,6 +73,8 @@ def create_folder(project_id: str, b: FolderPath, req: Request, user: str = Depe
     with db.tx() as con:
         projects.require(con, project_id, user, edit=True)
         # parents are implied, but an explicit row keeps an empty chain visible
+        if con.execute("SELECT COUNT(*) FROM project_folders WHERE project_id=?", (project_id,)).fetchone()[0] >= ROWS_MAX:
+            raise HTTPException(400, "Too many folders in this project")
         parts = path.split("/")
         for i in range(1, len(parts) + 1):
             con.execute("INSERT OR IGNORE INTO project_folders VALUES (?,?,?)", (project_id, "/".join(parts[:i]), db.now_iso()))
@@ -97,10 +99,10 @@ async def rename_folder(project_id: str, b: FolderRename, req: Request, user: st
 
 
 def _folder_moves(con: sqlite3.Connection, project_id: str, old: str, new: str) -> tuple[dict[str, str], dict[str, str]]:
-    """Files (old -> new path) and documents (id -> new folder) a folder rename moves."""
+    """Files (old -> new path) and documents (id -> new path) a folder rename moves."""
     files = {p: _moved_depth(p, old, new) for (p,) in con.execute("SELECT path FROM project_files WHERE project_id=?", (project_id,)) if _within(p, old)}
-    docs = {i: _moved_depth(f, old, new, folder=True) for i, f in con.execute("SELECT id,folder FROM docs WHERE project_id=? AND trashed=0", (project_id,))
-            if f and _within(f, old)}
+    docs = {i: tree.doc_path(_moved_depth(f, old, new, folder=True), t) for i, f, t in con.execute(
+        "SELECT id,folder,title FROM docs WHERE project_id=? AND trashed=0", (project_id,)) if f and _within(f, old)}
     return files, docs
 
 
@@ -127,19 +129,25 @@ def _rename_folder(project_id: str, old: str, new: str, user: str, fix_refs: boo
                 projects.require(con, project_id, user, edit=True)
                 now = db.now_iso()
                 moves = {p: _moved_depth(p, old, new) for (p,) in con.execute("SELECT path FROM project_files WHERE project_id=?", (project_id,)) if _within(p, old)}
-                for i, f, title in con.execute("SELECT id,folder,title FROM docs WHERE project_id=? AND trashed=0", (project_id,)).fetchall():
+                doc_moves: dict[str, str] = {}
+                staying = {p.casefold() for (p,) in con.execute("SELECT path FROM project_files WHERE project_id=?", (project_id,)) if not _within(p, old)}
+                staying |= {p.casefold() for p in tree.doc_paths(con, project_id) if not _within(p, old)}
+                rows = con.execute("SELECT id,folder,title FROM docs WHERE project_id=? AND trashed=0", (project_id,)).fetchall()
+                for i, f, title in rows:
                     target = _moved_depth(f, old, new, folder=True) if f and _within(f, old) else f
                     docs.append((i, f, target))
                     if target != f:
-                        # Titles are unique per folder, so a rename can collide only here.
-                        if con.execute("SELECT 1 FROM docs WHERE project_id=? AND folder=? AND title=? COLLATE NOCASE AND trashed=0 AND id<>?",
-                                       (project_id, target, title, i)).fetchone():
-                            raise HTTPException(409, "Document title already exists in target folder")
-                        con.execute("UPDATE docs SET folder=? WHERE id=?", (target, i))
-                staying = {p.casefold() for (p,) in con.execute("SELECT path FROM project_files WHERE project_id=?", (project_id,)) if not _within(p, old)}
-                if any(n.casefold() in staying for n in moves.values()):
+                        doc_moves[tree.doc_path(f, title)] = tree.doc_path(target, title)
+                if any(n.casefold() in staying for n in [*moves.values(), *doc_moves.values()]):
                     raise HTTPException(409, "Name already exists in this project")
-                paths = project_files.relocate_files(con, project_id, moves, backups, fix_refs)
+                if hit := tree.taken(con, project_id, new):
+                    if not _within(hit, old):
+                        raise HTTPException(409, f"Name already exists in this project: {hit}")
+                paths = project_files.relocate_files(con, project_id, moves, backups, fix_refs, doc_moves)
+                for i, f, _title in rows:
+                    target = _moved_depth(f, old, new, folder=True) if f and _within(f, old) else f
+                    if target != f:
+                        con.execute("UPDATE docs SET folder=? WHERE id=?", (target, i))
                 if not fix_refs:
                     docs = []
                 rows = [r[0] for r in con.execute("SELECT path FROM project_folders WHERE project_id=?", (project_id,))]
@@ -154,8 +162,7 @@ def _rename_folder(project_id: str, old: str, new: str, user: str, fix_refs: boo
         except Exception:
             project_files.undo(backups)
             raise
-    quota.invalidate_quota_cache(owner)
-    return docs, paths, moves
+    return docs, paths, {**moves, **doc_moves}
 
 
 def _folder_docs(project_id: str, folder: str) -> list[str]:
@@ -210,7 +217,6 @@ async def delete_folder(project_id: str, path: str, req: Request, user: str = De
     docs, trash_ids, folders, owner = await asyncio.to_thread(run)
     for did in docs:
         await sync.drop(did)
-    quota.invalidate_quota_cache(owner)
     await asyncio.to_thread(projects.notify, project_id)
     for u in {user, owner}:
         notify_sidebar(u)
@@ -225,7 +231,10 @@ def move_document_preview(project_id: str, doc_id: str, b: DocFolder, req: Reque
     con = db.connect()
     try:
         projects.require(con, project_id, user, edit=True)
-        return {"folder": folder, "changes": project_files.ref_changes(con, project_id, {}, {doc_id: folder})}
+        d = con.execute("SELECT title FROM docs WHERE id=? AND project_id=?", (doc_id, project_id)).fetchone()
+        if not d:
+            raise HTTPException(404, "Document not found")
+        return {"folder": folder, "changes": project_files.ref_changes(con, project_id, {}, {doc_id: tree.doc_path(folder, d["title"])})}
     finally:
         con.close()
 
@@ -236,19 +245,16 @@ async def move_document(project_id: str, doc_id: str, b: DocFolder, req: Request
     deps.limited(req, "move")
     folder = folder_path(b.folder) if b.folder.strip("/") else ""
 
-    def run() -> tuple[str, set[str]]:
+    def title() -> str:
+        con = db.connect()
         try:
-            with db.tx() as con:
-                projects.require(con, project_id, user, edit=True)
-                row = con.execute("SELECT folder FROM docs WHERE id=? AND project_id=? AND trashed=0", (doc_id, project_id)).fetchone()
-                if not row:
-                    raise HTTPException(404, "Document not found")
-                con.execute("UPDATE docs SET folder=? WHERE id=?", (folder, doc_id))
-                return row[0], {r[0] for r in con.execute("SELECT path FROM project_files WHERE project_id=?", (project_id,))}
-        except sqlite3.IntegrityError as e:
-            raise HTTPException(409, "Document title already exists in this folder") from e
+            row = con.execute("SELECT title FROM docs WHERE id=? AND project_id=? AND trashed=0", (doc_id, project_id)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            raise HTTPException(404, "Document not found")
+        return row[0]
 
-    old, paths = await asyncio.to_thread(run)
-    changed = await project_files.relocate_docs([(doc_id, old, folder)], {}, paths, "move") if old != folder and b.fix_refs else 0
-    await asyncio.to_thread(projects.notify, project_id)
+    got = await project_files.move_doc(project_id, doc_id, tree.doc_path(folder, await asyncio.to_thread(title)), user, fix_refs=b.fix_refs)
+    changed = got["updated_references"]
     return {"folder": folder, "updated_references": changed}

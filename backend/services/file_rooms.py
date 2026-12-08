@@ -43,6 +43,21 @@ def _now(project_id: str, path: str) -> tuple[str, str] | None:
     return None if text is None else (row["version"], text)
 
 
+def versions(rooms: list[str]) -> dict[str, str | None]:
+    """File version per room key from the table alone (no files lock, no disk); None when the file is gone or archived."""
+    out: dict[str, str | None] = dict.fromkeys(rooms)
+    con = db.connect()
+    try:
+        for room in rooms:
+            project_id, path = split(room)
+            row = con.execute("SELECT f.version FROM project_files f JOIN projects p ON p.id=f.project_id "
+                              "WHERE f.project_id=? AND f.path=? AND p.archived=0", (project_id, path)).fetchone()
+            out[room] = row["version"] if row else None
+    finally:
+        con.close()
+    return out
+
+
 def current(room: str) -> tuple[str, str] | None:
     """(version, text) of the file on disk, read together under the files lock; None when it is gone or not editable text."""
     project_id, path = split(room)
@@ -73,7 +88,9 @@ def save_room(room: str, yjs: bytes, text: str, base: str | None = None) -> str 
     with project_files.lock(project_id):
         try:
             with db.tx() as con:
-                row = con.execute("SELECT version FROM project_files WHERE project_id=? AND path=?", (project_id, path)).fetchone()
+                row = con.execute("SELECT f.version, f.size, LENGTH(r.yjs) AS state FROM project_files f "
+                                  "LEFT JOIN file_rooms r ON r.project_id=f.project_id AND r.path=f.path "
+                                  "WHERE f.project_id=? AND f.path=?", (project_id, path)).fetchone()
                 if not row:
                     return None
                 if row["version"] != base:  # None: the room could not read the file (gone, not UTF-8), never write over it
@@ -84,12 +101,12 @@ def save_room(room: str, yjs: bytes, text: str, base: str | None = None) -> str 
                 con.execute("INSERT INTO file_rooms(project_id,path,yjs,version) VALUES (?,?,?,?) "
                             "ON CONFLICT(project_id,path) DO UPDATE SET yjs=excluded.yjs,version=excluded.version",
                             (project_id, path, yjs, v))
-                quota.check_quota(project_files.owner_of(con, project_id), 0, con)  # the CRDT state counts too
+                if len(data) + len(yjs) > (row["size"] or 0) + (row["state"] or 0):  # a save that does not grow storage always lands
+                    quota.check_quota(project_files.owner_of(con, project_id), 0, con)
                 changed = v != row["version"]
         except Exception:
             project_files.undo(backups)
             raise
-    quota.invalidate_quota_cache(owner(room))
     if changed:
         projects.notify(project_id)
     return v

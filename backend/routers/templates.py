@@ -6,7 +6,6 @@ One table, extension decides the kind (see services/resources.py). Old
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -63,65 +62,28 @@ def save_template(b: TplSave, req: Request, user: str = Depends(deps.me)) -> dic
     if len(b.content.encode("utf-8")) > MAX_TXT:
         raise HTTPException(400, "Text resource exceeds 200 KB")
     folder = (b.folder or "").strip()[:FOLDER_MAX]
-    # Fail-fast quota estimate from a stale read; the authoritative old row
-    # (and the version check) happen inside db.tx below.
     try:
-        _c = db.connect()
-        try:
-            _stale = _c.execute("SELECT content FROM templates WHERE owner=? AND name=?",
-                                (user, n)).fetchone()
-        finally:
-            _c.close()
+        with db.tx() as con:
+            cur = con.execute("SELECT content, folder, updated_at FROM templates "
+                              "WHERE owner=? AND name=?", (user, n)).fetchone()
+            if b.folder is None and cur:
+                folder = cur["folder"] or ""
+            if b.version:
+                if not cur:
+                    raise HTTPException(404, "Template gone")
+                if (cur["updated_at"] or "") != b.version:
+                    raise HTTPException(409, {"message": "Changed elsewhere - reload first",
+                                              "current": {"content": cur["content"] or "",
+                                                          "version": cur["updated_at"] or ""}})
+            now = db.now_iso()
+            con.execute("INSERT INTO templates (owner, name, content, line, folder, updated_at) VALUES (?,?,?,?,?,?) "
+                        "ON CONFLICT (owner, name) DO UPDATE SET content=excluded.content, line=excluded.line, "
+                        "folder=excluded.folder, updated_at=excluded.updated_at",
+                        (user, n, b.content, res.insert_line(n), folder, now))
+            deps.ensure_folder(con, user, "tpl", folder)
+            quota_svc.check_quota(user, 0, con)
     except sqlite3.OperationalError as e:
         raise deps.busy_503("save_template", e) from e
-    _stale_len = len(((_stale["content"] or "") if _stale else "").encode("utf-8"))
-    _box: dict = {"old": None}
-
-    def _restore_tpl() -> None:
-        old = _box.get("old")
-        _rb = db.connect()
-        try:
-            if old is None:
-                _rb.execute("DELETE FROM templates WHERE owner=? AND name=?", (user, n))
-            else:
-                _rb.execute("UPDATE templates SET content=?, folder=?, updated_at=? WHERE owner=? AND name=?",
-                            (old["content"], old["folder"], old["updated_at"], user, n))
-            _rb.commit()
-        finally:
-            _rb.close()
-
-    now = ""
-    try:
-        with quota_svc.quota_guard(user, max(0, len(b.content.encode("utf-8")) - _stale_len),
-                                   rollback=_restore_tpl):
-            try:
-                with db.tx() as con:
-                    cur = con.execute("SELECT content, folder, updated_at FROM templates "
-                                      "WHERE owner=? AND name=?", (user, n)).fetchone()
-                    if b.folder is None and cur:
-                        folder = cur["folder"] or ""
-                    if b.version:
-                        if not cur:
-                            raise HTTPException(404, "Template gone")
-                        if (cur["updated_at"] or "") != b.version:
-                            raise HTTPException(409, {"message": "Changed elsewhere - reload first",
-                                                      "current": {"content": cur["content"] or "",
-                                                                  "version": cur["updated_at"] or ""}})
-                    # Authoritative pre-write state for a correct quota rollback
-                    # (the stale read above is fail-fast only).
-                    _box["old"] = ({"content": cur["content"] or "", "folder": cur["folder"] or "",
-                                    "updated_at": cur["updated_at"] or ""} if cur else None)
-                    now = db.now_iso()
-                    con.execute("INSERT INTO templates (owner, name, content, line, folder, updated_at) VALUES (?,?,?,?,?,?) "
-                                "ON CONFLICT (owner, name) DO UPDATE SET content=excluded.content, line=excluded.line, "
-                                "folder=excluded.folder, updated_at=excluded.updated_at",
-                                (user, n, b.content, res.insert_line(n), folder, now))
-                    deps.ensure_folder(con, user, "tpl", folder)
-            except sqlite3.OperationalError as e:
-                raise deps.busy_503("save_template", e) from e
-    except sqlite3.OperationalError as e:
-        raise deps.busy_503("save_template", e) from e
-    quota_svc.invalidate_quota_cache(user)
     notify_sidebar(user)  # content + folder changes reach other tabs (list repaint never touches editors)
     return {"name": n, "version": now}
 
@@ -137,60 +99,28 @@ def duplicate_template(name: str, b: TplDuplicate, req: Request, user: str = Dep
     if res.kind_of(src) != res.kind_of(dst):
         raise HTTPException(400, "Duplicate keeps the file type")
     try:
-        _c = db.connect()
-        try:
-            _stale = _c.execute("SELECT content FROM templates WHERE owner=? AND name=?",
-                                (user, src)).fetchone()
-        finally:
-            _c.close()
+        with db.tx() as con:
+            row = con.execute("SELECT content, folder FROM templates WHERE owner=? AND name=?",
+                              (user, src)).fetchone()
+            if not row:
+                raise HTTPException(404, "Template gone")
+            if not b.name:
+                number = 1
+                while con.execute('SELECT 1 FROM templates WHERE owner=? AND name=?', (user, dst)).fetchone():
+                    number += 1
+                    dst = res.copy_name(src, number, lang)
+            if con.execute("SELECT 1 FROM templates WHERE owner=? AND name=?",
+                           (user, dst)).fetchone():
+                raise HTTPException(409, "Name already exists")
+            con.execute("INSERT INTO templates (owner, name, content, line, folder, updated_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (user, dst, row["content"] or "", res.insert_line(dst),
+                         row["folder"] or "", db.now_iso()))
+            quota_svc.check_quota(user, 0, con)
+    except sqlite3.IntegrityError as e:
+        raise HTTPException(409, "Name already exists") from e
     except sqlite3.OperationalError as e:
         raise deps.busy_503("duplicate_template", e) from e
-    if not _stale:
-        raise HTTPException(404, "Template gone")
-    _pre_len = len(((_stale["content"] or "")).encode("utf-8"))
-    _box: dict = {"inserted": False}
-
-    def _restore_dup() -> None:
-        if not _box.get("inserted"):
-            return
-        try:
-            _rb = db.connect()
-            try:
-                _rb.execute("DELETE FROM templates WHERE owner=? AND name=?", (user, dst))
-                _rb.commit()
-            finally:
-                _rb.close()
-        except Exception:
-            pass
-
-    try:
-        with quota_svc.quota_guard(user, _pre_len, rollback=_restore_dup):
-            try:
-                with db.tx() as con:
-                    row = con.execute("SELECT content, folder FROM templates WHERE owner=? AND name=?",
-                                      (user, src)).fetchone()
-                    if not row:
-                        raise HTTPException(404, "Template gone")
-                    if not b.name:
-                        number = 1
-                        while con.execute('SELECT 1 FROM templates WHERE owner=? AND name=?', (user, dst)).fetchone():
-                            number += 1
-                            dst = res.copy_name(src, number, lang)
-                    if con.execute("SELECT 1 FROM templates WHERE owner=? AND name=?",
-                                   (user, dst)).fetchone():
-                        raise HTTPException(409, "Name already exists")
-                    con.execute("INSERT INTO templates (owner, name, content, line, folder, updated_at) "
-                                "VALUES (?,?,?,?,?,?)",
-                                (user, dst, row["content"] or "", res.insert_line(dst),
-                                 row["folder"] or "", db.now_iso()))
-                    _box["inserted"] = True
-            except sqlite3.IntegrityError as e:
-                raise HTTPException(409, "Name already exists") from e
-            except sqlite3.OperationalError as e:
-                raise deps.busy_503("duplicate_template", e) from e
-    except sqlite3.OperationalError as e:
-        raise deps.busy_503("duplicate_template", e) from e
-    quota_svc.invalidate_quota_cache(user)
     notify_sidebar(user)
     return {"name": dst}
 
@@ -237,7 +167,6 @@ def delete_template(name: str, req: Request, user: str = Depends(deps.me)) -> di
             con.execute("DELETE FROM templates WHERE owner=? AND name=?", (user, n))
     except sqlite3.OperationalError as e:
         raise deps.busy_503("delete_template", e) from e
-    quota_svc.invalidate_quota_cache(user)
     notify_sidebar(user)
     return {"ok": True, "trash_id": trash_id}
 
@@ -262,32 +191,39 @@ def move_template(name: str, b: FolderSet, req: Request, user: str = Depends(dep
 
 @router.get("/api/docs/{doc_id}/resources")
 def doc_resources(doc_id: str, req: Request, user: str = Depends(deps.me)) -> dict:
-    """What one document compiles against: its project, its compile entry (`F/__doc__.typ`) and the
-    project files it reaches (`files`, with size and version). `readonly` = no project edit right."""
+    """What one document compiles against: its project, its compile entry (its path `F/Title.typ`) and the
+    project files and other documents it reaches (`files`, with size and version, `doc_id` on documents).
+    `readonly` = no project edit right."""
     from backend.services import fonts as fonts_svc
-    from backend.services import project_files, projects
+    from backend.services import project_files, projects, tree
 
     deps.limited(req, "files_list")
     deps.check_doc_id(doc_id)
     deps.need_access(user, doc_id)
     con = db.connect()
     try:
-        d = con.execute("SELECT project_id, folder, content FROM docs WHERE id=?", (doc_id,)).fetchone()
+        d = con.execute("SELECT project_id, folder, title, content FROM docs WHERE id=?", (doc_id,)).fetchone()
         if not d:
             raise HTTPException(404, "Doc gone")
         rows = project_files.listing(con, d["project_id"]) if d["project_id"] else []
-        paths = {r["path"] for r in rows}
-        reached = res.reachable(paths, project_files.texts(con, d["project_id"]) if rows else {},
-                                d["folder"], project_files.doc_text(doc_id, d["content"]))
-        reached |= {p for p in paths if fonts_svc.is_font_path(p)}
+        allowed = project_files.visible(con, d["project_id"], user) if rows else None
+        rows = [r for r in rows if allowed is None or r["path"] in allowed]
+        own = tree.doc_path(d["folder"], d["title"])
+        docs = [e for e in tree.entries(con, d["project_id"], user, "guest", set()) if e["path"] != own] if d["project_id"] else []
+        texts = {p: t for p, t in (project_files.texts(con, d["project_id"]) if rows else {}).items() if allowed is None or p in allowed}
+        texts.update({e["path"]: t for e in docs if (t := tree.doc_text_of(con, e["doc_id"])) is not None})
+        paths = {r["path"] for r in rows} | {e["path"] for e in docs}
+        reached = res.reachable(paths, texts, d["folder"], project_files.doc_text(doc_id, d["content"]))
+        reached |= {r["path"] for r in rows if fonts_svc.is_font_path(r["path"])}
         try:
             readonly = projects.role(con, d["project_id"], user) not in ("owner", "editor")
         except HTTPException:
             readonly = True
     finally:
         con.close()
-    return {"project_id": d["project_id"], "folder": d["folder"], "entry": project_files.entry(d["folder"]),
-            "files": [{k: r[k] for k in ("path", "size", "version")} for r in rows if r["path"] in reached], "readonly": readonly}
+    files = [{k: r[k] for k in ("path", "size", "version")} for r in rows if r["path"] in reached]
+    files += [{k: e[k] for k in ("path", "size", "version", "doc_id")} for e in docs if e["path"] in reached]
+    return {"project_id": d["project_id"], "folder": d["folder"], "entry": own, "files": files, "readonly": readonly}
 
 
 @router.get("/api/tplfolders")
@@ -346,11 +282,3 @@ def drop_tpl_folder(name: str, req: Request, user: str = Depends(deps.me)) -> di
         return {"ok": True}
     finally:
         con.close()
-
-
-def tpl_name(name: str) -> str:
-    """Backwards-compat name (old UI/MCP import it); .typ-only like before."""
-    n = res.clean_segment(Path(name or "").name)
-    if not n.endswith(".typ"):
-        raise HTTPException(404, "Template gone")
-    return n

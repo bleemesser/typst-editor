@@ -3,7 +3,7 @@ import json
 import zipfile
 
 import pytest
-from conftest import make_doc, project_of, put_file, register_user
+from conftest import docs_in, files_in, make_doc, project_of, put_file, register_user
 
 
 def bundle(entries):
@@ -138,8 +138,8 @@ def test_zip_preview_suggests_roots_and_import_takes_any_number_of_documents(c):
     many = import_zip(c, data, ["book.typ", "notes.typ"])
     assert many.status_code == 200, many.text
     project = c.get(f"/api/projects/{many.json()['project_id']}").json()
-    assert sorted(d["title"] for d in project["documents"]) == ["book", "notes"]
-    assert [f["path"] for f in project["files"]] == ["ch1.typ"]
+    assert sorted(d["title"] for d in docs_in(project)) == ["book", "notes"]
+    assert [f["path"] for f in files_in(project)] == ["ch1.typ"]
     assert c.post("/api/docs/import-zip", files={"f": ("s.zip", data)}, data={"documents": "not json"}).status_code == 400
 
 
@@ -150,7 +150,7 @@ def test_zip_import_into_a_folder_puts_root_documents_in_that_folder(c):
     result = c.post(f"/api/projects/{pid}/import-zip", files={"f": ("b.zip", data, "application/zip")},
                     data={"folder": "sub", "documents": json.dumps(["main.typ", "sub/part.typ"])})
     assert result.status_code == 200, result.text
-    folders = sorted(d["folder"] for d in c.get(f"/api/projects/{pid}").json()["documents"])
+    folders = sorted(d["folder"] for d in docs_in(c.get(f"/api/projects/{pid}").json()))
     assert folders == ["sub", "sub/sub"]  # never "sub/" for an entry at the ZIP root
 
 

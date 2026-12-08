@@ -36,17 +36,41 @@ def test_invite_list_hint_only(c):
     assert "token" not in invites[0]
 
 
-def test_unshare_kills_invite(c):
+def test_unshare_kills_only_the_link_the_user_came_through(c):
     register_user(c, "alice")
     register_user(c, "bob")
     register_user(c, "carol")
+    register_user(c, "dave")
     login(c, "alice")
     did = make_doc(c, "Einladung3")
     c.post(f"/api/docs/{did}/share", json={"username": "bob", "role": "editor"})
-    tok = c.post(f"/api/docs/{did}/invite", json={"role": "reviewer"}).json()["token"]
-    c.delete(f"/api/docs/{did}/share/bob")
+    used = c.post(f"/api/docs/{did}/invite", json={"role": "reviewer"}).json()["token"]
+    other = c.post(f"/api/docs/{did}/invite", json={"role": "reviewer"}).json()["token"]
+    c.delete(f"/api/docs/{did}/share/bob")  # a direct share: no link ends
     login(c, "carol")
-    assert c.post("/api/join", json={"token": tok}).status_code == 404
+    assert c.post("/api/join", json={"token": used}).status_code == 200
+    login(c, "alice")
+    assert c.delete(f"/api/docs/{did}/share/carol").status_code == 200
+    login(c, "carol")
+    assert c.post("/api/join", json={"token": used}).status_code == 404  # carol cannot rejoin
+    login(c, "dave")
+    assert c.post("/api/join", json={"token": other}).status_code == 200  # other holders keep theirs
+
+
+def test_unshare_of_a_grant_without_record_ends_every_link(c):
+    register_user(c, "alice")
+    register_user(c, "bob")
+    login(c, "alice")
+    did = make_doc(c, "Legacy")
+    c.post(f"/api/docs/{did}/share", json={"username": "bob", "role": "editor"})
+    tok = c.post(f"/api/docs/{did}/invite", json={"role": "reviewer"}).json()["token"]
+    con = db.connect()
+    con.execute("UPDATE shares SET via=NULL WHERE doc_id=?", (did,))
+    con.commit()
+    con.close()
+    c.delete(f"/api/docs/{did}/share/bob")
+    assert c.get(f"/api/docs/{did}/invites").json()["invites"] == []
+    assert tok
 
 
 def test_expired_invite_404(c):
@@ -90,18 +114,11 @@ def test_join_invalid(c):
     assert c.post("/api/join", json={"token": "invalid"}).status_code == 404
 
 
-def test_join_legacy_path_always_410(c):
-    # Current behaviour: POST /api/join/{token} is legacy and always answers 410
-    # (auch mit gueltigem Token). Token gehoert in den POST-Body.
+def test_join_token_in_path_is_gone(c):
     register_user(c, "alice")
-    login(c, "alice")
     did = make_doc(c, "LegacyJoin")
     tok = c.post(f"/api/docs/{did}/invite", json={"role": "reviewer"}).json()["token"]
-    assert c.post(f"/api/join/{tok}").status_code == 410
-    assert c.post("/api/join/invalidtoken123").status_code == 410
-    # Unauthenticated: Depends(me) fires first -> 401 (not 410).
-    c.post("/api/logout")
-    assert c.post(f"/api/join/{tok}").status_code == 401
+    assert c.post(f"/api/join/{tok}").status_code == 404
 
 
 def test_expired_excluded_from_list_and_count(c):

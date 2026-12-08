@@ -153,18 +153,19 @@ def test_unshare_noop_keeps_invites(c):
     assert c.post("/api/join", json={"token": tok}).json()["id"] == did  # link still valid
 
 
-def test_unshare_real_removal_kills_invites(c):
-    # Fail-closed wipe stays: a real removal kills every pending link (no rejoin).
+def test_unshare_real_removal_kills_the_link_used(c):
+    # a removed user cannot rejoin through the link they came with
     register_user(c, "alice")
     register_user(c, "bob")
-    register_user(c, "carol")
     login(c, "alice")
     did = make_doc(c, "WipeUnshare")
-    assert c.post(f"/api/docs/{did}/share", json={"username": "bob", "role": "editor"}).status_code == 200
     tok = _invite(c, did)
+    login(c, "bob")
+    assert c.post("/api/join", json={"token": tok}).status_code == 200
+    login(c, "alice")
     assert c.delete(f"/api/docs/{did}/share/bob").status_code == 200
     assert c.get(f"/api/docs/{did}/invites").json()["invites"] == []
-    login(c, "carol")
+    login(c, "bob")
     assert c.post("/api/join", json={"token": tok}).status_code == 404
 
 

@@ -11,7 +11,7 @@ from backend.services import notifications as notif_svc
 from backend.services import project_files
 from backend.services import quota as quota_svc
 from backend.services import sidebar as sidebar_svc
-from backend.services.docfiles import LocalFileStore, safe_name
+from backend.services.docfiles import FileStore, safe_name
 
 
 def _watch(user):
@@ -28,8 +28,7 @@ def _unwatch(user, entry):
 
 def _old_db(tmp_path, monkeypatch):
     """Realistic old-schema DB: fresh init, then downgraded to v12 state."""
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "old.db")
-    monkeypatch.setattr(deps, "FILES_DIR", tmp_path / "files")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
     db.init_db()
     con = db.connect()
     try:
@@ -52,7 +51,7 @@ def _old_db(tmp_path, monkeypatch):
     orph = tmp_path / "files" / "d_orphan"
     orph.mkdir(parents=True)
     (orph / "x.png").write_bytes(b"orphan")  # no doc row: skipped
-    return tmp_path / "old.db"
+    return tmp_path / "app.db"
 
 
 def test_migrate_v13_to_v34_moves_old_attachments(tmp_path, monkeypatch):
@@ -90,7 +89,7 @@ def test_migrate_backup_written(tmp_path, monkeypatch):
         con.commit()
     finally:
         con.close()
-    backs = list(tmp_path.glob("old-migrate-*.db"))
+    backs = list(tmp_path.glob("app-migrate-*.db"))
     assert len(backs) == 1
     bcon = sqlite3.connect(str(backs[0]))
     try:
@@ -103,10 +102,9 @@ def test_migrate_backup_written(tmp_path, monkeypatch):
 
 
 def test_fresh_init_writes_no_backup(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "fresh.db")
-    monkeypatch.setattr(deps, "FILES_DIR", tmp_path / "files")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
     db.init_db()
-    assert list(tmp_path.glob("fresh-migrate-*.db")) == []
+    assert list(tmp_path.glob("app-migrate-*.db")) == []
 
 
 def test_quota_reads_table_not_disk(c):
@@ -200,11 +198,10 @@ def test_safe_name_paths():
 def test_local_filestore(tmp_path):
     from fastapi import HTTPException
 
-    st = LocalFileStore(tmp_path)
+    st = FileStore(tmp_path)
     assert st.put("d_1", "sub/a.txt", b"hello") == 5
     assert st.get("d_1", "sub/a.txt") == b"hello"
     assert [e.path for e in st.list("d_1")] == ["sub/a.txt"]
-    assert st.stat("d_1", "sub/a.txt").size == 5
     assert st.delete("d_1", "sub/a.txt") is True
     assert st.delete("d_1", "sub/a.txt") is False
     assert st.list("d_1") == []

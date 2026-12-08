@@ -7,10 +7,11 @@ duplicates de-conflict titles, reviewers cannot duplicate.
 from conftest import login, make_doc, project_of, put_file, register_user
 
 import backend.main as main
+from backend import deps
 
 
 def _files_dir():
-    return main.get_files_dir()
+    return deps.get_files_dir()
 
 
 def test_duplicate_copies_content_and_shares_files(c):

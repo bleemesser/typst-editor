@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, ValidationError
 from backend import db, deps, sync
 from backend.constants import MAX_REQUEST_BYTES
 from backend.services import change_packages as packages
-from backend.services import projects, quota
+from backend.services import projects
 
 log = logging.getLogger("typst.main")
 
@@ -23,6 +23,7 @@ class Change(BaseModel):
     id: str = ""
     old_string: str = Field(max_length=200000)
     new_string: str = Field(max_length=200000)
+    at: int | None = Field(default=None, ge=0)  # offset of old_string in the file base
 
 
 class ProposalFile(BaseModel):
@@ -93,6 +94,18 @@ def list_packages(project_id: str, user: str = Depends(deps.me), include_closed:
         return {"packages": [{**dict(row), "open": bool(row["open"])} for row in rows]}
 
 
+@router.get("/api/proposals/pending")
+def pending_packages(user: str = Depends(deps.me)) -> dict:
+    """Open proposals per project the user owns or is a member of."""
+    with db.tx() as con:
+        rows = con.execute(
+            f"""SELECT s.project_id, COUNT(*) AS n FROM suggestion_packages s JOIN projects p ON p.id=s.project_id
+               LEFT JOIN project_members m ON m.project_id=p.id AND m.username=?
+               WHERE p.archived=0 AND (p.owner=? OR m.username IS NOT NULL) AND {packages.OPEN_SQL}
+               GROUP BY s.project_id""", (user, user)).fetchall()
+    return {"projects": {r["project_id"]: r["n"] for r in rows}}
+
+
 @router.get("/api/projects/{project_id}/proposals/{package_id}")
 def read_package(project_id: str, package_id: str, user: str = Depends(deps.me)) -> dict:
     with db.tx() as con:
@@ -155,16 +168,8 @@ async def accept_package(
     )
     try:
         for room, update, _ in updates:
-            await sync.bcast(
-                room.conns,
-                None,
-                sync.blob(
-                    sync.write_var(sync.MSG_SYNC), sync.write_var(sync.UPDATE), sync.write_var(len(update)), update
-                ),
-            )
-    except Exception as e:
-        # The mutation already committed: a broken broadcast must not surface
-        # as a 500 (clients would retry and hit 409 "no longer pending").
+            await sync.bcast(room.conns, None, sync.update_msg(update))
+    except Exception as e:  # committed already: a 500 here would make clients retry into 409
         log.warning("proposal accept bcast: %s", e)
     for document in deleted_documents:
         try:
@@ -182,10 +187,8 @@ def delete_package(project_id: str, package_id: str, req: Request, user: str = D
         proposal = packages.get(con, project_id, package_id)
         if proposal["author"] != user and role != "owner":
             raise HTTPException(403, "Only the author or owner may delete the package")
-        owner = con.execute("SELECT owner FROM projects WHERE id=?", (project_id,)).fetchone()[0]
         con.execute("DELETE FROM comments WHERE package_id=?", (package_id,))
         con.execute("DELETE FROM suggestion_packages WHERE id=?", (package_id,))
-    quota.invalidate_quota_cache(owner)
     projects.notify(project_id)
     from backend.services import notifications
     notifications.notify_reviewed(project_id, user, proposal["author"], package_id, proposal["title"], "discarded")

@@ -1,7 +1,6 @@
 """Agent render tools: compile check, page images, exports and transfer links."""
 from __future__ import annotations
 
-import asyncio
 import base64
 import mimetypes
 
@@ -10,7 +9,6 @@ from fastapi import HTTPException
 from backend import render
 from backend.mcp_fs import Ctx, err, read_bytes, resolve, version
 from backend.routers import transfer
-from backend.services import project_files
 
 INLINE_MAX = 128 * 1024
 
@@ -23,7 +21,7 @@ def _doc(ctx: Ctx, path: str) -> dict:
 
 
 def _label(file: str | None, node: dict) -> str | None:
-    """Diagnostics name agent paths: the compile entry (F/__doc__.typ) is the document, other files their project path."""
+    """Name a diagnostic file by its agent path (/Project/folder/file)."""
     if not file:
         return file
     parts = file.replace("\\", "/").split("/")
@@ -32,7 +30,7 @@ def _label(file: str | None, node: dict) -> str | None:
             parts = parts[i + 1:]
             break
     rel = "/".join(parts).lstrip("/")
-    if rel == project_files.entry(node["folder"]):
+    if rel == render.ENTRY:
         return node["path"]
     return rel if rel.startswith("@") else f"/{node['pname']}/{rel}"
 
@@ -51,18 +49,18 @@ def _clean(text: str, node: dict) -> str:
         parts = word.replace("\\", "/").split("/")
         hit = next((i for i, seg in enumerate(parts) if seg.startswith(("check-doc-", "export-doc-", "mcp-view-"))), None)
         out.append("/".join(parts[hit + 1:]) if hit is not None else word)
-    return " ".join(out).replace(project_files.entry(node["folder"]), node["path"]).replace(render.ENTRY, node["path"])
+    return " ".join(out).replace(render.ENTRY, node["path"])
 
 
 def _source(node: dict, user: str):
     return render._collect_export_source(node["doc_id"], user, max_bytes=render.VIEW_SRC_MAX, skip_oversize=False)
 
 
-async def render_doc(ctx: Ctx, path: str, pages: str = "", scale: float = 1.0):
+def render_doc(ctx: Ctx, path: str, pages: str = "", scale: float = 1.0):
     node = _doc(ctx, path)
-    main_text, files, _ = await asyncio.to_thread(_source, node, ctx.user)
+    main_text, files, _ = _source(node, ctx.user)
     try:
-        info = await asyncio.to_thread(render.check_source, main_text, files)
+        info = render.check_source(main_text, files)
         if not pages:
             return {"path": node["path"], "ok": True, **info, "warnings": [{**w, "file": _label(w.get("file"), node)} for w in info["warnings"]]}
         wanted = render._expand_pages(pages)
@@ -75,10 +73,9 @@ async def render_doc(ctx: Ctx, path: str, pages: str = "", scale: float = 1.0):
         if hit is not None:
             pngs, cached = hit["pngs"], True
         else:
-            pngs, cached = await asyncio.to_thread(render._compile_pngs, main_text, files, arg, ppi), False
-            render._view_cache_put(key, {"pngs": pngs, "total_pages": None})
-        total = await asyncio.to_thread(render._total_pages_exact, node["doc_id"], main_text, files)
-        return render._view_result(pngs, cached, version(main_text), max(wanted) if total is None else total, arg, float(scale))
+            pngs, cached = render._compile_pngs(main_text, files, arg, ppi), False
+            render._view_cache_put(key, {"pngs": pngs})
+        return render._view_result(pngs, cached, version(main_text), info["pages"] or max(wanted), arg, float(scale))
     except HTTPException as e:
         if e.status_code == 422:
             raise _compile_error(e, node) from None
@@ -89,20 +86,20 @@ def _link(req_base: str, token: str) -> str:
     return f"{req_base}/api/transfer/{token}"
 
 
-async def export(ctx: Ctx, path: str, base: str, format: str = "pdf", pdf_standard: str = "none", pages: str = "", ppi: int = 0) -> dict:
+def export(ctx: Ctx, path: str, base: str, format: str = "pdf", pdf_standard: str = "none", pages: str = "", ppi: int = 0) -> dict:
     node = resolve(ctx, path)
     if node["kind"] == "doc":
         fmt = render._check_export_format(format)
         std, pg = render._check_pdf_standard(pdf_standard), render._check_export_pages(pages)
         pp = render._check_export_ppi(ppi) if ppi else 0
         try:
-            data, mime, name = await asyncio.to_thread(render._export_doc_sync, node["doc_id"], ctx.user, node["title"], fmt, std, pg, pp)
+            data, mime, name = render._export_doc_sync(node["doc_id"], ctx.user, node["title"], fmt, std, pg, pp)
         except HTTPException as e:
             if e.status_code == 422:
                 raise _compile_error(e, node) from None
             raise
     elif node["kind"] in ("file", "template"):
-        data = await asyncio.to_thread(read_bytes, node, ctx.user)
+        data = read_bytes(node, ctx.user)
         name = (node.get("name") or node["path"]).rsplit("/", 1)[-1]
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
     else:
@@ -115,10 +112,10 @@ async def export(ctx: Ctx, path: str, base: str, format: str = "pdf", pdf_standa
     return out
 
 
-async def upload(ctx: Ctx, path: str, base: str) -> dict:
+def upload(ctx: Ctx, path: str, base: str) -> dict:
     node = resolve(ctx, path, create=True)
     if node["kind"] not in ("doc", "new_doc", "file", "new_file", "template", "new_template"):
         raise err(400, "bad_path", "Upload to a document, file or template path")
-    url = _link(base, transfer.offer_upload(ctx, node["path"]))
+    url = _link(base, transfer.offer_upload(ctx, node["path"], ctx.key_id))
     return {"path": node["path"], "url": url, "expires_in": int(transfer.TTL), "max_bytes": 10 * 1024 * 1024,
             "hint": f"curl -sS -T <local-file> '{url}'  (one use; replaces the target)"}

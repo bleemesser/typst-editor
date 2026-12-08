@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from conftest import make_doc, register_user
 
 from backend import config as backend_config
-from backend import main as backend_main
+from backend.services import quota
 
 
 def test_empty_title_400(c):
@@ -39,7 +39,7 @@ def test_duplicate_reaches_the_same_files(c):
 def test_duplicate_quota_413(c, monkeypatch):
     register_user(c, "alice")
     did = make_doc(c, "Voll", content="x" * 100)
-    used = backend_main.user_bytes("alice")
+    used = quota.user_bytes("alice")
     real = backend_config.load()
     monkeypatch.setattr(backend_config, "load",
                         lambda: SimpleNamespace(**{**vars(real), "MAX_BYTES_PER_USER": used}))

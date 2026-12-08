@@ -79,6 +79,5 @@ def _restore_locked(user: str, entry_id: str) -> dict:
             raise HTTPException(409, "Name already exists; rename the existing entry first") from error
         raise
     for account in {user, charged}:
-        quota.invalidate_quota_cache(account)
         notify_sidebar(account)
     return {"kind": kind, "name": name, "project_id": row["project_id"], "doc_id": ""}

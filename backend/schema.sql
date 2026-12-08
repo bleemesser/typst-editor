@@ -192,6 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_read_tokens_doc ON read_tokens(doc_id);
 CREATE TABLE IF NOT EXISTS projects (
  id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE,
  title TEXT NOT NULL, created_at TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+ main_doc TEXT NOT NULL DEFAULT '', -- the main document (docs.id), '' none
  UNIQUE(owner, title) -- legacy constraint; migration v19 adds idx_projects_owner_title_nocase
 );
 -- project_invites: link invites into a whole project (token hash -> project + role), multi-use until expiry/revoke.

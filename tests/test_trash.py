@@ -1,6 +1,6 @@
 from conftest import login, make_doc, project_of, put_file, register_user
 
-from backend import db
+from backend import db, deps
 from backend import main as backend_main
 from backend.services import quota
 
@@ -84,7 +84,7 @@ def test_foreign_restore_403_404(c):
 def test_reap_trash_dirs(c):
     register_user(c, "alice")
     keep, gone, both = (c.get(f"/api/docs/{make_doc(c, t)}").json()["project_id"] for t in ("ReapKeep", "ReapGone", "ReapBoth"))
-    fdir = backend_main.get_files_dir()
+    fdir = deps.get_files_dir()
     fdir.mkdir(parents=True, exist_ok=True)
     # Crash before commit: project row exists, live dir missing -> move back.
     live = fdir / keep

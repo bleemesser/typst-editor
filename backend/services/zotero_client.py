@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -459,31 +459,14 @@ def can_write(access: Any, library_type: str, library_id: str) -> bool:
     return bool(_as_dict(groups.get(library_id)).get("write") or _as_dict(groups.get("all")).get("write"))
 
 
-class _GuardedTransport(httpx.AsyncBaseTransport):
-    """Run the final authorization/revocation guard right at the transport send boundary."""
-
-    def __init__(self, inner: httpx.AsyncBaseTransport, before_send: Callable[[], None]) -> None:
-        self._inner = inner
-        self._before_send = before_send
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        self._before_send()
-        return await self._inner.handle_async_request(request)
-
-    async def aclose(self) -> None:
-        await self._inner.aclose()
-
-
 async def _send(client: httpx.AsyncClient, method: str, path: str, body: Any, *, version: int | None = None,
-                context: str, before_send: Callable[[], None] | None = None,
+                context: str, before_send: Callable[[], Awaitable[None]] | None = None,
                 after_send: Callable[[], None] | None = None) -> httpx.Response:
     _check_backoff()
     headers = {"If-Unmodified-Since-Version": str(version)} if version is not None else {}
     req = client.build_request(method, path, json=body, headers=headers)
-    if before_send is not None:  # run locked snapshot check at the transport send boundary (bytes on the wire cannot be recalled)
-        before_send()
-        if isinstance(client._transport, httpx.AsyncBaseTransport) and not isinstance(client._transport, _GuardedTransport):
-            client._transport = _GuardedTransport(client._transport, before_send)
+    if before_send is not None:  # the last check right before the bytes leave (they cannot be recalled after)
+        await before_send()
     try:
         resp = await client.send(req)
     except httpx.TimeoutException as exc:
@@ -533,7 +516,7 @@ async def item_template(item_type: str, api_key: str) -> dict[str, Any]:
 
 
 async def patch_item(library_type: str, library_id: str, api_key: str, item_key: str, version: int, fields: dict[str, Any],
-                     *, before_send: Callable[[], None] | None = None, after_send: Callable[[], None] | None = None) -> int:
+                     *, before_send: Callable[[], Awaitable[None]] | None = None, after_send: Callable[[], None] | None = None) -> int:
     """Change some fields of an item unless it changed since `version`; returns the new item version."""
     path = f"{_prefix(library_type, library_id)}/items/{_clean_key(item_key, 'item')}"
     async with _http_client(api_key) as client:
@@ -543,7 +526,7 @@ async def patch_item(library_type: str, library_id: str, api_key: str, item_key:
 
 
 async def create_items(library_type: str, library_id: str, api_key: str, items: list[dict[str, Any]],
-                       *, before_send: Callable[[], None] | None = None,
+                       *, before_send: Callable[[], Awaitable[None]] | None = None,
                        after_send: Callable[[], None] | None = None) -> tuple[list[dict[str, Any] | None], str]:
     """Create up to 50 items; returns key and version per item (None where Zotero refused it) and the first refusal."""
     async with _http_client(api_key) as client:

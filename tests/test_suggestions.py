@@ -10,6 +10,11 @@ from backend import db, deps, sync
 from backend.services import suggestions
 
 
+def _live(did):
+    """The text a client gets when it connects: the cached room, or one loaded from the row."""
+    return sync.room_text(did) if did in sync.rooms else sync.edit_text(did, lambda t: t)[0]
+
+
 def _make_key(c, role="editor", name="agent"):
     r = c.post("/api/keys", json={"name": name, "role": role})
     assert r.status_code == 200, r.text
@@ -124,7 +129,7 @@ def test_unicode_deletion_and_multibyte_insert(c):
     ).json()["id"]
     assert c.post(f"/api/docs/{did}/suggestions/{cid}/accept").status_code == 200
     assert _db_content(did)[0] == "a \xe4 b"
-    assert sync.room_text(did) == "a \xe4 b"
+    assert _live(did) == "a \xe4 b"
 
 
 def test_accept_snapshots_outside_the_room_lock(c, monkeypatch):
@@ -159,7 +164,7 @@ def test_create_never_edits_source(c):
     cid = c.post(
         f"/api/docs/{did}/suggestions", json={"old_string": "world", "new_string": "there"}
     ).json()["id"]
-    assert sync.room_text(did) == before_live == "hello world"
+    assert _live(did) == before_live == "hello world"
     assert _db_content(did)[0] == before_db == "hello world"
     assert _status(cid) == ("pending", 0)
 
@@ -173,7 +178,7 @@ def test_accept_live_persisted_parity_no_prior_room(c):
     assert c.post(f"/api/docs/{did}/suggestions/{cid}/accept").status_code == 200
     db_content, yjs = _db_content(did)
     assert db_content == "one 2 three"
-    assert sync.room_text(did) == "one 2 three"
+    assert _live(did) == "one 2 three"
     # persisted yjs decodes to the same text (no split-brain)
     from pycrdt import Doc
 
@@ -182,7 +187,7 @@ def test_accept_live_persisted_parity_no_prior_room(c):
     from pycrdt import Text as T
 
     assert str(d.get("typst", type=T)) == "one 2 three"
-    assert sync.rooms[did].dirty is False
+    assert did not in sync.rooms or not sync.rooms[did].dirty  # a clean room nobody uses is not kept
 
 
 def test_accept_live_persisted_parity_with_dirty_room(c):
@@ -197,14 +202,14 @@ def test_accept_live_persisted_parity_with_dirty_room(c):
         with room.doc.transaction():
             room.doc.get("typst", type=T).__iadd__(" +live")
     room.dirty = True
-    assert sync.room_text(did) == "persisted base +live"
+    assert _live(did) == "persisted base +live"
     # suggestion anchors on LIVE text, not the stale DB snapshot
     cid = c.post(
         f"/api/docs/{did}/suggestions", json={"old_string": "+live", "new_string": "+accepted"}
     ).json()["id"]
     assert c.post(f"/api/docs/{did}/suggestions/{cid}/accept").status_code == 200
     expect = "persisted base +accepted"
-    assert sync.room_text(did) == expect
+    assert _live(did) == expect
     assert _db_content(did)[0] == expect
 
 
@@ -387,7 +392,7 @@ def test_concurrent_accept_single_winner(c):
     assert all(r == 409 for r in results if r != "ok"), results
     assert _status(cid)[0] == "accepted"
     assert _db_content(did)[0] == "start MID end"
-    assert sync.room_text(did) == "start MID end"
+    assert _live(did) == "start MID end"
 
 
 def test_concurrent_accept_vs_reject_one_winner(c):

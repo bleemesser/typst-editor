@@ -1,39 +1,42 @@
 """Agent filesystem: one path grammar over projects, their file trees and templates.
 
     /                                  projects ("Title"; foreign ones "Title@owner"), /.templates, /.trash
-    /{Project}/{folder}/{Document}     a document, its text (a trailing .typ is accepted unless a file has that name)
+    /{Project}/{folder}/{Title}.typ    a document (the name without .typ is accepted too)
     /{Project}/{path}                  a project file (Chapters/part.typ, img/logo.png)
     /{Project}/.proposals/{id}         proposal package
     /.templates/{name}                 private template
     /.trash/{id}                       deleted entry
 
-A document is its title; folders exist by use. Versions are content hashes. A document in folder F
-compiles as F/__doc__.typ, so its quoted paths are relative to F. Writes go through the same services
-as the UI (quota, locks, trash, notifications); documents are edited in the live Yjs room as minimal
-spans so concurrent typing survives.
+Documents and files share one tree: a document is the .typ file at its path, with its own preview, shares
+and comments. Folders exist by use. Versions are content hashes. A document compiles at its path, so its
+quoted paths are relative to its folder. Writes go through the same services as the UI (quota, locks,
+trash, notifications); documents are edited in the live Yjs room as minimal spans so concurrent typing survives.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import difflib
 import hashlib
 import posixpath
 import re
+from collections.abc import Coroutine
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import HTTPException, Request
 
 from backend import db, deps, search, sync
 from backend.constants import MAX_TXT, TITLE_MAX
-from backend.services import apikeys, project_files, projects, quota, resources, trash
+from backend.services import apikeys, project_files, projects, quota, resources, trash, tree
 from backend.services import change_packages as packages
 from backend.services import snapshots as snapsvc
 
 TEXT = deps.TEXT_SUFFIX
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 TPL, PROP, TRASH = ".templates", ".proposals", ".trash"
-FILE_NAME = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")  # a new path with a suffix is a file, without one a document
+FILE_NAME = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")  # a new path with a suffix is a file, without one the document <name>.typ
 LIST_MAX = 500
 SEARCH_MAX = 30
 CONTEXT = 2  # lines around an ambiguous anchor
@@ -44,6 +47,22 @@ class Ctx:
     cap: str = "owner"  # key role: editor | reviewer (owner = web session)
     author: str = ""  # key name, shown on comments and packages
     mode: str = "auto"  # key mode: auto | direct | propose
+    key_id: str = ""  # the calling API key
+
+
+LOOP: contextvars.ContextVar[asyncio.AbstractEventLoop] = contextvars.ContextVar("mcp_loop")
+
+
+async def run_tool(fn: Any, *args: Any, **kw: Any) -> Any:
+    """Run a synchronous tool body in a worker thread, with on_loop available to it."""
+    LOOP.set(asyncio.get_running_loop())
+    return await asyncio.to_thread(fn, *args, **kw)
+
+
+def on_loop(coro: Coroutine[Any, Any, Any]) -> Any:
+    """Run an async step (sockets, broadcasts) of a tool body on the event loop and wait for it.
+    Tool bodies run in a worker thread (mcp_server._run), so their DB and disk work never blocks the loop."""
+    return asyncio.run_coroutine_threadsafe(coro, LOOP.get()).result()
 
 
 def err(status: int, code: str, message: str, **extra) -> HTTPException:
@@ -121,6 +140,17 @@ def _new_file(base: dict, raw: str) -> dict:
     return {**base, "kind": "new_file", "name": name, "path": "/" + base["pname"] + "/" + name}
 
 
+def _new_doc(base: dict, folder: str, name: str) -> dict:
+    try:
+        title = tree.clean_title(name)
+    except HTTPException:
+        raise err(400, "bad_path", f"Document name: 1-{TITLE_MAX} characters") from None
+    if folder:
+        from backend.routers.project_folders import folder_path
+        folder = folder_path(folder)
+    return {**base, "kind": "new_doc", "title": title, "folder": folder, "path": "/" + base["pname"] + "/" + tree.doc_path(folder, title)}
+
+
 def resolve(ctx: Ctx, path: str, create: bool = False) -> dict:
     """Node for a path. With create=True a missing path yields kind new_* instead of 404."""
     segs, slash = _segs(path)
@@ -157,7 +187,7 @@ def resolve(ctx: Ctx, path: str, create: bool = False) -> dict:
             if not role:
                 raise err(404, "not_found", f"No document {full!r}")
             return {**base, "role": role, "doc_id": row["id"], "title": row["title"], "folder": row["folder"] or "",
-                    "doc_owner": row["owner"], "kind": "doc", "path": _fmt(p, [x for x in [row["folder"], row["title"]] if x])}
+                    "doc_owner": row["owner"], "kind": "doc", "path": _fmt(p, tree.doc_path(row["folder"] or "", row["title"]).split("/"))}
         is_folder = con.execute("SELECT 1 FROM project_folders WHERE project_id=? AND path=? UNION ALL SELECT 1 FROM docs WHERE project_id=? "
                                 "AND trashed=0 AND (folder=? OR folder LIKE ?) UNION ALL SELECT 1 FROM project_files WHERE project_id=? "
                                 "AND substr(path,1,?)=? LIMIT 1", (pid, full, pid, full, full + "/%", pid, len(full) + 1, full + "/")).fetchone()
@@ -173,14 +203,7 @@ def resolve(ctx: Ctx, path: str, create: bool = False) -> dict:
             raise err(404, "not_found", f"Nothing at {path!r}", hint=f"ls {_fmt(p, rest[:-1])}")
         if FILE_NAME.search(rest[-1]):
             return _new_file(base, full)
-        title = rest[-1].strip()
-        if not title or len(title) > TITLE_MAX:
-            raise err(400, "bad_path", f"Document title: 1-{TITLE_MAX} characters")
-        folder = "/".join(rest[:-1])
-        if folder:
-            from backend.routers.project_folders import folder_path
-            folder = folder_path(folder)
-        return {**base, "kind": "new_doc", "title": title, "folder": folder, "path": _fmt(p, [*([folder] if folder else []), title])}
+        return _new_doc(base, "/".join(rest[:-1]), rest[-1])
     finally:
         con.close()
 
@@ -268,7 +291,7 @@ def outline(node: dict, text: str) -> dict:
     """Headings, labels, lets and imports (with the project file they resolve to) of a document."""
     con = db.connect()
     try:
-        paths = {r[0] for r in con.execute("SELECT path FROM project_files WHERE project_id=?", (node["project_id"],))}
+        paths = project_files.all_paths(con, node["project_id"])
     finally:
         con.close()
     out: dict = {"headings": [], "labels": [], "lets": [], "imports": []}
@@ -358,10 +381,13 @@ def _entries(con, ctx: Ctx, node: dict) -> list[dict]:
     out = []
     open_c = {r[0]: r[1] for r in con.execute(
         "SELECT c.doc_id,COUNT(*) FROM comments c JOIN docs d ON d.id=c.doc_id WHERE d.project_id=? AND c.package_id='' AND c.path='' AND c.resolved=0 AND c.parent_id IS NULL GROUP BY c.doc_id", (pid,))}
-    for r in con.execute("SELECT id,title,folder,length(content) AS size,updated_at FROM docs WHERE project_id=? AND trashed=0 ORDER BY folder,title", (pid,)):
+    main_doc = tree.main_path(con, pid)[0]
+    for r in con.execute("SELECT id,title,folder,length(content) AS size,updated_at FROM docs WHERE project_id=? AND trashed=0", (pid,)):
         if guest and not db.role_on(con, ctx.user, r["id"]):
             continue
-        e = {"path": "/".join(x for x in (r["folder"], r["title"]) if x), "kind": "doc", "size": r["size"], "updated_at": r["updated_at"]}
+        e = {"path": tree.doc_path(r["folder"], r["title"]), "kind": "doc", "size": r["size"], "updated_at": r["updated_at"]}
+        if r["id"] == main_doc:
+            e["main"] = True
         if open_c.get(r["id"]):
             e["open_comments"] = open_c[r["id"]]
         out.append(e)
@@ -379,7 +405,7 @@ def _tree(entries: list[dict], prefix: str, depth: int) -> list[dict]:
     base = prefix.strip("/") + "/" if prefix.strip("/") else ""
     known = {e["path"] for e in entries}
     out, seen = [], set()
-    for e in sorted(entries, key=lambda e: e["path"]):
+    for e in sorted(entries, key=lambda e: e["path"].casefold()):
         if not e["path"].startswith(base) or e["path"] == base.rstrip("/"):
             continue
         rel = e["path"][len(base):].split("/")
@@ -430,7 +456,7 @@ def ls(ctx: Ctx, path: str = "/", depth: int = 1, versions: bool = False) -> dic
 
 
 def _trash_entries(con, ctx: Ctx) -> list[dict]:
-    out = [{"path": f"/{TRASH}/{r['id']}", "kind": "doc", "name": r["title"], "deleted_at": r["updated_at"]}
+    out = [{"path": f"/{TRASH}/{r['id']}", "kind": "doc", "name": r["title"] + tree.DOC_SUFFIX, "deleted_at": r["updated_at"]}
            for r in con.execute("SELECT id,title,updated_at FROM docs WHERE owner=? AND trashed=1 ORDER BY updated_at DESC", (ctx.user,))]
     out += [{"path": f"/{TRASH}/{r['id']}", "kind": "template" if r["kind"] == "personal" else r["kind"], "name": r["name"], "deleted_at": r["created_at"]}
             for r in con.execute("SELECT id,kind,name,created_at FROM trash_entries WHERE owner=? ORDER BY created_at DESC", (ctx.user,))]
@@ -471,14 +497,14 @@ def _fresh(base_version: str, text: str, strict: bool) -> bool:
     return changed
 
 
-async def set_doc(ctx: Ctx, doc_id: str, fn) -> tuple[str, str]:
+def set_doc(ctx: Ctx, doc_id: str, fn) -> tuple[str, str]:
     owner = quota.doc_owner(doc_id, ctx.user)
 
     def guarded(old: str) -> str:
         new = fn(old)
         if len(new.encode()) > MAX_TXT:
             raise err(413, "too_large", f"A document holds at most {MAX_TXT // 1000} KB of text")
-        quota.check_quota(owner, max(0, len(new.encode()) - len(old.encode())))
+        quota.check_quota(owner, len(new.encode()) - len(old.encode()))
         return new
 
     con = db.connect()
@@ -493,7 +519,7 @@ async def set_doc(ctx: Ctx, doc_id: str, fn) -> tuple[str, str]:
         raise err(410, "gone", "The document is in the trash; restore it first")
     if role not in ("owner", "editor"):
         raise err(403, "forbidden", "Your role may only read, comment and propose")
-    old, new = await sync.edit_doc(doc_id, guarded)
+    old, new = on_loop(sync.edit_doc(doc_id, guarded, ctx.user))
     if old != new:
         try:
             snapsvc.auto_snap(doc_id, old, label=f"agent:{ctx.author or ctx.user}")
@@ -511,16 +537,15 @@ def _save_template(ctx: Ctx, node: dict, text: str) -> None:
     rt.save_template(TplSave(name=node["name"], content=text), fake_request(ctx.user), ctx.user)
 
 
-async def _save_file(ctx: Ctx, node: dict, data: bytes, seen: bytes | None) -> str:
+def _save_file(ctx: Ctx, node: dict, data: bytes, seen: bytes | None) -> str:
     """Write a project file; seen = the bytes the caller checked (the write fails if they changed since)."""
-    r = await asyncio.to_thread(project_files.write, node["project_id"], node["name"], data, ctx.user,
-                                version_=None if seen is None else version(seen))
+    r = project_files.write(node["project_id"], node["name"], data, ctx.user, version_=None if seen is None else version(seen))
     return r["version"]
 
 
 def _proposing(ctx: Ctx, node: dict) -> bool:
     """Reviewers and shared projects (key mode auto) hand changes in as proposals."""
-    if node["kind"] in ("template", "new_template", "new_project", "new_folder", "project", "templates"):
+    if node["kind"] in ("template", "new_template", "new_project", "templates"):
         return False
     if node.get("role") not in ("owner", "editor"):
         return True
@@ -533,10 +558,16 @@ def _proposing(ctx: Ctx, node: dict) -> bool:
         con.close()
 
 
-async def propose(ctx: Ctx, node: dict, op: dict, package: str = "") -> dict:
+def _no_proposal(ctx: Ctx, node: dict, what: str, hint: str) -> None:
+    """Refuse a change that a proposal cannot carry when this key must propose."""
+    if _proposing(ctx, node):
+        raise err(403, "propose_only", f"{what} cannot be proposed, and this key hands changes in as proposals", hint=hint)
+
+
+def propose(ctx: Ctx, node: dict, op: dict, package: str = "") -> dict:
     from backend import mcp_review
 
-    return await mcp_review.propose(ctx, node["project_id"], [op], package=package)
+    return mcp_review.propose(ctx, node["project_id"], [op], package=package)
 
 
 def source(ctx: Ctx, content: str | None, content_base64: str, from_path: str) -> tuple[bytes | None, bool]:
@@ -556,25 +587,51 @@ def source(ctx: Ctx, content: str | None, content_base64: str, from_path: str) -
 
 
 async def write(ctx: Ctx, path: str, content: str | None = None, content_base64: str = "", from_path: str = "",
-                base_version: str = "", force: bool = False, package: str = "") -> dict:
+                base_version: str = "", force: bool = False, package: str = "", main: bool = False) -> dict:
+    """Create or overwrite a document, file, template, folder or project (see the write tool)."""
+    if main and content is None and not content_base64 and not from_path:
+        return await run_tool(_make_main, ctx, path)
+    out = await run_tool(_write, ctx, path, content, content_base64, from_path, base_version, force, package)
+    if main and "proposal" not in out:
+        out = {**out, **await run_tool(_make_main, ctx, out.get("path", path))}
+    return out
+
+
+def _make_main(ctx: Ctx, path: str) -> dict:
+    """Promote the .typ file at `path` to a document when needed and make it the main document."""
+    node = resolve(ctx, path)
+    if node["kind"] not in ("doc", "file") or (node["kind"] == "file" and not node["name"].lower().endswith(tree.DOC_SUFFIX)):
+        raise err(400, "bad_path", "Only a .typ file can be the main document")
+    need_write(node)
+    _no_proposal(ctx, node, "Setting the main document", "ask a person to set it in the web app")
+    if node["kind"] == "file":
+        on_loop(project_files.promote(node["project_id"], node["name"], ctx.user))
+        node = resolve(ctx, path)
+    got = project_files.set_main(node["project_id"], tree.doc_path(node["folder"], node["title"]), ctx.user)
+    return {"path": node["path"], "main": got["main_path"] == tree.doc_path(node["folder"], node["title"]), "id": node["doc_id"]}
+
+
+def _write(ctx: Ctx, path: str, content: str | None, content_base64: str, from_path: str,
+           base_version: str, force: bool, package: str) -> dict:
     data, as_text = source(ctx, content, content_base64, from_path)
     node = resolve(ctx, path, create=True)
     kind = node["kind"]
     created = kind.startswith("new_")
     if kind == "new_project":
         need_write({"role": ctx.cap})
-        from backend.routers.projects import ProjectTitle, create_project
-        r = create_project(ProjectTitle(title=node["title"]), fake_request(ctx.user), ctx.user)
+        from backend.routers.projects import ProjectNew, create_project
+        r = create_project(ProjectNew(title=node["title"]), fake_request(ctx.user), ctx.user)
         return {"path": "/" + node["title"], "id": r["id"], "created": True}
     if kind in ("new_folder", "folder"):
         need_write(node)
+        _no_proposal(ctx, node, "A folder", "write a document or file into it instead; its folder comes with the proposal")
         from backend.routers.project_folders import FolderPath, create_folder
         create_folder(node["project_id"], FolderPath(path=node["folder"]), fake_request(ctx.user), ctx.user)
         return {"path": node["path"], "created": True}
     if kind not in ("doc", "new_doc", "file", "new_file", "template", "new_template"):
         raise err(400, "bad_path", f"{node['path']} cannot be written", hint="name a document, file, template or folder")
     if _proposing(ctx, node):
-        return await propose(ctx, node, {"op": "write", "path": path, "node": node, "data": data, "text": as_text, "base_version": base_version}, package)
+        return propose(ctx, node, {"op": "write", "path": path, "node": node, "data": data, "text": as_text, "base_version": base_version}, package)
     need_write(node)
     data = b"" if data is None else data
 
@@ -591,7 +648,7 @@ async def write(ctx: Ctx, path: str, content: str | None = None, content_base64:
         current = read_bytes(node) if kind == "file" else None
         if current is not None:
             check(current)
-        return {"path": node["path"], "created": created, "version": await _save_file(ctx, node, data, current)}
+        return {"path": node["path"], "created": created, "version": _save_file(ctx, node, data, current)}
     if len(data) > MAX_TXT:
         raise err(413, "too_large", f"Text holds at most {MAX_TXT // 1000} KB, files 10 MB; use upload for large files")
     text = data.decode("utf-8", errors="replace")
@@ -600,7 +657,7 @@ async def write(ctx: Ctx, path: str, content: str | None = None, content_base64:
         r = create_document(node["project_id"], ProjectDoc(title=node["title"], folder=node["folder"], content=text), fake_request(ctx.user), ctx.user)
         return {"path": node["path"], "id": r["id"], "created": True, "version": version(text)}
     if kind == "doc":
-        await set_doc(ctx, node["doc_id"], replaced)
+        set_doc(ctx, node["doc_id"], replaced)
     else:
         if kind == "template":
             check(read_bytes(node, ctx.user))
@@ -608,12 +665,12 @@ async def write(ctx: Ctx, path: str, content: str | None = None, content_base64:
     return {"path": node["path"], "created": created, "version": version(text)}
 
 
-async def edit(ctx: Ctx, path: str, edits: list[dict], base_version: str = "", package: str = "") -> dict:
+def edit(ctx: Ctx, path: str, edits: list[dict], base_version: str = "", package: str = "") -> dict:
     node = resolve(ctx, path)
     if node["kind"] not in ("doc", "file", "template"):
         raise err(400, "bad_path", f"{node['path']} is not an editable text")
     if _proposing(ctx, node):
-        return await propose(ctx, node, {"op": "edit", "path": path, "edits": edits, "base_version": base_version}, package)
+        return propose(ctx, node, {"op": "edit", "path": path, "edits": edits, "base_version": base_version}, package)
     need_write(node)
     done: dict = {}
 
@@ -623,11 +680,11 @@ async def edit(ctx: Ctx, path: str, edits: list[dict], base_version: str = "", p
         return new
 
     if node["kind"] == "doc":
-        _, new = await set_doc(ctx, node["doc_id"], run)
+        _, new = set_doc(ctx, node["doc_id"], run)
     elif node["kind"] == "file":
         old = text_of(ctx, node)
         new = run(old)
-        await _save_file(ctx, node, new.encode(), old.encode())
+        _save_file(ctx, node, new.encode(), old.encode())
     else:
         new = run(text_of(ctx, node))
         _save_template(ctx, node, new)
@@ -660,12 +717,16 @@ def ref_edits(node: dict, new_path: str) -> list[tuple[dict, str]]:
 
 
 def _dest(ctx: Ctx, node: dict, to: str) -> dict:
-    """Move target; a folder path (ending in /) keeps the name, Doc -> Doc.typ next to it is the conversion."""
+    """Move target; a folder path (ending in /) keeps the name. A document moves to a .typ path or a bare name."""
     dest = resolve(ctx, to, create=True)
     if dest["kind"] in ("folder", "new_folder") and node["kind"] in ("doc", "file"):
-        return resolve(ctx, dest["path"] + "/" + (node["title"] if node["kind"] == "doc" else posixpath.basename(node["name"])), create=True)
-    if dest["kind"] == "doc" and dest["doc_id"] == node.get("doc_id") and to.lower().endswith(".typ"):
-        return _new_file({k: dest[k] for k in ("project_id", "owner", "pname", "role")}, posixpath.join(dest["folder"], dest["title"] + ".typ"))
+        dest = resolve(ctx, dest["path"] + "/" + (node["title"] + tree.DOC_SUFFIX if node["kind"] == "doc" else posixpath.basename(node["name"])), create=True)
+    if node["kind"] == "doc" and dest["kind"] == "new_file" and dest["name"].lower().endswith(tree.DOC_SUFFIX):
+        base = {k: dest[k] for k in ("project_id", "owner", "pname", "role")}
+        folder, title = tree.split_doc_path(dest["name"])
+        return _new_doc(base, folder, title)
+    if node["kind"] == "doc" and dest["kind"] == "doc" and dest["doc_id"] == node["doc_id"] and dest["path"] != node["path"]:
+        return _new_doc({k: dest[k] for k in ("project_id", "owner", "pname", "role")}, *tree.split_doc_path("/".join(_segs(to)[0][1:])))
     return dest
 
 
@@ -674,22 +735,17 @@ def _check_move(node: dict, dest: dict) -> None:
     if dest.get("project_id") != node["project_id"]:
         raise err(400, "bad_path", "Moves stay inside one project; copy with write(copy_from=...) and delete across projects")
     if kind == "doc" and dest["kind"] != "new_doc":
-        raise err(400, "bad_path", "A document moves to another document path (no suffix), or to a .typ path to become a file")
+        raise err(400, "bad_path", "A document moves to another .typ path")
     if kind == "file" and dest["kind"] != "new_file":
         raise err(400, "bad_path", "A file moves to another file path")
     if kind not in ("doc", "file"):
         raise err(400, "bad_path", f"{node['path']} cannot be moved")
 
 
-def _is_convert(node: dict, dest: dict) -> bool:
-    return (node["kind"], dest["kind"]) in (("file", "new_doc"), ("doc", "new_file")) and dest.get("project_id") == node["project_id"]
-
-
 def _need_typ(node: dict, dest: dict) -> None:
-    """Only .typ files and documents turn into each other; data files stay files."""
-    name = node["name"] if node["kind"] == "file" else dest.get("name", "")
-    if _is_convert(node, dest) and not name.lower().endswith(".typ"):
-        raise err(400, "bad_path", "Only .typ files and documents convert into each other; give other files a path with their suffix")
+    """A file keeps being a file: a target without a suffix is refused."""
+    if node["kind"] == "file" and dest["kind"] == "new_doc":
+        raise err(400, "bad_path", "A file moves to another file path with its suffix", hint="write(main=true) or the web app turn a .typ file into a document")
 
 
 def move_ops(ctx: Ctx, path: str, to: str, fix_refs: bool = True) -> list[dict]:
@@ -697,15 +753,12 @@ def move_ops(ctx: Ctx, path: str, to: str, fix_refs: bool = True) -> list[dict]:
     node = resolve(ctx, path)
     dest = _dest(ctx, node, to)
     _need_typ(node, dest)
-    if _is_convert(node, dest):  # a conversion is the new text plus the removal of the old one
-        return [{"op": "write", "path": dest["path"], "node": dest, "data": text_of(ctx, node).encode(), "text": True},
-                {"op": "delete", "path": node["path"]}]
     _check_move(node, dest)
     refs = ref_edits(node, dest["name"]) if fix_refs and node["kind"] == "file" else []
     return [{"op": "move", "path": node["path"], "to": dest["path"], "dest": dest}] + [{"op": "replace", "target": t, "new": new} for t, new in refs]
 
 
-async def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str = "") -> dict:
+def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str = "") -> dict:
     from backend.routers import projects as rp
     from backend.routers import templates as rt
     from backend.routers.project_folders import FolderRename, rename_folder
@@ -715,7 +768,7 @@ async def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str
     kind = node["kind"]
     if kind == "trash_item":
         need_write({"role": ctx.cap})
-        return await asyncio.to_thread(_restore, ctx, node)
+        return _restore(ctx, node)
     dest = _dest(ctx, node, to)
     if dest["kind"] in ("doc", "file", "template", "project"):
         raise err(409, "exists", f"{dest['path']} already exists")
@@ -724,6 +777,7 @@ async def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str
         if dest["kind"] != "new_project":
             raise err(400, "bad_path", "A project is renamed to /NewTitle")
         need_write(node)
+        _no_proposal(ctx, node, "A project rename", "ask a person to rename it in the web app")
         rp.rename_project(node["project_id"], rp.ProjectTitle(title=dest["title"]), req, ctx.user)
         return {"path": dest["path"]}
     if kind == "template":
@@ -736,54 +790,25 @@ async def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str
         if dest["kind"] not in ("folder", "new_folder") or dest["project_id"] != node["project_id"]:
             raise err(400, "bad_path", "A folder moves to another folder of the same project; end both paths with /")
         need_write(node)
-        r = await rename_folder(node["project_id"], FolderRename(path=node["folder"], target=dest["folder"]), req, ctx.user)
+        _no_proposal(ctx, node, "A folder move", "move the documents and files inside it one by one; each move becomes part of your proposal")
+        r = on_loop(rename_folder(node["project_id"], FolderRename(path=node["folder"], target=dest["folder"]), req, ctx.user))
         return {"path": dest["path"], "updated_references": r["updated_references"]}
     _need_typ(node, dest)
-    if not _is_convert(node, dest):
-        _check_move(node, dest)
+    _check_move(node, dest)
     if _proposing(ctx, node):
         from backend import mcp_review
 
-        return await mcp_review.propose(ctx, node["project_id"], move_ops(ctx, path, to, fix_refs), package=package)
+        return mcp_review.propose(ctx, node["project_id"], move_ops(ctx, path, to, fix_refs), package=package)
     need_write(node)
-    if _is_convert(node, dest):
-        return await _convert(ctx, node, dest, fix_refs)
     if kind == "doc":
-        return {"path": dest["path"], "updated_references": await _move_doc(ctx, node, dest)}
-    r = await project_files.move(node["project_id"], node["name"], dest["name"], ctx.user, force=True, fix_refs=fix_refs)
+        r = on_loop(project_files.move_doc(node["project_id"], node["doc_id"], tree.doc_path(dest["folder"], dest["title"]), ctx.user,
+                                           force=True, fix_refs=fix_refs))
+        return {"path": dest["path"], "updated_references": r["updated_references"]}
+    r = on_loop(project_files.move(node["project_id"], node["name"], dest["name"], ctx.user, force=True, fix_refs=fix_refs))
+    if not fix_refs:  # the move keeps the texts as they are, but references that members wrote stay trusted for guests
+        with db.tx() as con:
+            project_files.remap_guest_refs(con, node["project_id"], {node["name"]: dest["name"]})
     return {"path": dest["path"], "updated_references": r["updated_references"]}
-
-
-async def _convert(ctx: Ctx, node: dict, dest: dict, fix_refs: bool) -> dict:
-    """A document becomes a .typ file or a .typ file a document; the old entry goes to the trash."""
-    pid = node["project_id"]
-    if node["kind"] == "doc":
-        made = await project_files.doc_to_file(pid, node["doc_id"], ctx.user)
-        if made["path"] != dest["name"]:
-            await project_files.move(pid, made["path"], dest["name"], ctx.user, force=True, fix_refs=fix_refs)
-        return {"path": dest["path"], "converted": "document to file"}
-    src = posixpath.join(dest["folder"], dest["title"] + ".typ")
-    if src != node["name"]:
-        await project_files.move(pid, node["name"], src, ctx.user, force=True, fix_refs=fix_refs)
-    r = await asyncio.to_thread(project_files.file_to_doc, pid, src, ctx.user)
-    out = {"path": dest["path"], "converted": "file to document", "id": r["id"]}
-    if r["broken"]:
-        out["broken_references"] = sorted({f"/{node['pname']}/{b.split(': ', 1)[0]}" for b in r["broken"]})
-        out["hint"] = "These texts still include the file, which is now a document (documents cannot be included); edit them"
-    return out
-
-
-async def _move_doc(ctx: Ctx, node: dict, dest: dict) -> int:
-    from backend.routers.docs import rename_doc
-    from backend.routers.project_folders import DocFolder, move_document
-    from backend.schemas import TitleSet
-
-    req = fake_request(ctx.user)
-    if dest["title"] != node["title"]:
-        rename_doc(node["doc_id"], TitleSet(title=dest["title"]), req, ctx.user)
-    if dest["folder"] == node["folder"]:
-        return 0
-    return (await move_document(node["project_id"], node["doc_id"], DocFolder(folder=dest["folder"]), req, ctx.user))["updated_references"]
 
 
 def _restore(ctx: Ctx, node: dict) -> dict:
@@ -801,12 +826,26 @@ def _restore(ctx: Ctx, node: dict) -> dict:
             r = con.execute("SELECT d.title,d.folder,p.title AS pt FROM docs d JOIN projects p ON p.id=d.project_id WHERE d.id=?", (entry,)).fetchone()
         finally:
             con.close()
-        where = "/" + "/".join(x for x in (r["pt"], r["folder"], r["title"]) if x) if r else ""
+        where = "/" + "/".join(x for x in (r["pt"], tree.doc_path(r["folder"], r["title"])) if x) if r else ""
         return {"restored": entry, "path": where, "note": "restored to its original place; `to` is ignored"}
     return {"restored": entry, "note": "restored to its original place; `to` is ignored", **trash.restore(ctx.user, entry)}
 
 
-async def delete(ctx: Ctx, path: str, package: str = "") -> dict:
+def _folder_deletes(ctx: Ctx, node: dict) -> list[dict]:
+    """A folder's documents and files as proposal delete operations."""
+    folder, top = node["folder"], "/" + node["pname"] + "/"
+    con = db.connect()
+    try:
+        entries = _entries(con, ctx, node)
+    finally:
+        con.close()
+    paths = [e["path"] for e in entries if e["kind"] in ("doc", "file") and e["path"].startswith(folder + "/")]
+    if not paths:
+        raise err(404, "not_found", f"{node['path']} holds no documents or files")
+    return [{"op": "delete", "path": top + p} for p in paths]
+
+
+def delete(ctx: Ctx, path: str, package: str = "") -> dict:
     from backend.routers import projects as rp
     from backend.routers import templates as rt
     from backend.routers.change_packages import delete_package
@@ -821,24 +860,29 @@ async def delete(ctx: Ctx, path: str, package: str = "") -> dict:
         return {"deleted": node["path"], "note": "proposals are removed for good"}
     if kind == "new_folder":
         raise err(404, "not_found", f"No folder {node['path']!r}")
+    if kind == "folder" and _proposing(ctx, node):
+        from backend import mcp_review
+
+        return mcp_review.propose(ctx, node["project_id"], _folder_deletes(ctx, node), package=package)
     if kind == "folder":
         need_write(node)
-        await delete_folder(node["project_id"], node["folder"], req, ctx.user)
+        on_loop(delete_folder(node["project_id"], node["folder"], req, ctx.user))
     elif kind in ("doc", "file") and _proposing(ctx, node):
-        return await propose(ctx, node, {"op": "delete", "path": path}, package)
+        return propose(ctx, node, {"op": "delete", "path": path}, package)
     elif kind == "template":
         need_write(node)
         rt.delete_template(node["name"], req, ctx.user)
     elif kind == "project":
         if node["role"] != "owner":
             raise err(403, "forbidden", "Deleting a project is for people in the web app, not for keys", hint="delete its documents instead")
-        await rp.trash_project_documents(node["project_id"], req, ctx.user)
+        _no_proposal(ctx, node, "Deleting a project", "delete its documents instead; they become a proposal")
+        on_loop(rp.trash_project_documents(node["project_id"], req, ctx.user))
     elif kind == "doc":
         need_write(node)
-        await trash_doc(node["doc_id"], req, ctx.user)
+        on_loop(trash_doc(node["doc_id"], req, ctx.user))
     elif kind == "file":
         need_write(node)
-        await asyncio.to_thread(project_files.delete, node["project_id"], node["name"], ctx.user, force=True)
+        project_files.delete(node["project_id"], node["name"], ctx.user, force=True)
     else:
         raise err(400, "bad_path", f"{node['path']} cannot be deleted")
     return {"deleted": node["path"], "recover": f"/{TRASH}"}
@@ -866,13 +910,14 @@ def find(ctx: Ctx, query: str, path: str = "/", kind: str = "") -> dict:
         entries = search.content_visible(ctx.user, q, con, files_dir, sync.room_text)
         named = search.search_visible(ctx.user, q, con, files_dir, sync.room_text)
         names = {p["id"]: p["name"] for p in visible_projects(con, ctx.user)}
-        docs = {r["id"]: r for r in con.execute("SELECT id,title,folder,project_id FROM docs")}
+        marks = ",".join("?" * len(names))
+        docs = {r["id"]: r for r in con.execute(f"SELECT id,title,folder,project_id FROM docs WHERE project_id IN ({marks})", tuple(names))}
 
         def doc_path(doc_id: str) -> str:
             d = docs.get(doc_id)
             if not d or d["project_id"] not in names:
                 return ""
-            return "/" + "/".join(x for x in (names[d["project_id"]], d["folder"], d["title"]) if x)
+            return "/" + names[d["project_id"]] + "/" + tree.doc_path(d["folder"], d["title"])
 
         hits, seen = [], set()
         for e in entries:

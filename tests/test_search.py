@@ -276,3 +276,11 @@ def test_doc_guest_search_hides_project_file_names(c):
     assert c.post(f"/api/docs/{did}/share", json={"username": "bob", "role": "editor"}).status_code == 200
     login(c, "bob")
     assert "secretplan" not in str(c.get("/api/search", params={"q": "secretplan"}).json())
+
+
+def test_hits_carry_project_and_path(c):
+    register_user(c, "alice")
+    did = make_doc(c, "Findme", content="unusualword here")
+    pid = project_of(c, did)
+    hit = next(h for h in c.get("/api/search", params={"q": "unusualword"}).json()["hits"] if h["id"] == did)
+    assert hit["project_id"] == pid and hit["path"] == "Findme.typ"

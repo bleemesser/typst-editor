@@ -16,6 +16,13 @@ def clear() -> None:
         _hits.clear()
 
 
+def blocked(key: str, limit: int, window_s: int) -> bool:
+    """Return True when the bucket already holds `limit` hits in the window. Record nothing."""
+    now = time.monotonic()
+    with _lock:
+        return sum(1 for t in _hits.get(key, (0, []))[1] if now - t < window_s) >= limit
+
+
 def allow(key: str, limit: int, window_s: int) -> bool:
     global _swept
     now = time.monotonic()

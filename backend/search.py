@@ -35,16 +35,15 @@ CONTENT_MAX_ENTRIES = 500
 CONTENT_EXTENSIONS = {".typ", ".bib", ".csv", ".tsv", ".json", ".yaml", ".yml",
                       ".toml", ".xml", ".txt", ".csl"}
 
-# Shared visibility predicate: owner, direct share, or (non-archived) project
-# owner/member.  Five user parameters, matching the _fts_hits/_like_rows SQL.
-_VISIBLE_DOCS = (
-    "SELECT d.id, d.title, d.content, d.project_id, d.updated_at FROM docs d "
-    "LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? "
+# Visible docs of a user: owner, direct share, or (non-archived) project owner/member. Five user parameters.
+_VISIBLE_JOIN = "LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? "
+_VISIBLE_WHERE = (
     "WHERE d.trashed=0 AND (d.owner=? OR s.username=? OR EXISTS ("
     "SELECT 1 FROM projects p LEFT JOIN project_members m "
     "ON m.project_id=p.id AND m.username=? "
-    "WHERE p.id=d.project_id AND p.archived=0 AND (p.owner=? OR m.username IS NOT NULL)))"
+    "WHERE p.id=d.project_id AND p.archived=0 AND (p.owner=? OR m.username IS NOT NULL))) "
 )
+_VISIBLE_DOCS = "SELECT d.id, d.title, d.owner, d.content, d.project_id, d.updated_at FROM docs d " + _VISIBLE_JOIN + _VISIBLE_WHERE
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _BIB_KEY_RE = re.compile(r"@\w+\s*\{\s*([^,\s\}]+)")
@@ -82,18 +81,15 @@ def _like_escape(q: str) -> str:
     return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def scan_files(doc_id: str, files_dir: Path, q_lower: str, user: str) -> tuple[list[str], list[str]]:
+def scan_files(con: sqlite3.Connection, project: str, files_dir: Path, q_lower: str, user: str) -> tuple[list[str], list[str]]:
     """Names + .bib keys containing q (case-insensitive substring) among the project files the user may see.
 
     Names come from the project_files table, never from a directory walk;
     only .bib *contents* are read from disk (capped at 1 MB).
     """
-    from backend import db as _db
     from backend.services import project_files
 
-    con = _db.connect()
     try:
-        project = (con.execute("SELECT project_id FROM docs WHERE id=?", (doc_id,)).fetchone() or [""])[0] or ""
         rows = con.execute(
             "SELECT path FROM project_files WHERE project_id=? AND LOWER(path) LIKE ? ESCAPE '\\'",
             (project, _like_escape(q_lower))).fetchall()
@@ -105,13 +101,8 @@ def scan_files(doc_id: str, files_dir: Path, q_lower: str, user: str) -> tuple[l
     except sqlite3.OperationalError:
         return ([], [])  # half-migrated DB (no files table yet): degrade, never 500
     except Exception as e:
-        log.warning("scan_files failed for %s: %s", doc_id, e)
+        log.warning("scan_files failed for %s: %s", project, e)
         return ([], [])
-    finally:
-        try:
-            con.close()
-        except Exception:
-            pass
     names = [r["path"] for r in rows]
     keys: list[str] = []
     for r in bibs:
@@ -146,20 +137,15 @@ def _fts_hits(con: sqlite3.Connection, user: str, fq: str) -> list[sqlite3.Row]:
     return con.execute(
         "SELECT d.id, d.title, d.owner, d.content, d.updated_at, "
         f"snippet(docs_fts, 1, '', '', '...', {SNIPPET_TOKENS}) AS fts_snip "
-        "FROM docs_fts JOIN docs d ON d.rowid=docs_fts.rowid "
-        "LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? "
-        "WHERE d.trashed=0 AND (d.owner=? OR s.username=? OR EXISTS (SELECT 1 FROM projects p LEFT JOIN project_members m ON m.project_id=p.id AND m.username=? WHERE p.id=d.project_id AND p.archived=0 AND (p.owner=? OR m.username IS NOT NULL))) AND docs_fts MATCH ? "
-        "ORDER BY d.updated_at DESC LIMIT 20",
+        "FROM docs_fts JOIN docs d ON d.rowid=docs_fts.rowid " + _VISIBLE_JOIN + _VISIBLE_WHERE +
+        "AND docs_fts MATCH ? ORDER BY d.updated_at DESC LIMIT 20",
         (user, user, user, user, user, fq)).fetchall()
 
 
 def _like_rows(con: sqlite3.Connection, user: str, q: str) -> list[sqlite3.Row]:
-    like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    like = _like_escape(q)
     return con.execute(
-        "SELECT d.id, d.title, d.owner, d.content, d.updated_at FROM docs d "
-        "LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? "
-        "WHERE d.trashed=0 AND (d.owner=? OR s.username=? OR EXISTS (SELECT 1 FROM projects p LEFT JOIN project_members m ON m.project_id=p.id AND m.username=? WHERE p.id=d.project_id AND p.archived=0 AND (p.owner=? OR m.username IS NOT NULL))) "
-        "AND (d.title LIKE ? ESCAPE '\\' OR d.content LIKE ? ESCAPE '\\') "
+        _VISIBLE_DOCS + "AND (d.title LIKE ? ESCAPE '\\' OR d.content LIKE ? ESCAPE '\\') "
         "ORDER BY d.updated_at DESC LIMIT 20", (user, user, user, user, user, like, like)).fetchall()
 
 
@@ -225,13 +211,10 @@ def search_visible(user: str, raw_q: str, con: sqlite3.Connection,
     # Supplement: live-only edits, title hits FTS tokenization missed,
     # plus filename / .bib-key matches over the files dir.
     try:
-        cands = con.execute(
-            "SELECT d.id, d.title, d.owner, d.content, d.updated_at FROM docs d "
-            "LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? "
-            "WHERE d.trashed=0 AND (d.owner=? OR s.username=? OR EXISTS (SELECT 1 FROM projects p LEFT JOIN project_members m ON m.project_id=p.id AND m.username=? WHERE p.id=d.project_id AND p.archived=0 AND (p.owner=? OR m.username IS NOT NULL))) "
-            "ORDER BY d.updated_at DESC", (user, user, user, user, user)).fetchall()
+        cands = con.execute(_VISIBLE_DOCS + "ORDER BY d.updated_at DESC", (user, user, user, user, user)).fetchall()
     except sqlite3.OperationalError:
         return hits[:MAX_HITS]
+    scanned: dict[str, tuple[list[str], list[str]]] = {}  # per project: every doc of it shares the files
     for r in cands:
         if len(hits) >= MAX_HITS:
             break
@@ -250,7 +233,10 @@ def search_visible(user: str, raw_q: str, con: sqlite3.Connection,
                          "snippet": "", "pos": pos, "updated_at": r["updated_at"]})
             seen.add(r["id"])
         else:
-            names, keys = scan_files(r["id"], files_dir, q_lower, user)
+            project = r["project_id"] or ""
+            if project not in scanned:
+                scanned[project] = scan_files(con, project, files_dir, q_lower, user)
+            names, keys = scanned[project]
             if names or keys:
                 pos = txt.lower().find(q_lower)
                 hits.append({"id": r["id"], "title": r["title"], "owner": r["owner"],

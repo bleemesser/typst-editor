@@ -586,7 +586,7 @@ def test_acceptance_releases_files_and_package_locks_before_project_history(c, m
             lock = _named_lock(name)
             assert lock.acquire(blocking=False), "History would deadlock on acceptance lock: " + name
             lock.release()
-        assert sync.room_text(doc_id) == "Accepted"
+        assert sync.room_text(doc_id) in (None, "Accepted")  # nobody has it open: the room may be gone already
         checkpoints.append(doc_id)
 
     monkeypatch.setattr(project_history, "auto_document", checkpoint)
@@ -650,3 +650,24 @@ def test_accepting_an_insertion_already_made_by_hand_never_doubles_it(c):
     assert c.post(f"/api/docs/{document}/save", json={"content": "intro more\nnew line\n"}).status_code == 200
     assert accept(c, project, package).status_code == 409
     assert c.get(f"/api/docs/{document}").json()["content"] == "intro more\nnew line\n"
+
+
+def test_accepted_documents_respect_the_shared_namespace(c):
+    project, document = setup(c, "old")
+    assert put_file(c, project, "Taken.typ", b"module").status_code == 200
+    package = submit(c, project, [{"kind": "document", "path": "main.typ", "action": "add", "target": "taken", "content": "x"}])
+    r = accept(c, project, package)
+    assert r.status_code == 409 and "Taken.typ" in r.text
+    package = submit(c, project, [{"kind": "document", "doc_id": document, "path": "main.typ", "action": "rename",
+                                  "target": "TAKEN", "original_title": "Packages", "base": "old", "content": "old"}])
+    assert accept(c, project, package).status_code == 409
+    assert c.get(f"/api/docs/{document}").json()["title"] == "Packages"
+
+
+def test_an_accepted_document_becomes_main_when_there_is_none(c):
+    register_user(c, "alice")
+    project = c.post("/api/projects", json={"title": "Empty"}).json()["id"]
+    package = submit(c, project, [{"kind": "document", "path": "main.typ", "action": "add", "target": "First.typ", "content": "x"}])
+    assert accept(c, project, package).status_code == 200
+    p = c.get(f"/api/projects/{project}").json()
+    assert p["main_path"] == "First.typ" and p["main_doc"] == package["files"][0]["doc_id"]

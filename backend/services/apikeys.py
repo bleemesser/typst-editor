@@ -6,9 +6,7 @@ import re
 import secrets
 from datetime import UTC, datetime
 
-from fastapi import HTTPException, Request, status
-
-from backend import auth, db, deps
+from backend import auth, db
 
 log = logging.getLogger("typst.main")
 
@@ -19,7 +17,6 @@ KEY_RE = re.compile(r"^tpe_[0-9a-f]{8}_[0-9a-f]{32}$")
 KEY_ROLES = ("editor", "reviewer")
 
 _ROLE_RANK = {"reviewer": 1, "editor": 2, "owner": 3}
-MODE_RANK = {"propose": 1, "auto": 2, "direct": 3}
 
 
 def cap_min(cap: str, role: str) -> str:
@@ -65,20 +62,3 @@ def verify_api_key(key: str) -> dict | None:
                 "expires_at": r["expires_at"] or ""}
     finally:
         con.close()
-
-
-def me_with_key(req: Request) -> tuple[str, str]:
-    # Bearer first (MCP/agents), then cookie fallback (human UI).
-    # Returns (user, cap): cap "owner" for sessions, else the key role.
-    authz = req.headers.get("authorization", "")
-    if authz.lower().startswith("bearer "):
-        hit = verify_api_key(authz[7:].strip())
-        if not hit:
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid API key")
-        req.state.key_mode = hit["mode"]
-        req.state.key_expires = hit["expires_at"]
-        return hit["user"], hit["role"]
-    user = auth.verify_session(deps.session_token(req))
-    if not user:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not signed in")
-    return user, "owner"

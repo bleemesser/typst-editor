@@ -1,6 +1,7 @@
 """Shared request helpers: auth dependency, access checks, quota, file locations."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
@@ -10,8 +11,7 @@ from pathlib import Path
 from fastapi import HTTPException, Request, status
 
 from backend import auth, config, db, ratelimit
-from backend.constants import FOLDER_MAX, RATE_DEFAULTS
-from backend.services import quota as quota_svc
+from backend.constants import FOLDER_MAX, RATE_DEFAULTS, ROWS_MAX
 from backend.services.proxy import client_ip
 
 log = logging.getLogger("typst.main")
@@ -21,39 +21,10 @@ COOKIE = auth.COOKIE
 
 ROOT = Path(__file__).resolve().parent.parent
 
-try:
-    FILES_DIR = config.load().DATA_DIR / "files"
-except Exception as e:
-    log.warning("config DATA_DIR missing, fallback data/files: %s", e)
-    FILES_DIR = ROOT / "data" / "files"
-
-
-# Startup default (backwards compat: tests monkeypatch main.FILES_DIR);
-# get_files_dir() below is the live view.
-_FILES_DIR_STARTUP = FILES_DIR
-
 
 def get_files_dir() -> Path:
-    """Live files location: current DATA_DIR unless FILES_DIR was overridden.
-
-    Honors an explicit FILES_DIR reassignment (tests isolate via
-    monkeypatch.setattr(main, "FILES_DIR", tmp)); otherwise follows
-    config.load().DATA_DIR so a later DATA_DIR change stays consistent
-    with db.get_db_path().
-    """
-    try:
-        live = config.load().DATA_DIR / "files"
-    except Exception as e:
-        log.warning("get_files_dir config fallback: %s", e)
-        return FILES_DIR
-    try:
-        if FILES_DIR != _FILES_DIR_STARTUP:
-            return FILES_DIR
-    except Exception as e:
-        log.warning("get_files_dir override check failed: %s", e)
-        return FILES_DIR
-    return live
-
+    """Return the project file root inside the configured DATA_DIR."""
+    return config.load().DATA_DIR / "files"
 
 
 TEXT_SUFFIX = {".typ", ".bib", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".xml", ".txt", ".csl"}
@@ -110,18 +81,33 @@ def need_access(user: str, doc_id: str, allow_trashed: bool = False) -> str:
     return r
 
 
-def limited(req: Request, scope: str, key: str = "") -> None:
-    # Limits always come from Config (live); RATE_DEFAULTS only documents fallbacks.
+def rate(scope: str) -> tuple[int, int]:
+    """Return (limit, window seconds) of a rate-limit scope from the live config."""
     s = scope.lower()
     try:
         cfg = config.load()
         if s == "register":
-            lim, win = int(cfg.RATE_REGISTER_PER_HOUR), 3600
-        else:
-            lim, win = int(getattr(cfg, f"RATE_{s.upper()}_PER_MIN", RATE_DEFAULTS.get(s, (30, 60))[0])), 60
+            return int(cfg.RATE_REGISTER_PER_HOUR), 3600
+        return int(getattr(cfg, f"RATE_{s.upper()}_PER_MIN", RATE_DEFAULTS.get(s, (30, 60))[0])), 60
     except Exception as e:
         log.warning("limited config fallback for %s: %s", scope, e)
-        lim, win = RATE_DEFAULTS.get(s, (30, 60))
+        return RATE_DEFAULTS.get(s, (30, 60))
+
+
+def client_net(req: Request) -> str:
+    """Return the client address, widened to its /64 for IPv6 (one host often holds a whole /64)."""
+    ip = client_ip(req)
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return ip
+
+
+def limited(req: Request, scope: str, key: str = "") -> None:
+    lim, win = rate(scope)
     if not ratelimit.allow(f"{scope}:{client_ip(req)}", lim, win):
         log.warning("rate-limit %s (ip-bucket)", scope)
         raise HTTPException(429, "Too many requests - try again shortly")
@@ -142,33 +128,13 @@ def busy_503(what: str, e: Exception) -> HTTPException:
 
 
 async def read_capped_body(request: Request, cap: int) -> bytes:
-    """Raw body up to cap bytes, 413 once exceeded (chunked bodies).
-
-    The request-size guard in main covers declared Content-Length; bodies
-    without the header reach the endpoints chunk by chunk, so the heaviest
-    JSON routes read through this helper instead of trusting the framework
-    to buffer everything first.
-    """
+    """Read the raw body, 413 past `cap`. main.BodyLimit caps every route already, this sets a tighter cap."""
     buf = bytearray()
     async for chunk in request.stream():
         buf += chunk
         if len(buf) > cap:
             raise HTTPException(413, "Request body too large")
     return bytes(buf)
-
-
-def user_bytes(user: str) -> int:
-    # Backwards-compat wrapper (tests use main.user_bytes); logic lives in
-    # backend.services.quota so sync can use it without importing main.
-    return quota_svc.user_bytes(user)
-
-
-def check_quota(user: str, extra: int) -> None:
-    return quota_svc.check_quota(user, extra)
-
-
-def _owner(doc_id: str, fallback: str) -> str:
-    return quota_svc.doc_owner(doc_id, fallback)
 
 
 def need_edit(user: str, doc_id: str) -> str:
@@ -211,8 +177,12 @@ def _folder_counts(con: sqlite3.Connection, owner: str) -> list[dict]:
 
 
 def ensure_folder(con, user: str, kind: str, name: str) -> None:
+    """Record a folder of `kind` for the user (idempotent), within ROWS_MAX folders."""
     n = name.strip()[:FOLDER_MAX]
     if n:
+        if not con.execute("SELECT 1 FROM folders WHERE owner=? AND kind=? AND name=?", (user, kind, n)).fetchone() and \
+                con.execute("SELECT COUNT(*) FROM folders WHERE owner=? AND kind=?", (user, kind)).fetchone()[0] >= ROWS_MAX:
+            raise HTTPException(400, "Too many folders")
         con.execute("INSERT OR IGNORE INTO folders (owner, kind, name, created_at) VALUES (?,?,?,?)",
                     (user, kind, n, db.now_iso()))
 

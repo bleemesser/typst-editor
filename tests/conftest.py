@@ -12,8 +12,9 @@ _IMPORT_DATA = tempfile.TemporaryDirectory(prefix="typst-tests-")
 os.environ.setdefault("DATA_DIR", _IMPORT_DATA.name)
 
 import backend.main as main  # noqa: E402
-from backend import db, deps, ratelimit, sync  # noqa: E402
+from backend import db, ratelimit, sync  # noqa: E402
 from backend.services import fonts as fonts_svc  # noqa: E402
+from backend.services import locks, sidebar  # noqa: E402
 
 
 def pytest_sessionstart(session):
@@ -32,26 +33,25 @@ def _clear_ratelimit():
 def _clear_sync():
     sync.rooms.clear()
     sync._sess_cache.clear()
-    sync._quota_cache.clear()
-    main._SIDEBAR_Q.clear()
-    with main._DOC_LOCKS_GUARD:
-        main._DOC_LOCKS.clear()
-        main._EXPORT_LOCKS.clear()
+    sync._after_save.clear()
+    sidebar._SIDEBAR_Q.clear()
+    with locks._DOC_LOCKS_GUARD:
+        locks._DOC_LOCKS.clear()
+        locks._EXPORT_LOCKS.clear()
     yield
     sync.rooms.clear()
     sync._sess_cache.clear()
-    sync._quota_cache.clear()
-    main._SIDEBAR_Q.clear()
-    with main._DOC_LOCKS_GUARD:
-        main._DOC_LOCKS.clear()
-        main._EXPORT_LOCKS.clear()
+    sync._after_save.clear()
+    sidebar._SIDEBAR_Q.clear()
+    with locks._DOC_LOCKS_GUARD:
+        locks._DOC_LOCKS.clear()
+        locks._EXPORT_LOCKS.clear()
 
 
 @pytest.fixture()
 def c(tmp_path, monkeypatch):
     monkeypatch.setenv("REGISTRATION", "open")  # Tests need open registration (Prod default is invite-only)
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "app.db")
-    monkeypatch.setattr(deps, "FILES_DIR", tmp_path / "files")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))  # app.db and files/ follow DATA_DIR
     fonts_svc.clear_cache()
     db.init_db()
     with TestClient(main.app) as client:
@@ -103,3 +103,20 @@ def project_of(c, did):
 def put_file(c, pid, path, data=b"abc", **params):
     """PUT a project file (version/force as query params)."""
     return c.put(f"/api/projects/{pid}/files/{path}", content=data, params=params)
+
+
+def docs_in(payload):
+    """List the documents of a project payload as {id, title, folder, role}, sorted by folder and title."""
+    import posixpath
+    out = []
+    for e in payload["entries"]:
+        if e.get("doc_id"):
+            folder, name = posixpath.split(e["path"])
+            out.append({"id": e["doc_id"], "title": name[:-4], "folder": folder, "role": e.get("role")})
+    return sorted(out, key=lambda d: (d["folder"].casefold(), d["title"].casefold()))
+
+
+def files_in(payload):
+    """List the plain files of a project payload as {path, size, version[, zotero]}, sorted by path."""
+    keys = ("path", "size", "version", "zotero")
+    return sorted(({k: e[k] for k in keys if k in e} for e in payload["entries"] if not e.get("doc_id")), key=lambda f: f["path"])

@@ -1,5 +1,5 @@
 """Project inheritance, template snapshots into the project tree, isolation and quota."""
-from conftest import login, put_file, register_user
+from conftest import docs_in, files_in, login, put_file, register_user
 
 from backend import db
 from backend.services import project_files
@@ -51,7 +51,7 @@ def test_project_snapshot_is_independent_of_the_private_template(c):
     pid, did = setup_project(c)
     c.post("/api/templates", json={"name": "layout.typ", "content": "Changed private"})
     out = c.get(f"/api/docs/{did}/resources").json()
-    assert out["project_id"] == pid and out["entry"] == "__doc__.typ"
+    assert out["project_id"] == pid and out["entry"] == "Team.typ"
     assert [f["path"] for f in out["files"]] == ["layout.typ"]
     assert c.get(f"/api/projects/{pid}/files/layout.typ").content == b"Owner layout"
     assert c.get("/api/templates/private.typ").status_code == 200
@@ -63,25 +63,6 @@ def test_template_snapshot_lands_where_a_folder_document_reaches_it(c):
     r = c.post(f"/api/projects/{pid}/docs", json={"title": "Sub", "folder": "Ch", "content": '#include "layout.typ"\n#include "/private.typ"'})
     assert r.status_code == 200, r.text
     assert sorted(_paths(c, pid)) == ["Ch/layout.typ", "layout.typ", "private.typ"]
-
-
-def test_project_editor_document_creation_invalidates_owner_quota(c):
-    from backend import sync
-
-    pid, _ = setup_project(c)
-    register_user(c, "bob")
-    login(c, "alice")
-    assert c.post(f"/api/projects/{pid}/members", json={"username": "bob", "role": "editor"}).status_code == 200
-    login(c, "bob")
-    sync._quota_cache["alice"] = (False, 0)
-    sync._quota_cache["bob"] = (False, 0)
-    try:
-        response = c.post(f"/api/projects/{pid}/docs", json={"title": "Editor created", "content": "New bytes"})
-        assert response.status_code == 200, response.text
-        assert "alice" not in sync._quota_cache
-        assert "bob" in sync._quota_cache
-    finally:
-        sync._quota_cache.clear()
 
 
 def test_automatic_project_creation_keeps_individual_shares_limited(c):
@@ -97,7 +78,7 @@ def test_automatic_project_creation_keeps_individual_shares_limited(c):
     assert c.get(f"/api/docs/{other}").status_code == 404
     project = c.get(f"/api/projects/{pid}").json()
     assert project["role"] == "guest"
-    assert [d["id"] for d in project["documents"]] == [did]
+    assert [d["id"] for d in docs_in(project)] == [did]
 
 
 def test_project_paths_resolve_relative_dependencies(c):
@@ -209,7 +190,7 @@ def test_project_members_see_every_file_but_document_guests_only_reachable(c):
     login(c, "guest")
     assert _paths(c, pid) == ["layout.typ"]
     project = next(p for p in c.get("/api/projects").json()["projects"] if p["id"] == pid)
-    assert [f["path"] for f in project["files"]] == ["layout.typ"]
+    assert [f["path"] for f in files_in(project)] == ["layout.typ"]
 
 
 def test_quota_check_observes_uncommitted_project_bytes(c, monkeypatch):

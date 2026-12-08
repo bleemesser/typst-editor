@@ -1,6 +1,6 @@
 """Typst compile sandbox: page renders (cached) and exports for REST and the agent tools.
 
-A document in folder F compiles as F/__doc__.typ (ENTRY) inside a root holding every project file at its path.
+A document compiles at its path folder/Title.typ inside a root holding every project file and visible document at its path.
 """
 from __future__ import annotations
 
@@ -24,10 +24,9 @@ from fastmcp.tools import ToolResult
 from fastmcp.utilities.types import Image
 from mcp.types import Annotations
 
-from backend import db
+from backend import db, deps
 from backend.constants import ENTRY, EXPORT_FORMATS, EXPORT_MAX, UPLOAD_MAX
 from backend.services import fonts as fonts_svc
-from backend.services import quota as quota_svc
 
 log = logging.getLogger("typst.render")
 
@@ -38,9 +37,10 @@ def _bad(msg: str, code: int = 400) -> HTTPException:
 
 
 def _files_dir() -> Path:
-    return quota_svc.files_dir()
+    return deps.get_files_dir()
 
 VIEW_MAX_PAGES = 20
+EXPORT_RASTER_PAGES = 100  # pages one png or svg export renders
 VIEW_MAX_NUM = 20
 VIEW_MAX_SIDE = 1280
 VIEW_TIMEOUT = 10.0
@@ -197,7 +197,6 @@ _COMPILE_LOCK = _compile_threading.Lock()
 _COMPILE_WAITING = 0
 
 _VIEW_CACHE: dict[str, dict] = {}
-_VIEW_TOTALS: dict[str, int] = {}
 
 
 def _font_args() -> list[str]:
@@ -385,30 +384,6 @@ def _page_no(path: Path) -> int:
     return int(m.group(1)) if m else 0
 
 
-def _typst_page_files(root: Path, typst: str, entry: str = ENTRY) -> int | None:
-    """Render every page as SVG and count the files: no PDF object parsing."""
-    try:
-        (root / "__pages__").mkdir(exist_ok=True)  # own output folder: a user file named out-1.svg is no rendered page
-    except OSError as e:
-        log.warning("svg pages dir failed: %s", e)
-        return None
-    cmd = [typst, "compile", "--root", ".", *_font_args(), "--format", "svg", entry, "__pages__/p-{p}.svg"]
-    try:
-        proc = subprocess.run(cmd, cwd=root, capture_output=True,
-                              timeout=VIEW_TIMEOUT, env=_typst_env(root),
-                              preexec_fn=_subprocess_preexec())
-    except (subprocess.TimeoutExpired, OSError) as e:
-        log.warning("svg pages compile failed: %s", e)
-        return None
-    if proc.returncode != 0:
-        return None
-    try:
-        return len(list((root / "__pages__").glob("p-*.svg"))) or None
-    except OSError as e:
-        log.warning("svg pages count failed: %s", e)
-        return None
-
-
 def _compile_pngs(main_text: str, files: list[tuple[str, bytes]],
                   pages: str, ppi: int = VIEW_BASE_PPI) -> list[bytes]:
     """Temp-dir typst compile, 10s timeout. Returns PNG bytes (<=20, longest side <=1280)."""
@@ -463,63 +438,6 @@ def _compile_pngs(main_text: str, files: list[tuple[str, bytes]],
                     raise _bad(f"render failed: {e}", 500) from e
             return out
 
-
-def _compile_pdf_pages(main_text: str, files: list[tuple[str, bytes]]) -> int | None:
-    """Count every page of a compile. SVG files first (stable), PDF markers as fallback."""
-    with _compile_slot():
-        typst = shutil.which("typst")
-        if not typst:
-            raise _bad("typst CLI missing (Dockerfile installs it)", 500)
-        with tempfile.TemporaryDirectory(prefix="mcp-view-total-") as tmp:
-            root = Path(tmp)
-            try:
-                entry = _write_root(root, main_text, files)
-            except OSError as e:
-                log.warning("pdf-pages write failed: %s", e)
-                return None
-            n = _typst_page_files(root, typst, entry)
-            if n is not None:
-                return n
-            cmd = [typst, "compile", "--root", ".", *_font_args(), "--format", "pdf", entry, "out.pdf"]
-            try:
-                proc = subprocess.run(cmd, cwd=tmp, capture_output=True,
-                                      timeout=VIEW_TIMEOUT, env=_typst_env(root),
-                                      preexec_fn=_subprocess_preexec())
-            except (subprocess.TimeoutExpired, OSError) as e:
-                log.warning("pdf-pages compile failed: %s", e)
-                return None
-            if proc.returncode != 0:
-                return None
-            try:
-                return _pdf_page_count((root / "out.pdf").read_bytes())
-            except OSError as e:
-                log.warning("pdf-pages read failed: %s", e)
-                return None
-
-
-_VIEW_TOTALS_LOCK = _compile_threading.Lock()  # the counts run in worker threads: LRU refresh and eviction must not interleave
-
-
-def _total_pages_exact(doc_id: str, main_text: str,
-                       files: list[tuple[str, bytes]]) -> int | None:
-    """Rendered page count (cached), None when it could not be counted right now."""
-    key = _content_hash(doc_id, main_text, files)
-    with _VIEW_TOTALS_LOCK:
-        hit = _VIEW_TOTALS.pop(key, None)
-        if hit is not None:
-            _VIEW_TOTALS[key] = hit  # LRU refresh
-            return hit
-    try:
-        n = _compile_pdf_pages(main_text, files)
-    except HTTPException:
-        n = None
-    if n is None:
-        return None  # transient failure (busy slot, timeout): never cached
-    with _VIEW_TOTALS_LOCK:
-        while len(_VIEW_TOTALS) >= VIEW_CACHE_MAX:
-            _VIEW_TOTALS.pop(next(iter(_VIEW_TOTALS)), None)
-        _VIEW_TOTALS[key] = n
-    return n
 
 def _view_result(pngs: list[bytes], cache_hit: bool, last_seen: str,
                  total_pages: int, pages: str = "1-5", scale: float = 1.0) -> ToolResult:
@@ -607,8 +525,10 @@ def _export_stem(title: str) -> str:
 
 
 def _entry(files: list[tuple[str, bytes]]) -> str:
-    """The document's compile path inside the file list (F/__doc__.typ); ENTRY for bare source lists."""
-    return next((n for n, _ in files if n == ENTRY or n.endswith("/" + ENTRY)), ENTRY)
+    """Return the compile path of the document: the first .typ entry of the list, ENTRY for bare source lists."""
+    if files and files[0][0].lower().endswith(".typ"):
+        return files[0][0]
+    return ENTRY
 
 
 def _write_root(root: Path, main_text: str, files: list[tuple[str, bytes]]) -> str:
@@ -640,22 +560,25 @@ def _collect_export_source(doc_id: str, user: str, max_bytes: int | None = None,
     (default EXPORT_MAX, 413 beyond). REST export, MCP export and view all compile this set.
     Only files `user` may see go in: a guest of single documents gets what those reach.
     """
-    from backend.services import project_files
+    from backend.services import project_files, tree
 
     cap = max_bytes if max_bytes is not None else EXPORT_MAX
     con = db.connect()
     try:
-        row = con.execute("SELECT content, folder, project_id FROM docs WHERE id=?", (doc_id,)).fetchone()
+        row = con.execute("SELECT content, folder, title, project_id FROM docs WHERE id=?", (doc_id,)).fetchone()
         if not row:
             raise _bad("Doc gone", 404)
         rows = project_files.listing(con, row["project_id"]) if row["project_id"] else []
         allowed = project_files.visible(con, row["project_id"], user) if rows else None
+        others = [(tree.doc_path(d["folder"], d["title"]), project_files.doc_text(d["id"], d["content"] or ""))
+                  for d in tree.live_docs(con, row["project_id"]) if d["id"] != doc_id and db.role_on(con, user, d["id"])] if row["project_id"] else []
     finally:
         con.close()
     main_text = project_files.doc_text(doc_id, row["content"] or "")
-    files: list[tuple[str, bytes]] = [(project_files.entry(row["folder"]), main_text.encode("utf-8"))]
+    files: list[tuple[str, bytes]] = [(tree.doc_path(row["folder"], row["title"]), main_text.encode("utf-8"))]
+    files += [(path, text.encode("utf-8")) for path, text in others]
     skipped: list[str] = []
-    total = len(files[0][1])
+    total = sum(len(data) for _, data in files)
     for r in rows:
         if allowed is not None and r["path"] not in allowed:
             continue
@@ -723,8 +646,8 @@ def _compile_export_doc(main_text: str, files: list[tuple[str, bytes]], fmt: str
         buf = io.BytesIO()
         total = len(main_text.encode("utf-8"))
         entry = _entry(files)
-        # The document sits at its folder as <Title>.typ: the unpacked folder compiles unchanged.
-        doc_name = posixpath.join(posixpath.dirname(entry), doc_name or ENTRY)
+        # the document sits at its path: the unpacked folder compiles unchanged
+        doc_name = entry if entry != ENTRY else posixpath.join(posixpath.dirname(entry), doc_name or ENTRY)
         seen: set[str] = {doc_name.lower()}
         skipped = list(skipped or [])
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -758,6 +681,10 @@ def _compile_export_doc(main_text: str, files: list[tuple[str, bytes]], fmt: str
             entry = _write_root(root, main_text, files)
         except OSError as e:
             raise _bad(f"compile failed: {e}", 500) from e
+        if f in ("svg", "png"):
+            if pg and _page_count(pg) > EXPORT_RASTER_PAGES:
+                raise _bad(f"Image exports hold at most {EXPORT_RASTER_PAGES} pages; export a smaller page range")
+            pg = pg or f"1-{EXPORT_RASTER_PAGES + 1}"  # one page past the cap tells a longer document apart, without rendering all of it
         pg_args = ["--pages", pg] if pg else []
         font_args = _font_args()
         if f == "pdf":
@@ -776,17 +703,32 @@ def _compile_export_doc(main_text: str, files: list[tuple[str, bytes]], fmt: str
         if f == "svg":
             _typst_compile(["compile", "--root", ".", *font_args, "--format", "svg", *pg_args, entry, "__export__/page-{p}.svg"], tmp)
             shots = sorted(out.glob("page-*.svg"), key=_page_no)  # page-10 after page-9
-            return _pages_or_zip(shots, EXPORT_MIMES["svg"])
+            return _pages_or_zip(_capped(shots), EXPORT_MIMES["svg"])
         _typst_compile(["compile", "--root", ".", *font_args, "--format", "png", "--ppi", str(res or EXPORT_PPI),
                         *pg_args, entry, "__export__/page-{p}.png"], tmp)
         shots = sorted(out.glob("page-*.png"), key=_page_no)
-        return _pages_or_zip(shots, EXPORT_MIMES["png"])
+        return _pages_or_zip(_capped(shots), EXPORT_MIMES["png"])
 
 
 def _sized(payload: bytes, mime: str, multi: bool) -> tuple[bytes, str, bool]:
     if len(payload) > EXPORT_MAX:
         raise _bad("Export too large (max 100 MB)", 413)
     return payload, mime, multi
+
+
+def _page_count(pages: str) -> int:
+    """Pages a checked spec like 1-3,5 selects (repeats counted)."""
+    total = 0
+    for part in pages.split(","):
+        a, _, b = part.partition("-")
+        total += max(0, int(b or a) - int(a) + 1)
+    return total
+
+
+def _capped(shots: list[Path]) -> list[Path]:
+    if len(shots) > EXPORT_RASTER_PAGES:
+        raise _bad(f"Image exports hold at most {EXPORT_RASTER_PAGES} pages; give a page range", 413)
+    return shots
 
 
 def _pages_or_zip(shots: list[Path], mime: str) -> tuple[bytes, str, bool]:
@@ -798,10 +740,14 @@ def _pages_or_zip(shots: list[Path], mime: str) -> tuple[bytes, str, bool]:
         except OSError as e:
             raise _bad(f"compile failed: {e}", 500) from e
     buf = io.BytesIO()
+    size = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         added = 0
         for shot in shots:
             try:
+                size += shot.stat().st_size
+                if size > EXPORT_MAX:
+                    raise _bad("Export too large (max 100 MB)", 413)
                 data = shot.read_bytes()
             except OSError:
                 continue

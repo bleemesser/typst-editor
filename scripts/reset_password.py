@@ -3,7 +3,7 @@
 
 Run this with the same DATA_DIR as the app. The new password is read from a
 prompt (or stdin with --stdin), never from the command line, so it does not
-end up in the shell history. All sessions of the user are signed out.
+end up in the shell history. All sessions and login links of the user stop working.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from backend.constants import MAX_PW, MIN_PW  # noqa: E402
 
 
 def reset_password(username: str, password: str) -> str:
-    """Store the new password, end all sessions and return the canonical name."""
+    """Store the new password, end all sessions and login links, and return the canonical name."""
     if not MIN_PW <= len(password) <= MAX_PW:
         raise SystemExit("password: %d-%d characters" % (MIN_PW, MAX_PW))
     con = db.connect()
@@ -28,6 +28,7 @@ def reset_password(username: str, password: str) -> str:
             raise SystemExit("unknown user: %s" % username)
         con.execute("UPDATE users SET hash=? WHERE name=?", (auth.hash_password(password), row["name"]))
         con.execute("DELETE FROM sessions WHERE username=?", (row["name"],))
+        con.execute("DELETE FROM login_tokens WHERE username=?", (row["name"],))
         con.commit()
         return row["name"]
     finally:

@@ -8,7 +8,7 @@ from ws_helpers import _parse, _step1, _update_msg
 
 from backend import config as backend_config
 from backend import db, ratelimit, sync
-from backend import main as backend_main
+from backend.services import quota
 
 
 def test_save_force_409(c):
@@ -107,7 +107,7 @@ def test_quota_race_serial(c, monkeypatch):
     did = make_doc(c, "Race", content="x" * 100)
     before = c.get("/api/docs").json()
     n_before = len(before["own"])
-    used = backend_main.user_bytes("alice")
+    used = quota.user_bytes("alice")
     real = backend_config.load()
     monkeypatch.setattr(backend_config, "load",
                         lambda: SimpleNamespace(**{**vars(real), "MAX_BYTES_PER_USER": used}))

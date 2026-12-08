@@ -5,11 +5,12 @@ import pytest
 from conftest import login, make_doc, register_user
 
 import backend.main as main
+from backend.services import sidebar
 
 
 def _watch(user):
     entry = (asyncio.get_running_loop(), asyncio.Queue())
-    main._SIDEBAR_Q.setdefault(user, set()).add(entry)
+    sidebar._SIDEBAR_Q.setdefault(user, set()).add(entry)
     return entry
 
 
@@ -22,7 +23,7 @@ async def test_notify_on_create(c):
         assert r.status_code == 200, r.text
         assert await asyncio.wait_for(entry[1].get(), timeout=5) == "sidebar"
     finally:
-        main._SIDEBAR_Q.get("u1", set()).discard(entry)
+        sidebar._SIDEBAR_Q.get("u1", set()).discard(entry)
 
 
 @pytest.mark.anyio
@@ -36,7 +37,7 @@ async def test_notify_on_delete_restore(c):
         assert c.post(f"/api/docs/{did}/restore").status_code == 200
         assert await asyncio.wait_for(entry[1].get(), timeout=5) == "sidebar"
     finally:
-        main._SIDEBAR_Q.get("uD", set()).discard(entry)
+        sidebar._SIDEBAR_Q.get("uD", set()).discard(entry)
 
 
 @pytest.mark.anyio
@@ -60,7 +61,7 @@ async def test_notify_on_mutations(c):
         await _one(lambda: c.post("/api/projects", json={"title": "G"}))
         await _one(lambda: c.post("/api/templates", json={"name": "t.typ", "content": "x"}))
     finally:
-        main._SIDEBAR_Q.get("uM", set()).discard(entry)
+        sidebar._SIDEBAR_Q.get("uM", set()).discard(entry)
 
 
 @pytest.mark.anyio
@@ -93,7 +94,7 @@ async def test_notify_on_more_mutations(c):
         await asyncio.wait_for(entry[1].get(), timeout=5)  # trash event
         await _one(lambda: c.delete(f"/api/docs/{did}"))
     finally:
-        main._SIDEBAR_Q.get("uN", set()).discard(entry)
+        sidebar._SIDEBAR_Q.get("uN", set()).discard(entry)
 
 
 @pytest.mark.anyio
@@ -107,14 +108,14 @@ async def test_notify_on_unshare_and_join(c):
         assert c.post("/api/join", json={"token": tok}).status_code == 200
         assert await asyncio.wait_for(entry[1].get(), timeout=5) == "sidebar"
     finally:
-        main._SIDEBAR_Q.get("joiner", set()).discard(entry)
+        sidebar._SIDEBAR_Q.get("joiner", set()).discard(entry)
     login(c, "owner2")
     entry2 = _watch("joiner")
     try:
         assert c.delete(f"/api/docs/{did}/share/joiner").status_code == 200
         assert await asyncio.wait_for(entry2[1].get(), timeout=5) == "sidebar"
     finally:
-        main._SIDEBAR_Q.get("joiner", set()).discard(entry2)
+        sidebar._SIDEBAR_Q.get("joiner", set()).discard(entry2)
 
 
 @pytest.mark.anyio
@@ -131,7 +132,7 @@ async def test_notify_template_folder_change(c):
         assert r.status_code == 200, r.text
         assert await asyncio.wait_for(entry[1].get(), timeout=5) == "sidebar"
     finally:
-        main._SIDEBAR_Q.get("uT", set()).discard(entry)
+        sidebar._SIDEBAR_Q.get("uT", set()).discard(entry)
 
 
 @pytest.mark.anyio
@@ -146,8 +147,8 @@ async def test_cross_user_isolation(c):
         await asyncio.sleep(0.2)  # grace: a late stray event must still fail this
         assert ea[1].empty(), "uA got uB's event"
     finally:
-        main._SIDEBAR_Q.get("uA", set()).discard(ea)
-        main._SIDEBAR_Q.get("uB", set()).discard(eb)
+        sidebar._SIDEBAR_Q.get("uA", set()).discard(ea)
+        sidebar._SIDEBAR_Q.get("uB", set()).discard(eb)
 
 
 @pytest.mark.anyio
@@ -162,7 +163,7 @@ async def test_notify_sharee(c):
         assert r.status_code == 200, r.text
         assert await asyncio.wait_for(entry[1].get(), timeout=5) == "sidebar"
     finally:
-        main._SIDEBAR_Q.get("guest", set()).discard(entry)
+        sidebar._SIDEBAR_Q.get("guest", set()).discard(entry)
 
 
 def _effective_paths():
@@ -203,3 +204,18 @@ def test_a_burst_of_producers_never_passes_the_queue_cap():
             sidebar._SIDEBAR_Q.pop("burst", None)
 
     assert asyncio.run(burst()) == sidebar._TYPED_CAP
+
+
+@pytest.mark.anyio
+async def test_project_event_names_the_project(c):
+    register_user(c, "uP")
+    pid = c.post("/api/projects", json={"title": "Evented"}).json()["id"]
+    entry = _watch("uP")
+    try:
+        assert c.post(f"/api/projects/{pid}/docs", json={"title": "New"}).status_code == 200
+        got = set()
+        while f"project:{pid}" not in got:
+            got.add(await asyncio.wait_for(entry[1].get(), timeout=5))
+        assert "sidebar" in got
+    finally:
+        sidebar._SIDEBAR_Q.get("uP", set()).discard(entry)

@@ -5,7 +5,7 @@ import shutil
 import zipfile
 
 import pytest
-from conftest import login, register_user
+from conftest import docs_in, files_in, login, register_user
 from fastapi import HTTPException
 
 from backend import db, render
@@ -58,8 +58,8 @@ def test_file_routes_versions_and_trash(c):
     assert c.post(f"/api/trash/{entry['id']}/restore").status_code == 200
     assert c.get(f"/api/projects/{pid}/files/img/logo.png").content == b"forced"
     p = next(p for p in c.get("/api/projects").json()["projects"] if p["id"] == pid)
-    assert p["files"] == [{"path": "img/logo.png", "size": 6, "version": v3}]
-    assert "resources" not in p and all("files" not in d for d in p["documents"])
+    assert files_in(p) == [{"path": "img/logo.png", "size": 6, "version": v3}]
+    assert "resources" not in p and all("files" not in d for d in docs_in(p))
 
 
 def test_move_rewrites_references(c):
@@ -68,7 +68,7 @@ def test_move_rewrites_references(c):
     _put(c, pid, "Chapters/part.typ", b'#image("../img/a.png")')
     _put(c, pid, "img/a.png", b"png")
     pre = c.post(f"/api/projects/{pid}/files-move-preview", json={"path": "Chapters/part.typ", "target": "Parts/part.typ"}).json()
-    assert pre["references"] == ["Doc: Chapters/part.typ"]
+    assert pre["references"] == ["Doc.typ: Chapters/part.typ"]
     r = c.post(f"/api/projects/{pid}/files-move", json={"path": "Chapters/part.typ", "target": "Parts/deep/part.typ", "version": pre["version"]})
     assert r.status_code == 200, r.text
     assert r.json() == {"path": "Parts/deep/part.typ", "updated_references": 1}
@@ -133,17 +133,17 @@ def test_compile_root_is_folder_relative(c):
     register_user(c, "alice")
     pid, did = _project(c, content='#include "part.typ"')
     c.post(f"/api/projects/{pid}/docs", json={"title": "Sub", "folder": "Chapters", "content": '#include "part.typ"\n#read("../data.txt")'})
-    sub = next(d["id"] for d in c.get(f"/api/projects/{pid}").json()["documents"] if d["title"] == "Sub")
+    sub = next(d["id"] for d in docs_in(c.get(f"/api/projects/{pid}").json()) if d["title"] == "Sub")
     _put(c, pid, "Chapters/part.typ", b"part")
     _put(c, pid, "data.txt", b"data")
     main, files, skipped = render._collect_export_source(sub, "alice")
-    assert files[0] == ("Chapters/__doc__.typ", main.encode())
+    assert files[0] == ("Chapters/Sub.typ", main.encode())
     assert dict(files)["Chapters/part.typ"] == b"part" and skipped == []
     payload, _mime, name = render.build_export_payload("Sub", main, files, "zip")
     with zipfile.ZipFile(io.BytesIO(payload)) as z:
-        assert sorted(z.namelist()) == ["Chapters/Sub.typ", "Chapters/part.typ", "data.txt"]
+        assert sorted(z.namelist()) == ["Chapters/Sub.typ", "Chapters/part.typ", "Doc.typ", "data.txt"]
     assert name == "Sub.zip"
-    assert render._entry(render._collect_export_source(did, "alice")[1]) == "__doc__.typ"
+    assert render._entry(render._collect_export_source(did, "alice")[1]) == "Doc.typ"
 
 
 @pytest.mark.skipif(not shutil.which("typst"), reason="typst CLI missing")
@@ -151,7 +151,7 @@ def test_typst_compiles_parent_references(c):
     register_user(c, "alice")
     pid, _ = _project(c)
     c.post(f"/api/projects/{pid}/docs", json={"title": "Sub", "folder": "Chapters", "content": '#include "part.typ"\n#read("../data.txt")\n#read("/data.txt")'})
-    sub = next(d["id"] for d in c.get(f"/api/projects/{pid}").json()["documents"] if d["title"] == "Sub")
+    sub = next(d["id"] for d in docs_in(c.get(f"/api/projects/{pid}").json()) if d["title"] == "Sub")
     _put(c, pid, "Chapters/part.typ", b"Part")
     _put(c, pid, "data.txt", b"data")
     r = c.post(f"/api/docs/{sub}/export", params={"format": "pdf"})
@@ -163,7 +163,7 @@ def test_convert_document_and_file(c):
     register_user(c, "alice")
     pid, did = _project(c, content='#include "Ch/Part.typ"')
     c.post(f"/api/projects/{pid}/docs", json={"title": "Part", "folder": "Ch", "content": "= Part"})
-    part = next(d["id"] for d in c.get(f"/api/projects/{pid}").json()["documents"] if d["title"] == "Part")
+    part = next(d["id"] for d in docs_in(c.get(f"/api/projects/{pid}").json()) if d["title"] == "Part")
     r = c.post(f"/api/projects/{pid}/convert", json={"doc_id": part})
     assert r.status_code == 200, r.text
     assert r.json() == {"path": "Ch/Part.typ", "broken": []}
@@ -172,7 +172,7 @@ def test_convert_document_and_file(c):
     r = c.post(f"/api/projects/{pid}/convert", json={"path": "Ch/Part.typ"})
     assert r.status_code == 200, r.text
     out = r.json()
-    assert out["title"] == "Part" and out["broken"] == ["Doc: Ch/Part.typ"]
+    assert out["title"] == "Part" and out["broken"] == []
     doc = c.get(f"/api/docs/{out['id']}").json()
     assert (doc["folder"], doc["content"]) == ("Ch", "= Part")
     assert c.get(f"/api/projects/{pid}/files").json()["files"] == []
@@ -201,8 +201,8 @@ def test_zip_import_many_and_no_documents(c):
     assert len(out["documents"]) == 2 and out["files"] == 2
     p = c.get(f"/api/projects/{out['project_id']}").json()
     assert p["title"] == "thesis"
-    assert sorted((d["folder"], d["title"]) for d in p["documents"]) == [("", "main"), ("", "other")]
-    assert sorted(f["path"] for f in p["files"]) == ["ch/a.typ", "img/x.png"]
+    assert sorted((d["folder"], d["title"]) for d in docs_in(p)) == [("", "main"), ("", "other")]
+    assert sorted(f["path"] for f in files_in(p)) == ["ch/a.typ", "img/x.png"]
     r = c.post(f"/api/projects/{out['project_id']}/import-zip", files={"f": ("t.zip", data)}, data={"folder": "copy", "documents": "[]"})
     assert r.status_code == 200, r.text
     assert r.json()["documents"] == [] and r.json()["files"] == 4
@@ -220,10 +220,10 @@ def test_folder_rename_and_delete_carry_files(c):
     _put(c, pid, "A/x.txt", b"x")
     assert c.post(f"/api/projects/{pid}/folders/rename", json={"path": "A", "target": "B"}).status_code == 200
     p = c.get(f"/api/projects/{pid}").json()
-    assert [f["path"] for f in p["files"]] == ["B/x.txt"] and any(d["folder"] == "B" for d in p["documents"])
+    assert [f["path"] for f in files_in(p)] == ["B/x.txt"] and any(d["folder"] == "B" for d in docs_in(p))
     assert c.delete(f"/api/projects/{pid}/folders", params={"path": "B"}).status_code == 200
     p = c.get(f"/api/projects/{pid}").json()
-    assert p["files"] == [] and all(d["folder"] != "B" for d in p["documents"])
+    assert files_in(p) == [] and all(d["folder"] != "B" for d in docs_in(p))
     with db.tx() as con:
         assert con.execute("SELECT name FROM trash_entries WHERE kind='file' AND project_id=?", (pid,)).fetchone()[0] == "B/x.txt"
 
@@ -291,9 +291,9 @@ def test_move_preview_lists_each_reference_before_and_after(c):
     c.post(f"/api/projects/{pid}/docs", json={"title": "Intro", "folder": "kapitel", "content": '#include "teil.typ"\n#include "/kapitel/teil.typ"'})
     _put(c, pid, "kapitel/teil.typ", b"T")
     pre = c.post(f"/api/projects/{pid}/files-move-preview", json={"path": "kapitel/teil.typ", "target": "kapitel/hugo.typ"}).json()
-    assert pre["changes"] == [{"in": "Main", "old": "kapitel/teil.typ", "new": "kapitel/hugo.typ"},
-                              {"in": "kapitel/Intro", "old": "teil.typ", "new": "hugo.typ"},
-                              {"in": "kapitel/Intro", "old": "/kapitel/teil.typ", "new": "/kapitel/hugo.typ"}]
+    assert pre["changes"] == [{"in": "kapitel/Intro.typ", "old": "teil.typ", "new": "hugo.typ"},
+                              {"in": "kapitel/Intro.typ", "old": "/kapitel/teil.typ", "new": "/kapitel/hugo.typ"},
+                              {"in": "Main.typ", "old": "kapitel/teil.typ", "new": "kapitel/hugo.typ"}]
 
 
 def test_folder_rename_preview_and_rename_without_updating_references(c):
@@ -302,7 +302,7 @@ def test_folder_rename_preview_and_rename_without_updating_references(c):
     did = c.post(f"/api/projects/{pid}/docs", json={"title": "Main", "content": '#include "ch/part.typ"'}).json()["id"]
     _put(c, pid, "ch/part.typ", b"P")
     pre = c.post(f"/api/projects/{pid}/folders/rename-preview", json={"path": "ch", "target": "book"}).json()
-    assert pre["changes"] == [{"in": "Main", "old": "ch/part.typ", "new": "book/part.typ"}]
+    assert pre["changes"] == [{"in": "Main.typ", "old": "ch/part.typ", "new": "book/part.typ"}]
     r = c.post(f"/api/projects/{pid}/folders/rename", json={"path": "ch", "target": "book", "fix_refs": False})
     assert r.status_code == 200 and r.json()["updated_references"] == 0
     assert c.get(f"/api/docs/{did}").json()["content"] == '#include "ch/part.typ"'  # the user chose "rename only"
@@ -315,7 +315,7 @@ def test_document_move_preview_and_move_only(c):
     did = c.post(f"/api/projects/{pid}/docs", json={"title": "Main", "content": '#include "a.typ"'}).json()["id"]
     _put(c, pid, "a.typ", b"A")
     pre = c.post(f"/api/projects/{pid}/docs/{did}/folder-preview", json={"folder": "sub"}).json()
-    assert pre["changes"] == [{"in": "Main", "old": "a.typ", "new": "../a.typ"}]
+    assert pre["changes"] == [{"in": "Main.typ", "old": "a.typ", "new": "../a.typ"}]
     r = c.post(f"/api/projects/{pid}/docs/{did}/folder", json={"folder": "sub", "fix_refs": False})
     assert r.json() == {"folder": "sub", "updated_references": 0}
     assert c.get(f"/api/docs/{did}").json()["content"] == '#include "a.typ"'

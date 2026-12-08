@@ -1,7 +1,7 @@
 import asyncio
 
 import pytest
-from conftest import login, put_file, register_user
+from conftest import docs_in, login, put_file, register_user
 from fastapi.websockets import WebSocketDisconnect
 from pycrdt import Doc, Text
 from ws_helpers import _parse, _step1
@@ -156,7 +156,7 @@ def _file_comment(c, did, path="chapters/intro.typ", **kw):
 def test_module_comments_are_shared_across_the_projects_documents(c):
     register_user(c, "alice")
     pid = _project(c)
-    main = c.get(f"/api/projects/{pid}").json()["documents"][0]["id"]
+    main = docs_in(c.get(f"/api/projects/{pid}").json())[0]["id"]
     other = c.post(f"/api/projects/{pid}/docs", json={"title": "Appendix"}).json()["id"]
     cid = _file_comment(c, main)
     q = {"path": "chapters/intro.typ"}
@@ -183,7 +183,7 @@ def test_module_comments_are_shared_across_the_projects_documents(c):
 def test_module_comments_need_project_membership(c):
     register_user(c, "alice")
     pid = _project(c)
-    did = c.get(f"/api/projects/{pid}").json()["documents"][0]["id"]
+    did = docs_in(c.get(f"/api/projects/{pid}").json())[0]["id"]
     cid = _file_comment(c, did)
     assert c.post(f"/api/docs/{did}/comments", json={"text": "x", "path": "missing.typ"}).status_code == 404
     assert c.post(f"/api/docs/{did}/comments", json={"text": "x", "path": "chapters/intro.typ", "package_id": "p"}).status_code == 400
@@ -203,7 +203,7 @@ def test_module_comments_need_project_membership(c):
 def test_module_mentions_reach_members_only(c):
     register_user(c, "alice")
     pid = _project(c)
-    did = c.get(f"/api/projects/{pid}").json()["documents"][0]["id"]
+    did = docs_in(c.get(f"/api/projects/{pid}").json())[0]["id"]
     register_user(c, "bob")
     register_user(c, "guest")
     login(c, "alice")
@@ -286,7 +286,7 @@ def test_archive_saves_unsaved_module_edits(c):
 def test_moving_the_last_document_leaves_module_comments_behind(c):
     register_user(c, "alice")
     pid = _project(c)
-    did = c.get(f"/api/projects/{pid}").json()["documents"][0]["id"]
+    did = docs_in(c.get(f"/api/projects/{pid}").json())[0]["id"]
     _file_comment(c, did)
     other = c.post("/api/projects", json={"title": "Other"}).json()["id"]
     c.post(f"/api/projects/{other}/docs", json={"title": "Keep"})

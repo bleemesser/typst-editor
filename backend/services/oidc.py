@@ -80,6 +80,9 @@ def oidc_startup_check(cfg: config.Config) -> None:
             raise SystemExit(1)
         if not cfg.OIDC_REDIRECT_URI:
             log.warning("OIDC_REDIRECT_URI is not set: callback URL will be derived from the request Host header; set OIDC_REDIRECT_URI in production")
+        if cfg.OIDC_AUTO_REGISTER and cfg.REGISTRATION != "open":
+            log.warning("OIDC_AUTO_REGISTER=true: anyone the identity provider admits (and OIDC_ALLOWED_GROUPS allows) "
+                        "gets an account although REGISTRATION=%s; set OIDC_AUTO_REGISTER=false to stop that", cfg.REGISTRATION)
 
 
 def clear_cache() -> None:

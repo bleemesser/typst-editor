@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import login, make_doc, project_of, put_file, register_user
+from conftest import files_in, login, make_doc, project_of, put_file, register_user
 from fastapi import HTTPException
 
 from backend import db
@@ -230,7 +230,7 @@ class _MockZotero:
 
 
 def _links(c, pid) -> list[dict[str, Any]]:
-    return [{"path": f["path"], **f["zotero"]} for f in c.get(f"/api/projects/{pid}").json()["files"] if "zotero" in f]
+    return [{"path": f["path"], **f["zotero"]} for f in files_in(c.get(f"/api/projects/{pid}").json()) if "zotero" in f]
 
 
 def _force(c, pid, path):
@@ -354,7 +354,7 @@ def test_link_sync_304_conflict_and_pagination(c, mock_zotero):
 
     # Project payload includes zotero metadata on the file entry.
     proj = c.get(f"/api/projects/{pid}").json()
-    bib_meta = next(f for f in proj["files"] if f["path"] == "bib/thesis.bib")
+    bib_meta = next(f for f in files_in(proj) if f["path"] == "bib/thesis.bib")
     assert bib_meta["zotero"]["collection_name"] == "Thesis"
     assert bib_meta["zotero"]["linked_by"] == "alice"
     assert "library_id" not in bib_meta["zotero"]  # members only see labels, not Zotero ids
@@ -1435,3 +1435,30 @@ def test_cite_cross_file_hayagriva_duplicate_and_webpage_reuse(c, mock_zotero):
     assert c.post(f"/api/projects/{pid2}/zotero/cite", json={
         "library_type": "user", "library_id": "1001", "item_key": "NEWS1", "bib_path": "macro_col.bib",
     }).status_code == 409
+
+
+def test_the_write_guard_runs_off_the_event_loop(c, mock_zotero, monkeypatch):
+    import asyncio
+
+    from backend.services import zotero
+
+    register_user(c, "alice")
+    assert c.post("/api/zotero/connect", json={"api_key": "alice-key"}).status_code == 200
+    pid = project_of(c, make_doc(c, "Guard", "= Intro"))
+    assert c.post(f"/api/projects/{pid}/zotero/link", json={"path": "live.bib", "library_type": "group", "library_id": "777"}).status_code == 200
+    assert c.patch(f"/api/projects/{pid}/zotero/link", json={"path": "live.bib", "direction": "both"}).status_code == 200
+    _set_file(c, pid, "live.bib", lambda t: t.replace("{LaTeX}", "{LaTeX one}"))
+    check, on_loop = zotero._check_link, []
+
+    def probe(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(zotero, "_check_link", probe)
+    assert c.post(f"/api/projects/{pid}/zotero/sync", json={"path": "live.bib"}).status_code == 200
+    assert mock_zotero.live["LIVE0002"]["data"]["title"] == "LaTeX one"
+    assert on_loop and True not in on_loop

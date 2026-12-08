@@ -9,11 +9,11 @@ import sqlite3
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
 
 from backend import config, db, deps, search, sync
-from backend.constants import FOLDER_MAX, MAX_TXT, TITLE_MAX, UPLOAD_MAX
+from backend.constants import FOLDER_MAX, MAX_TXT, UPLOAD_MAX
 from backend.schemas import DocCreate, DocSave, TitleSet
-from backend.services import project_files, projects
+from backend.services import project_files, projects, tree
 from backend.services import quota as quota_svc
-from backend.services.locks import _drop_doc_locks, _named_lock
+from backend.services.locks import _named_lock
 from backend.services.sidebar import doc_users, notify_sidebar
 from backend.services.snapshots import auto_snap
 
@@ -34,27 +34,26 @@ def list_docs(req: Request, user: str = Depends(deps.me)) -> dict:
             "LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? "
             "LEFT JOIN project_members m ON m.project_id=d.project_id AND m.username=? "
             "WHERE (s.username IS NOT NULL OR m.username IS NOT NULL) AND d.owner<>? AND d.trashed=0 ORDER BY d.updated_at DESC", (user,user,user)).fetchall()
-        trash = con.execute("SELECT id, title, updated_at FROM docs WHERE owner=? AND trashed=1 "
-                            "ORDER BY updated_at DESC", (user,)).fetchall()
-        trash_items = con.execute("SELECT id,name AS title,created_at AS updated_at,kind,project_id,doc_id FROM trash_entries WHERE owner=? ORDER BY created_at DESC", (user,)).fetchall()
+        trash = con.execute("SELECT d.id, d.title, d.updated_at, d.folder, d.project_id, COALESCE(p.title,'') AS project_title FROM docs d "
+                            "LEFT JOIN projects p ON p.id=d.project_id WHERE d.owner=? AND d.trashed=1 "
+                            "ORDER BY d.updated_at DESC", (user,)).fetchall()
+        trash_items = con.execute("SELECT t.id,t.name AS title,t.created_at AS updated_at,t.kind,t.project_id,t.doc_id,COALESCE(p.title,'') AS project_title "
+                                  "FROM trash_entries t LEFT JOIN projects p ON p.id=t.project_id WHERE t.owner=? ORDER BY t.created_at DESC", (user,)).fetchall()
+        docs = [{**{k: r[k] for k in ("id", "title", "updated_at", "project_id", "project_title")}, "kind": "doc",
+                 "path": tree.doc_path(r["folder"], r["title"])} for r in trash]
+        items = [{**dict(r), "path": r["title"] if r["kind"] == "file" else ""} for r in trash_items]
         return {"own": [dict(r) for r in own],
                 "shared": [dict(r) for r in shared],
-                "trash": [dict(r) for r in trash] + [dict(r) for r in trash_items]}
+                "trash": docs + items}
     finally:
         con.close()
 
 @router.post("/api/docs/create")
 def create_doc(b: DocCreate, req: Request, user: str = Depends(deps.me)) -> dict:
     deps.limited(req, "create")
-    t = b.title.strip()
-    if not t or len(t) > TITLE_MAX:
-        raise HTTPException(400, f"Title: 1-{TITLE_MAX} chars")
+    t = tree.clean_title(b.title)
     if len(b.content.encode("utf-8")) > MAX_TXT:
         raise HTTPException(400, "Doc too large (max 200 KB)")
-    try:
-        deps.check_quota(user, len(b.content.encode("utf-8")))
-    except sqlite3.OperationalError as e:
-        raise deps.busy_503("create_doc", e) from e
     try:
         max_docs = config.load().MAX_DOCS_PER_USER
     except Exception:
@@ -68,18 +67,18 @@ def create_doc(b: DocCreate, req: Request, user: str = Depends(deps.me)) -> dict
         with db.tx() as con:
             if con.execute("SELECT COUNT(*) AS n FROM docs WHERE owner=?", (user,)).fetchone()["n"] >= max_docs:
                 raise HTTPException(400, "Too many docs")
+            quota_svc.check_quota(user, len(b.content.encode("utf-8")), con)
             con.execute("INSERT INTO docs (id, owner, title, content, folder, created_at, updated_at) "
                         "VALUES (?,?,?,?,?,?,?)",
                         (did, user, t, b.content,
                          folder, now, now))
-            projects.attach_doc(con, did)
+            tree.adopt_main(con, projects.attach_doc(con, did), did)
     except sqlite3.IntegrityError as e:
         raise HTTPException(400, "Title already exists") from e
     except sqlite3.OperationalError as e:
         raise deps.busy_503("create_doc", e) from e
     from backend.services.project_history import auto_document
     auto_document(did, actor=user)
-    quota_svc.invalidate_quota_cache(user)
     notify_sidebar(user)
     return {"id": did}
 
@@ -114,9 +113,28 @@ def get_doc(doc_id: str, req: Request, user: str = Depends(deps.me)) -> dict:
         if not d:
             raise HTTPException(404, "Doc gone")
         users = con.execute("SELECT username, role FROM shares WHERE doc_id=?", (doc_id,)).fetchall()
-        return {**dict(d), "role": r, "shares": [dict(u) for u in users]}
+        p = con.execute("SELECT title,main_doc FROM projects WHERE id=?", (d["project_id"],)).fetchone() if d["project_id"] else None
+        return {**dict(d), "role": r, "shares": [dict(u) for u in users], "path": tree.doc_path(d["folder"], d["title"]),
+                "project_title": p["title"] if p else "", "main": bool(p and p["main_doc"] == doc_id)}
     finally:
         con.close()
+
+
+@router.get("/api/docs/{doc_id}/trashed")
+def get_trashed_doc(doc_id: str, req: Request, user: str = Depends(deps.me)) -> dict:
+    """Return a trashed document read-only for its owner (who alone can restore it). 404 when it is not in the trash."""
+    deps.limited(req, "files_list")
+    deps.check_doc_id(doc_id)
+    con = db.connect()
+    try:
+        d = con.execute("SELECT d.id,d.title,d.folder,d.content,d.project_id,d.updated_at,COALESCE(p.title,'') AS project_title "
+                        "FROM docs d LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=? AND d.owner=? AND d.trashed=1",
+                        (doc_id, user)).fetchone()
+    finally:
+        con.close()
+    if not d:
+        raise HTTPException(404, "Not in your trash")
+    return {**dict(d), "path": tree.doc_path(d["folder"], d["title"]), "readonly": True}
 
 
 @router.post("/api/docs/{doc_id}/save")
@@ -136,7 +154,7 @@ async def save_doc(doc_id: str, b: DocSave, req: Request, user: str = Depends(de
             if len(content.encode("utf-8")) > MAX_TXT:
                 raise HTTPException(400, "Doc too large (max 200 KB)")
             with db.tx() as con:
-                row = con.execute("SELECT trashed, owner FROM docs WHERE id=?", (doc_id,)).fetchone()
+                row = con.execute("SELECT trashed, owner, content FROM docs WHERE id=?", (doc_id,)).fetchone()
                 if not row:
                     raise HTTPException(404, "Doc gone")
                 if row["trashed"]:
@@ -148,17 +166,17 @@ async def save_doc(doc_id: str, b: DocSave, req: Request, user: str = Depends(de
                     raise HTTPException(403, "Reviewer can only comment")
                 if live is None or b.force:  # else the text is the room's: the room saves it with its CRDT state below
                     # Without a room the stored CRDT state stays: the next load catches it up to this text by spans.
+                    project_files.note_doc_save(con, doc_id, row["content"], content, frozenset({user}))
                     con.execute("UPDATE docs SET content=?, updated_at=? WHERE id=?", (content, db.now_iso(), doc_id))
                     quota_svc.check_quota(row["owner"], 0, con)  # in the write tx: an over-quota save rolls back, nothing to undo afterwards
             if r is not None and b.force:
-                sync.set_text(doc_id, r, content)  # before the save_lock opens: a trash in between snapshots this text
+                sync.set_text(doc_id, r, content, user)  # before the save_lock opens: a trash in between snapshots this text
         return row["owner"], content, live
 
     try:
         owner, content, live = await asyncio.to_thread(write)
     except sqlite3.OperationalError as e:
         raise deps.busy_503("save_doc", e) from e
-    quota_svc.invalidate_quota_cache(owner)
     if live is not None:
         if b.force:
             await sync.publish(doc_id)  # the text was set under the commit's save_lock: never set it again here
@@ -177,26 +195,27 @@ async def save_doc(doc_id: str, b: DocSave, req: Request, user: str = Depends(de
 def rename_doc(doc_id: str, b: TitleSet, req: Request, user: str = Depends(deps.me)) -> dict:
     deps.check_doc_id(doc_id)
     deps.limited(req, "rename")
-    t = b.title.strip()
-    if not t or len(t) > TITLE_MAX:
-        raise HTTPException(400, f"Title: 1-{TITLE_MAX} chars")
+    t = tree.clean_title(b.title)
     try:
         with db.tx() as con:
             if deps._tx_role(con, user, doc_id) not in ("owner", "editor"):
                 raise HTTPException(403, "Only project editors can rename")
-            row = con.execute("SELECT project_id,trashed FROM docs WHERE id=?", (doc_id,)).fetchone()
+            row = con.execute("SELECT project_id,folder,trashed FROM docs WHERE id=?", (doc_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "Doc gone")
             if row["trashed"]:
                 raise HTTPException(410, "In trash - restore first")
             if row["project_id"]:
                 projects.require(con, row["project_id"], user, edit=True)
+                tree.check_free(con, row["project_id"], row["folder"], t, doc_id=doc_id)
             con.execute("UPDATE docs SET title=?, updated_at=? WHERE id=?", (t, db.now_iso(), doc_id))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Title already exists") from None
     for recipient in doc_users(doc_id):
         notify_sidebar(recipient)
-    return {"ok": True}
+    if row["project_id"]:
+        projects.notify(row["project_id"])
+    return {"ok": True, "title": t}
 
 
 @router.delete("/api/docs/{doc_id}")
@@ -253,8 +272,6 @@ async def _delete_doc(doc_id: str, req: Request, user: str, trash_only: bool = F
         return {"trashed": True}
     row, trashed, gone = done
     await sync.drop(doc_id)
-    quota_svc.invalidate_quota_cache(row["owner"])
-    _drop_doc_locks(doc_id)
     for recipient in audience:
         notify_sidebar(recipient)
     if gone:
@@ -277,15 +294,21 @@ def restore_doc(doc_id: str, req: Request, user: str = Depends(deps.me)) -> dict
             fld = cur["folder"] or ""
             if fld and not cur["project_id"] and not con.execute("SELECT 1 FROM folders WHERE owner=? AND kind='doc' AND name=?", (user, fld)).fetchone():
                 fld = ""
+            title = con.execute("SELECT title FROM docs WHERE id=?", (doc_id,)).fetchone()[0]
             if cur["project_id"]:
                 con.execute("UPDATE projects SET archived=0 WHERE id=?", (cur["project_id"],))
-            con.execute("UPDATE docs SET trashed=0,folder=?,updated_at=? WHERE id=?", (fld, db.now_iso(), doc_id))
+                title = tree.free_title(con, cur["project_id"], fld, title, doc_id=doc_id)
+            con.execute("UPDATE docs SET trashed=0,folder=?,title=?,updated_at=? WHERE id=?", (fld, title, db.now_iso(), doc_id))
+            if cur["project_id"]:
+                tree.adopt_main(con, cur["project_id"], doc_id)
     except sqlite3.IntegrityError as e:
         raise HTTPException(409, "Name already exists in this folder; rename the existing document before restoring") from e
     sync.reopen(doc_id)
     for recipient in doc_users(doc_id):
         notify_sidebar(recipient)
-    return {"ok": True}
+    if cur["project_id"]:
+        projects.notify(cur["project_id"])
+    return {"ok": True, "title": title}
 
 @router.post("/api/docs/{doc_id}/duplicate")
 def duplicate_doc(doc_id: str, req: Request, user: str = Depends(deps.me)) -> dict:
@@ -328,8 +351,7 @@ def duplicate_doc(doc_id: str, req: Request, user: str = Depends(deps.me)) -> di
                 base = d["title"] + (" (Kopie)" if lang == "de" else " (copy)")
                 title, i = base, 2
                 pid = d["project_id"]
-                while not guest_copy and con.execute("SELECT 1 FROM docs WHERE project_id=? AND folder=? AND title=? COLLATE NOCASE AND trashed=0",
-                                                     (pid, d["folder"] or "", title)).fetchone():
+                while not guest_copy and pid and tree.taken(con, pid, tree.doc_path(d["folder"] or "", title)):
                     title, i = f"{base} {i}", i + 1
                     if i > 99:
                         raise HTTPException(400, "Too many copies")
@@ -346,6 +368,7 @@ def duplicate_doc(doc_id: str, req: Request, user: str = Depends(deps.me)) -> di
                             (nid, target_owner, title, text, d["folder"], pid, now, now))
                 if not pid:  # a document from before projects: its copy gets one, with the templates it uses
                     pid = projects.attach_doc(con, nid)
+                tree.adopt_main(con, pid, nid)
                 quota_svc.check_quota(target_owner, 0, con)
         except Exception as e:
             project_files.undo(backups)
@@ -354,7 +377,6 @@ def duplicate_doc(doc_id: str, req: Request, user: str = Depends(deps.me)) -> di
             if isinstance(e, sqlite3.OperationalError):
                 raise deps.busy_503("duplicate_doc", e) from e
             raise
-    quota_svc.invalidate_quota_cache(target_owner)
     if pid:
         projects.notify(pid)
     notify_sidebar(user)
@@ -367,9 +389,13 @@ def search_docs(req: Request, q: str = "", user: str = Depends(deps.me)) -> dict
     con = db.connect()
     try:
         rows = search.search_visible(user, q, con, deps.get_files_dir(), sync.room_text)
+        where = {r["id"]: r for r in con.execute(
+            f"SELECT id,project_id,folder,title FROM docs WHERE id IN ({','.join('?' * len(rows))})", [h["id"] for h in rows])} if rows else {}
     finally:
         con.close()
-    return {"hits": [{k: h[k] for k in ("id", "title", "owner", "snippet", "pos")} for h in rows]}
+    return {"hits": [{**{k: h[k] for k in ("id", "title", "owner", "snippet", "pos")},
+                      "project_id": where[h["id"]]["project_id"] if h["id"] in where else "",
+                      "path": tree.doc_path(where[h["id"]]["folder"], where[h["id"]]["title"]) if h["id"] in where else ""} for h in rows]}
 
 
 @router.get("/api/search/content")
@@ -408,11 +434,9 @@ async def empty_trash(req: Request, user: str = Depends(deps.me)) -> dict:
         gone = [project for project in {d["project_id"] for d in documents if d["project_id"]}
                 if con.execute("DELETE FROM projects WHERE id=? AND archived=1 AND NOT EXISTS (SELECT 1 FROM docs WHERE project_id=?)",
                                (project, project)).rowcount]
-    quota_svc.invalidate_quota_cache(user)
     for document in documents:
         doc_id = document["id"]
         await sync.drop(doc_id)
-        _drop_doc_locks(doc_id)
     for project in gone:
         shutil.rmtree(deps.get_files_dir() / project, ignore_errors=True)
     for recipient in audience:
@@ -432,7 +456,6 @@ def delete_trash_entry(entry_id: str, req: Request, user: str = Depends(deps.me)
             if not row:
                 raise HTTPException(404, "Trash entry gone")
             con.execute("DELETE FROM trash_entries WHERE id=?", (entry_id,))
-    quota_svc.invalidate_quota_cache(user)
     notify_sidebar(user)
     if row["project_id"]:
         projects.notify(row["project_id"])

@@ -265,9 +265,9 @@ def test_duplicate_quota_rollback(c, monkeypatch):
     _res(c, "a.typ", "A")
     calls = {"n": 0}
 
-    def _fake_bytes(owner):
+    def _fake_bytes(owner, con=None):
         calls["n"] += 1
-        return 0 if calls["n"] == 1 else 10 ** 12
+        return 10 ** 12
 
     monkeypatch.setattr(_q, "user_bytes", _fake_bytes)
     r = c.post("/api/templates/a.typ/duplicate", json={"name": "b.typ"})

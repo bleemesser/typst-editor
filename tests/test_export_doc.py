@@ -9,10 +9,10 @@ import shutil
 import zipfile
 
 import pytest
-from conftest import login, make_doc, project_of, put_file, register_user
+from conftest import docs_in, login, make_doc, project_of, put_file, register_user
 
-from backend import main as backend_main
 from backend import render as t
+from backend.services import locks
 
 
 class _FakeProc:
@@ -110,12 +110,12 @@ def test_export_doc_zip_source_bundle(c):
     assert r.headers["content-type"].startswith("application/zip")
     assert "Rpt.zip" in r.headers.get("content-disposition", "")
     z = zipfile.ZipFile(io.BytesIO(r.content))
-    assert sorted(z.namelist()) == ["Rpt.typ", "notes.csv"]  # other documents are not part of this document's bundle
+    assert sorted(z.namelist()) == ["Rpt.typ", "ch/Sub.typ", "notes.csv"]  # other documents join the compile root
     assert z.read("Rpt.typ").decode() == "= Hi"
     assert z.read("notes.csv").decode() == "a,b"
-    sub = next(d["id"] for d in c.get(f"/api/projects/{pid}").json()["documents"] if d["title"] == "Sub")
+    sub = next(d["id"] for d in docs_in(c.get(f"/api/projects/{pid}").json()) if d["title"] == "Sub")
     z = zipfile.ZipFile(io.BytesIO(c.post(f"/api/docs/{sub}/export", params={"format": "zip"}).content))
-    assert sorted(z.namelist()) == ["ch/Sub.typ", "notes.csv"]  # the document at its folder path
+    assert sorted(z.namelist()) == ["Rpt.typ", "ch/Sub.typ", "notes.csv"]  # the document at its folder path
 
 
 def test_export_doc_bad_format_400(c):
@@ -154,7 +154,7 @@ def test_export_doc_reviewer_may_export(c):
 def test_export_doc_lock_429(c):
     register_user(c, "alice")
     did = make_doc(c, "Rpt", content="= Hi")
-    lock = backend_main._export_lock("alice")
+    lock = locks._export_lock("alice")
     lock.acquire()
     try:
         r = c.post(f"/api/docs/{did}/export", params={"format": "zip"})
@@ -256,7 +256,7 @@ def test_export_doc_filename_sanitized(c):
     r = c.post(f"/api/docs/{did}/export", params={"format": "zip"})
     assert r.status_code == 200, r.text
     cd = r.headers.get("content-disposition", "")
-    assert 'filename="Rpt_Demo_1.zip"' in cd
+    assert 'filename="Rpt__Demo_1.zip"' in cd  # the title is stored file-name safe as "Rpt_ Demo_1"
     assert "\n" not in cd and "\r" not in cd
 
 

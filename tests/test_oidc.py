@@ -510,7 +510,7 @@ def test_oidc_security_hardening_host_replay_jwks_and_claims(c, oidc_env):
 
 
 def test_migrate_v31_idempotent(tmp_path, monkeypatch):
-    p = tmp_path / "legacy.db"
+    p = tmp_path / "app.db"
     con = sqlite3.connect(str(p))
     con.row_factory = sqlite3.Row
     con.executescript("""
@@ -524,7 +524,7 @@ def test_migrate_v31_idempotent(tmp_path, monkeypatch):
     con.close()
 
     # Full init_db() runs schema.sql before migrate(); verify pre-v31 DB upgrades cleanly.
-    monkeypatch.setattr(db, "DB_PATH", p)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
     db.init_db()
     db.init_db()
 

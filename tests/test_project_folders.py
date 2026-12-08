@@ -1,12 +1,20 @@
-"""Project folders: nested paths (max 2 levels), empty folders, rename and delete with their contents, document moves."""
+"""Project folders: nested paths (16 levels, 2 in the depth tests), empty folders, rename and delete with their contents, document moves."""
 import threading
 
 import pytest
-from conftest import put_file, register_user
+from conftest import docs_in, files_in, put_file, register_user
 from fastapi import HTTPException
 
 from backend import db, mcp_fs
-from backend.services import project_files
+from backend.routers import project_folders
+from backend.services import docfiles, project_files
+
+
+@pytest.fixture
+def two_levels(monkeypatch):
+    """Hold the depth tests to a cap of 2 so their paths stay short."""
+    monkeypatch.setattr(docfiles, "MAX_FOLDER_DEPTH", 2)
+    monkeypatch.setattr(project_folders, "MAX_FOLDER_DEPTH", 2)
 
 
 def make(c):
@@ -21,7 +29,7 @@ def upload(c, pid, name, data=b"png"):
 
 
 def paths(c, pid):
-    return [f["path"] for f in c.get(f"/api/projects/{pid}").json()["files"]]
+    return [f["path"] for f in files_in(c.get(f"/api/projects/{pid}").json())]
 
 
 def test_empty_folders_persist_and_show_in_payload(c):
@@ -32,7 +40,7 @@ def test_empty_folders_persist_and_show_in_payload(c):
     assert c.get(f"/api/projects/{pid}").json()["folders"] == []
 
 
-def test_depth_is_capped_for_new_names_only(c):
+def test_depth_is_capped_for_new_names_only(c, two_levels):
     pid, did = make(c)
     deep = "a/b/c"  # 3 levels: one above the limit
     ok = "a/b"  # 2 levels: allowed
@@ -43,7 +51,7 @@ def test_depth_is_capped_for_new_names_only(c):
     assert c.post(f"/api/projects/{pid}/docs", json={"title": "Fine", "folder": ok}).status_code == 200
 
 
-def test_rename_folder_moves_files_docs_and_empty_children(c):
+def test_rename_folder_moves_files_docs_and_empty_children(c, two_levels):
     pid, did = make(c)
     put_file(c, pid, "lib/util.typ", b"u")
     assert upload(c, pid, "lib/pic.png").status_code == 200
@@ -55,14 +63,14 @@ def test_rename_folder_moves_files_docs_and_empty_children(c):
     r = c.post(f"/api/projects/{pid}/folders/rename", json={"path": "lib", "target": "parts/lib"})
     assert r.status_code == 200, r.text
     p = c.get(f"/api/projects/{pid}").json()
-    assert [f["path"] for f in p["files"]] == ["parts/lib/pic.png", "parts/lib/util.typ"]
-    assert {d["id"]: d["folder"] for d in p["documents"]}[other] == "parts/lib"
+    assert [f["path"] for f in files_in(p)] == ["parts/lib/pic.png", "parts/lib/util.typ"]
+    assert {d["id"]: d["folder"] for d in docs_in(p)}[other] == "parts/lib"
     assert set(p["folders"]) == {"parts", "parts/lib"}
     assert c.get(f"/api/projects/{pid}/files/parts/lib/pic.png").status_code == 200
     assert c.get(f"/api/projects/{pid}/files/lib/pic.png").status_code == 404
 
 
-def test_rename_folder_checks_depth_collisions_and_self_move(c):
+def test_rename_folder_checks_depth_collisions_and_self_move(c, two_levels):
     pid, did = make(c)
     put_file(c, pid, "a/b/x.typ", b"")
     put_file(c, pid, "z/x.typ", b"")
@@ -70,6 +78,14 @@ def test_rename_folder_checks_depth_collisions_and_self_move(c):
     assert c.post(f"/api/projects/{pid}/folders/rename", json={"path": "a/b", "target": "z"}).status_code == 409  # z/x.typ exists
     assert c.post(f"/api/projects/{pid}/folders/rename", json={"path": "a", "target": "a/inner"}).status_code == 400
     assert paths(c, pid) == ["a/b/x.typ", "z/x.typ"]
+
+
+def test_the_real_cap_is_sixteen_levels(c):
+    pid, _ = make(c)
+    ok = "/".join("abcdefghijklmnop")
+    assert c.post(f"/api/projects/{pid}/folders", json={"path": ok}).status_code == 200
+    assert c.post(f"/api/projects/{pid}/folders", json={"path": ok + "/q"}).status_code == 400
+    assert upload(c, pid, ok + "/x.typ", b"").status_code == 200
 
 
 def test_legacy_deep_folders_stay_deletable(c):
@@ -90,7 +106,7 @@ def test_document_titles_are_unique_per_folder(c):
     assert c.get(f"/api/docs/{a}").json()["folder"] == "c"
 
 
-def test_zip_import_rejects_a_target_folder_above_the_depth_limit(c):
+def test_zip_import_rejects_a_target_folder_above_the_depth_limit(c, two_levels):
     pid, _ = make(c)
     deep = "a/b/c"
     response = c.post(f"/api/projects/{pid}/import-zip", data={"folder": deep},
@@ -103,7 +119,7 @@ def test_zip_import_rejects_a_target_folder_above_the_depth_limit(c):
 
 
 
-def test_rename_keeps_legacy_deep_paths_but_never_adds_a_level(c):
+def test_rename_keeps_legacy_deep_paths_but_never_adds_a_level(c, two_levels):
     pid, did = make(c)
     with db.tx() as con:
         con.execute("UPDATE docs SET folder='a/b/c' WHERE id=?", (did,))
@@ -111,14 +127,14 @@ def test_rename_keeps_legacy_deep_paths_but_never_adds_a_level(c):
         con.execute("INSERT INTO project_folders VALUES (?,?,?)", (pid, "a/b/c", db.now_iso()))
     assert c.post(f"/api/projects/{pid}/folders/rename", json={"path": "a", "target": "z"}).status_code == 200
     payload = c.get(f"/api/projects/{pid}").json()
-    assert [(d["title"], d["folder"]) for d in payload["documents"]] == [("Main", "z/b/c")]
-    assert [r["path"] for r in payload["files"]] == ["z/b/c/m.typ"]
+    assert [(d["title"], d["folder"]) for d in docs_in(payload)] == [("Main", "z/b/c")]
+    assert [r["path"] for r in files_in(payload)] == ["z/b/c/m.typ"]
     assert "z/b/c" in payload["folders"]
     # A two-level target would push the legacy folders to four: rejected.
     assert c.post(f"/api/projects/{pid}/folders/rename", json={"path": "z", "target": "x/y"}).status_code == 400
 
 
-def test_file_move_keeps_legacy_deep_paths_but_never_adds_a_level(c):
+def test_file_move_keeps_legacy_deep_paths_but_never_adds_a_level(c, two_levels):
     pid, did = make(c)
     with db.tx() as con:
         project_files.put(con, pid, "a/b/c/old.typ", b"x", {})
@@ -197,7 +213,7 @@ def test_folder_path_rejects_empty_aliases(c):
     assert paths(c, pid) == ["a/x.txt"]
 
 
-def test_rename_cannot_push_documents_or_empty_folders_past_the_depth_limit(c):
+def test_rename_cannot_push_documents_or_empty_folders_past_the_depth_limit(c, two_levels):
     pid, _ = make(c)
     c.post(f"/api/projects/{pid}/docs", json={"title": "Chapter", "folder": "a/b"})
     # a/b -> q/r/b would be three folder levels for the document
@@ -206,7 +222,7 @@ def test_rename_cannot_push_documents_or_empty_folders_past_the_depth_limit(c):
     # an empty child folder is held to the same limit
     assert c.post(f"/api/projects/{pid}/folders/rename", json={"path": "e", "target": "m/n"}).status_code == 400
     payload = c.get(f"/api/projects/{pid}").json()
-    assert [d["folder"] for d in payload["documents"] if d["title"] == "Chapter"] == ["a/b"]
+    assert [d["folder"] for d in docs_in(payload) if d["title"] == "Chapter"] == ["a/b"]
     assert "e/f" in payload["folders"]
 
 

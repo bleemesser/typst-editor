@@ -133,51 +133,18 @@ def cookie_token(cookies: dict[str, str], host: str) -> str:
 
 
 def _cached_conn() -> _sqlite3.Connection:
-    """Thread-local reused connection: PRAGMAs run once per connection.
-
-    Keyed by the live DB path so tests that monkeypatch db.DB_PATH get a
-    fresh connection instead of a stale one. Falls back to db.connect()
-    semantics (WAL, busy_timeout, FK) but without re-running PRAGMAs on
-    every verify_session call.
-    """
-    try:
-        path = str(db.get_db_path())
-    except Exception as e:
-        log.warning("auth db path fallback: %s", e)
-        path = str(db.DB_PATH)
+    """Return this thread's reused connection to the current database (verify_session runs on every request)."""
+    path = str(db.get_db_path())
     con = getattr(_TLS, "con", None)
-    cached_path = getattr(_TLS, "path", None)
-    if con is not None and cached_path == path:
-        try:
-            con.execute("SELECT 1").fetchone()
-            return con
-        except _sqlite3.Error as e:
-            log.warning("auth cached conn stale, reopen: %s", e)
-            try:
-                con.close()
-            except Exception as e:
-                log.warning("auth cached conn close failed: %s", e)
-            _TLS.con = None
-    elif con is not None:
+    if con is not None and getattr(_TLS, "path", None) == path:
+        return con
+    if con is not None:
         try:
             con.close()
-        except Exception as e:
-            log.warning("auth cached conn close on path change failed: %s", e)
-        _TLS.con = None
-    # Fresh connection: PRAGMAs once here, not per query.
-    Path = __import__("pathlib").Path
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    con = _sqlite3.connect(path, check_same_thread=False)
-    con.row_factory = _sqlite3.Row
-    try:
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA busy_timeout=5000")
-        con.execute("PRAGMA foreign_keys=ON")
-    except _sqlite3.Error as e:
-        log.warning("auth pragmas failed: %s", e)
-    _TLS.con = con
-    _TLS.path = path
-    return con
+        except _sqlite3.Error as e:
+            log.warning("auth cached conn close failed: %s", e)
+    _TLS.con, _TLS.path = db.connect(), path
+    return _TLS.con
 
 
 def cleanup_expired_sessions() -> int:
@@ -335,7 +302,7 @@ def verify_login_token(token: str) -> dict | None:
 
 
 def list_login_tokens(username: str) -> list[dict]:
-    """Internal listing for maintenance scripts, never exposed over HTTP."""
+    """List a user's login tokens without their secrets."""
     con = db.connect()
     try:
         rows = con.execute("SELECT id, created_at, last_used FROM login_tokens "
@@ -349,7 +316,7 @@ def list_login_tokens(username: str) -> list[dict]:
 
 
 def revoke_login_token(tid: str, username: str = "") -> bool:
-    """Internal revoke for maintenance scripts.
+    """Delete a login token, limited to `username` when given.
 
     Only the link dies: a session minted from it earlier is a normal session
     and stays valid until it expires or is revoked in the app.

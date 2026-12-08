@@ -8,12 +8,13 @@ from fastapi import HTTPException
 from pycrdt import Doc, Text
 
 from backend import db, sync
+from backend.services import quota
 
 
 def _type(r, s):
     with r.doc_lock, r.doc.transaction():
         r.doc.get("typst", type=Text).__iadd__(s)
-    sync._mark_dirty("", r)
+    sync._mark_dirty(r)
 
 
 def test_an_older_snapshot_never_lands_after_a_newer_save(c, monkeypatch):
@@ -23,11 +24,11 @@ def test_an_older_snapshot_never_lands_after_a_newer_save(c, monkeypatch):
     _type(r, "b")
     save, started, release = db.save_room, threading.Event(), threading.Event()
 
-    def slow(doc_id, yjs, text):
+    def slow(doc_id, yjs, text, writers=None):
         if text == "ab":  # the first flush stalls after its snapshot
             started.set()
             release.wait(5)
-        save(doc_id, yjs, text)
+        save(doc_id, yjs, text, writers=writers)
 
     monkeypatch.setattr(db, "save_room", slow)
     first = threading.Thread(target=sync.persist, args=(did,))
@@ -83,7 +84,7 @@ def test_trashing_keeps_unsaved_live_edits(c):
 def test_an_edit_that_cannot_be_saved_is_reported(c, monkeypatch):
     register_user(c, "alice")
     did = make_doc(c, "D", "a")
-    monkeypatch.setattr(sync, "_quota_ok_sync", lambda _d: False)
+    monkeypatch.setattr(quota, "quota_cap", lambda: 0)
     with pytest.raises(HTTPException) as e:
         asyncio.run(sync.edit_doc(did, lambda t: t + "b"))
     assert e.value.status_code == 413
@@ -170,7 +171,7 @@ def test_a_save_over_quota_is_reported_as_quota(c, monkeypatch):
     r = sync.room(did)
     _type(r, "b")
 
-    def full(*a):
+    def full(*a, **kw):
         raise HTTPException(413, "Quota exceeded")
 
     monkeypatch.setattr(db, "save_room", full)
@@ -199,8 +200,8 @@ def test_the_size_cache_follows_typing_during_a_save(c, monkeypatch):
     _type(r, "b")
     save = db.save_room
 
-    def typing(doc_id, yjs, text):
-        save(doc_id, yjs, text)
+    def typing(doc_id, yjs, text, writers=None):
+        save(doc_id, yjs, text, writers=writers)
         _type(r, "x" * 100)
 
     monkeypatch.setattr(db, "save_room", typing)
@@ -262,7 +263,7 @@ def test_repeating_an_unsaved_write_retries_the_save(c, monkeypatch):
     register_user(c, "alice")
     did = make_doc(c, "D", "a")
     with monkeypatch.context() as m:
-        m.setattr(sync, "_quota_ok_sync", lambda _d: False)
+        m.setattr(quota, "quota_cap", lambda: 0)
         with pytest.raises(HTTPException):
             asyncio.run(sync.edit_doc(did, lambda t: "ab"))
         with pytest.raises(HTTPException):  # same write again: still unsaved, never reported as done

@@ -8,7 +8,7 @@ import sqlite3
 from fastapi import HTTPException
 
 from backend import db
-from backend.services import zotero_client
+from backend.services import tree, zotero_client
 
 
 def role(con: sqlite3.Connection, project_id: str, user: str) -> str:
@@ -48,7 +48,7 @@ def keep_file_comments(con: sqlite3.Connection, doc_id: str) -> None:
 
 
 def notify(project_id: str) -> None:
-    from backend.services.sidebar import emit_doc, notify_sidebar
+    from backend.services.sidebar import emit, emit_doc, notify_sidebar
 
     con = db.connect()
     try:
@@ -60,10 +60,18 @@ def notify(project_id: str) -> None:
     if p:
         from backend.services.project_history import auto
         auto(project_id)
+        guests = {r for did in docs for r in _guests(did)}
         for user in [p["owner"], *users]:
             notify_sidebar(user)
+        for user in {p["owner"], *users, *guests}:
+            emit(user, "project", project_id)
         for doc_id in docs:
             emit_doc(doc_id, "file")
+
+
+def _guests(doc_id: str) -> list[str]:
+    from backend.services.sidebar import doc_users
+    return doc_users(doc_id)
 
 
 def create(con, owner: str, title: str, archived: bool = False) -> str:
@@ -134,25 +142,44 @@ def payload(con, project_id: str, user: str) -> dict:
         r = role(con, project_id, user)
     except HTTPException:
         r = "guest"
-    docs = [dict(d) for d in con.execute("SELECT id,title,folder FROM docs WHERE project_id=? AND trashed=0 ORDER BY folder,title", (project_id,))
-            if r != "guest" or db.role_on(con, user, d["id"])]
-    if r == "guest" and not docs:
+    if r == "guest" and not any(db.role_on(con, user, d[0]) for d in con.execute(
+            "SELECT id FROM docs WHERE project_id=? AND trashed=0", (project_id,))):
         raise HTTPException(404, "Project not found")
-    for d in docs:
-        d["role"] = db.role_on(con, user, d["id"])
     allowed = project_files.visible(con, project_id, user)
     cols = ("library_type", "library_name", "collection_name", "linked_by", "last_synced_at", "auto_sync", "direction", "last_error")
     access = {r[0]: json.loads(r[1] or "{}") for r in con.execute(
         "SELECT username, access FROM zotero_accounts WHERE username IN (SELECT linked_by FROM zotero_links WHERE project_id=?)", (project_id,))}
     links = {r["path"]: {**{k: r[k] for k in cols}, "can_push": zotero_client.can_write(access.get(r["linked_by"]), r["library_type"], r["library_id"])}
              for r in con.execute(f"SELECT path,library_id,{','.join(cols)} FROM zotero_links WHERE project_id=?", (project_id,))}
-    files = []
-    for f in project_files.listing(con, project_id):
-        if allowed is None or f["path"] in allowed:
-            entry = {k: f[k] for k in ("path", "size", "version")}
-            if f["path"] in links:
-                entry["zotero"] = links[f["path"]]
-            files.append(entry)
-    folders = [x[0] for x in con.execute("SELECT path FROM project_folders WHERE project_id=? ORDER BY path", (project_id,))] if r != "guest" else []
+    folders = [x[0] for x in con.execute("SELECT path FROM project_folders WHERE project_id=? ORDER BY path COLLATE NOCASE", (project_id,))] if r != "guest" else []
+    main_doc, main = tree.main_path(con, project_id)
+    entries = tree.entries(con, project_id, user, r, allowed, links)
+    if r == "guest" and not any(e.get("doc_id") == main_doc for e in entries):
+        main_doc, main = "", ""
     return {**dict(p), "role": r, "can_edit_library": r in ("owner", "editor"),
-            "folders": folders, "documents": docs, "files": files}
+            "main_doc": main_doc, "main_path": main, "entries": entries, "folders": folders}
+
+
+def summary(con, project_id: str, user: str) -> dict | None:
+    """Return the switcher row of a project, or None when `user` cannot see it."""
+    from backend.services import project_files
+    p = con.execute("SELECT id,title,owner FROM projects WHERE id=? AND archived=0", (project_id,)).fetchone()
+    if not p:
+        return None
+    try:
+        r = role(con, project_id, user)
+    except HTTPException:
+        r = "guest"
+    docs = con.execute("SELECT id,updated_at FROM docs WHERE project_id=? AND trashed=0", (project_id,)).fetchall()
+    if r == "guest":
+        docs = [d for d in docs if db.role_on(con, user, d["id"])]
+        if not docs:
+            return None
+    main_doc, main = tree.main_path(con, project_id)
+    if r == "guest" and not any(d["id"] == main_doc for d in docs):
+        main_doc, main = "", ""
+    files = con.execute("SELECT COUNT(*), MAX(updated_at) FROM project_files WHERE project_id=?", (project_id,)).fetchone()
+    stamps = [d["updated_at"] for d in docs] + ([files[1]] if files[1] and r != "guest" else [])
+    n = len(docs) + (files[0] if r != "guest" else len(project_files.visible(con, project_id, user) or ()))
+    return {"id": p["id"], "title": p["title"], "owner": p["owner"], "role": r, "updated_at": max(stamps, default=""),
+            "main_doc": main_doc, "main_path": main, "n_entries": n}

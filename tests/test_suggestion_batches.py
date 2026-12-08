@@ -3,6 +3,11 @@ from conftest import make_doc, register_user
 from backend import sync
 
 
+def _live(did):
+    """The text a client gets when it connects: the cached room, or one loaded from the row."""
+    return sync.room_text(did) if did in sync.rooms else sync.edit_text(did, lambda t: t)[0]
+
+
 def test_batch_proposals_are_atomic_and_leave_source_unchanged(c):
     register_user(c, 'alice')
     did = make_doc(c, 'Batch', 'First passage\nSecond passage\n')
@@ -12,10 +17,10 @@ def test_batch_proposals_are_atomic_and_leave_source_unchanged(c):
     ]})
     assert response.status_code == 200, response.text
     assert len(response.json()['suggestions']) == 2
-    assert sync.room_text(did) == 'First passage\nSecond passage\n'
+    assert _live(did) == 'First passage\nSecond passage\n'
     for proposal in response.json()['suggestions']:
         assert c.post(f'/api/docs/{did}/suggestions/{proposal["id"]}/accept').status_code == 200
-    assert sync.room_text(did) == 'First improvement\nSecond improvement\n'
+    assert _live(did) == 'First improvement\nSecond improvement\n'
 
 
 def test_batch_conflict_or_overlap_creates_no_partial_proposals(c):
@@ -41,7 +46,7 @@ def test_first_text_can_be_proposed_for_an_empty_document(c):
         {'old_string': '', 'new_string': 'First text'},
     ]})
     assert result.status_code == 200, result.text
-    assert sync.room_text(did) == ''
+    assert _live(did) == ''
     cid = result.json()['suggestions'][0]['id']
     assert c.post(f'/api/docs/{did}/suggestions/{cid}/accept').status_code == 200
-    assert sync.room_text(did) == 'First text'
+    assert _live(did) == 'First text'

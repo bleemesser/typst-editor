@@ -12,7 +12,7 @@ from conftest import login, make_doc, register_user
 
 from backend import config as backend_config
 from backend import db, deps
-from backend import main as backend_main
+from backend.routers import export as export_routes
 
 
 def test_export_zip(c):
@@ -78,7 +78,7 @@ def test_prune_old_exports(tmp_path, monkeypatch):
     os.utime(other, (old_ts, old_ts))  # other stays despite age (wrong pattern)
     os.utime(old_tmp, (old_ts, old_ts))
     monkeypatch.setattr(backend_config, "load", lambda: SimpleNamespace(DATA_DIR=data_dir))
-    backend_main.prune_old_exports()
+    export_routes.prune_old_exports()
     assert not old_job.exists()
     assert not old_tmp.exists()
     assert new_job.is_file()
@@ -87,7 +87,7 @@ def test_prune_old_exports(tmp_path, monkeypatch):
 
 
 def test_backup_to_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "isolated" / "app.db")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "isolated"))
     db.init_db()
     con = db.connect()
     try:
@@ -112,7 +112,7 @@ def test_backup_to_roundtrip(tmp_path, monkeypatch):
 def _init_cli_datadir(tmp_path, monkeypatch):
     data_dir = tmp_path / "cli-data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(db, "DB_PATH", data_dir / "app.db")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
     db.init_db()
     return data_dir
 

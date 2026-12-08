@@ -72,17 +72,18 @@ def test_ls_paths_and_depth(solo):
     root = a("ls")
     assert {"path": "/Report", "kind": "project", "role": "editor"} in root["entries"]
     top = {e["path"]: e["kind"] for e in a("ls", path="/Report")["entries"]}
-    assert top["/Report/Intro"] == "doc" and top["/Report/Berichte"] == "folder" and top["/Report/.proposals"] == "proposals"
+    assert top["/Report/Intro.typ"] == "doc" and top["/Report/Berichte"] == "folder" and top["/Report/.proposals"] == "proposals"
+    assert {e["path"]: e.get("main") for e in a("ls", path="/Report")["entries"]}["/Report/Intro.typ"] is True  # the first document
     deep = {e["path"] for e in a("ls", path="/Report", depth=0)["entries"]}
-    assert "/Report/Berichte/Q1" in deep
-    assert {e["path"] for e in a("ls", path="/Report/Berichte")["entries"]} == {"/Report/Berichte/Q1"}
+    assert "/Report/Berichte/Q1.typ" in deep
+    assert {e["path"] for e in a("ls", path="/Report/Berichte")["entries"]} == {"/Report/Berichte/Q1.typ"}
 
 
 def test_document_is_its_title_and_typ_suffix_is_accepted(solo):
     c, pid, a = solo
     doc(c, pid, "Intro", "line1\nline2\n")
     r = a("read", path="/Report/Intro.typ")
-    assert r["path"] == "/Report/Intro" and r["content"] == "line1\nline2\n" and r["total_lines"] == 2
+    assert r["path"] == "/Report/Intro.typ" and r["content"] == "line1\nline2\n" and r["total_lines"] == 2
     assert a("read", path="/Report/intro", limit=1)["content"] == "line1"
     assert a.fail("read", path="/Report/Nope")["code"] == "not_found"
 
@@ -92,14 +93,14 @@ def test_write_creates_everything_and_needs_base_version_to_overwrite(solo):
     assert a("write", path="/Brand New")["created"]
     assert a("write", path="/Brand New/Notes", content="hello")["created"]
     assert a("write", path="/Brand New/Berichte/", content="")["created"]
-    assert a("write", path="/Report/Berichte/Q2", content="= Q2")["path"] == "/Report/Berichte/Q2"
+    assert a("write", path="/Report/Berichte/Q2", content="= Q2")["path"] == "/Report/Berichte/Q2.typ"
     pic = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\0" * 64).decode()
     assert a("write", path="/Report/Berichte/img/logo.png", content_base64=pic)["created"]
     assert a("write", path="/Report/style.typ", content="#let c = red")["created"]
     assert a("write", path="/.templates/memo.typ", content="= Memo")["created"]
     listing = {e["path"]: e["kind"] for e in a("ls", path="/Report", depth=0)["entries"]}
     assert listing["/Report/Berichte/img/logo.png"] == "file" and listing["/Report/style.typ"] == "file"
-    assert listing["/Report/Berichte/Q2"] == "doc"
+    assert listing["/Report/Berichte/Q2.typ"] == "doc"
     assert a("read", path="/.templates/memo.typ")["content"] == "= Memo"
     img = a.raw("read", path="/Report/Berichte/img/logo.png")
     assert any(x["type"] == "image" for x in img["content"])
@@ -116,12 +117,14 @@ def test_write_creates_everything_and_needs_base_version_to_overwrite(solo):
     assert a("read", path="/Report/style.typ")["content"] == "#let c = green"
 
 
-def test_a_file_next_to_a_document_wins_its_typ_name(solo):
+def test_a_document_holds_its_typ_path(solo):
     c, pid, a = solo
     doc(c, pid, "Intro", "= Doc\n")
     assert a("read", path="/Report/Intro.typ")["kind"] == "doc"
-    assert c.put(f"/api/projects/{pid}/files/Intro.typ", content=b"= File\n").status_code == 200
-    assert a("read", path="/Report/Intro.typ")["kind"] == "file" and a("read", path="/Report/Intro")["content"] == "= Doc\n"
+    assert c.put(f"/api/projects/{pid}/files/Intro.typ", content=b"= File\n").status_code == 409
+    v = a("read", path="/Report/Intro")["version"]
+    assert c.put(f"/api/projects/{pid}/files/Intro.typ", content=b"= File\n", params={"version": v}).status_code == 200
+    assert a("read", path="/Report/Intro.typ")["kind"] == "doc" and a("read", path="/Report/Intro")["content"] == "= File\n"
 
 
 def test_edit_atomic_errors_and_changed_since(solo):
@@ -149,13 +152,8 @@ def test_edit_keeps_concurrent_typing_in_the_live_room(solo):
         text.insert(len(b"one\ntwo\nthree\n"), "typed by human\n")
     a("edit", path="/Report/Live", edits=[{"old": "one", "new": "ONE"}])
     assert str(room.doc.get("typst", type=Text)) == "ONE\ntwo\nthree\ntyped by human\n"
-    assert a("read", path="/Report/Live")["live"] is True
-    sync.persist(did)
-    con = __import__("backend.db", fromlist=["db"]).connect()
-    try:
-        assert con.execute("SELECT content FROM docs WHERE id=?", (did,)).fetchone()[0].startswith("ONE\n")
-    finally:
-        con.close()
+    assert did not in sync.rooms  # nobody has it open: the saved room is not kept
+    assert a("read", path="/Report/Live")["content"] == "ONE\ntwo\nthree\ntyped by human\n"
 
 
 def test_move_rename_references_and_trash_restore(solo):
@@ -169,13 +167,13 @@ def test_move_rename_references_and_trash_restore(solo):
     assert a("move", path="/Report/sections/part2.typ", to="/Report/other/")["path"] == "/Report/other/part2.typ"  # a folder keeps the name
     assert a("read", path="/Report/Main")["content"].startswith('#include "other/part2.typ"')
     a("move", path="/Report/Main", to="/Report/Archiv/Final")
-    assert a("read", path="/Report/Archiv/Final")["path"] == "/Report/Archiv/Final"
+    assert a("read", path="/Report/Archiv/Final")["path"] == "/Report/Archiv/Final.typ"
     a("move", path="/Report/Archiv/", to="/Report/Old/")
-    assert a("read", path="/Report/Old/Final")["path"] == "/Report/Old/Final"
+    assert a("read", path="/Report/Old/Final")["path"] == "/Report/Old/Final.typ"
     assert a.fail("move", path="/Report/Old/Final", to="/Elsewhere/X")["code"] == "not_found"
     a("delete", path="/Report/Old/Final")
     assert a.fail("read", path="/Report/Old/Final")["code"] == "not_found"
-    trash = [e for e in a("ls", path="/.trash")["entries"] if e["name"] == "Final"]
+    trash = [e for e in a("ls", path="/.trash")["entries"] if e["name"] == "Final.typ"]
     assert trash
     a("move", path=trash[0]["path"], to="/")
     assert a("read", path="/Report/Old/Final")["content"].startswith("#include")
@@ -195,7 +193,7 @@ def test_copy_from_and_search(solo):
     assert a("read", path="/Report/Copy")["content"].startswith("needle")
     hits = a("search", query="needle")["hits"]
     paths = {h["path"]: h for h in hits}
-    assert paths["/Report/Src"]["line"] == 1 and "needle" in paths["/Report/Src"]["snippet"]
+    assert paths["/Report/Src.typ"]["line"] == 1 and "needle" in paths["/Report/Src.typ"]["snippet"]
     assert paths["/Report/data/needles.csv"]["kind"] == "file" and paths["/Report/data/needles.csv"]["line"] == 2
     assert {h["path"] for h in a("search", query="needle", path="/Report/data")["hits"]} == {"/Report/data/needles.csv"}
     assert a.fail("search", query="n")["code"] == "bad_request"
@@ -209,7 +207,7 @@ def test_render_check_and_pages(solo):
     ok = a("render", path="/Report/Good")
     assert ok["ok"] and ok["pages"] == 1
     bad = a.fail("render", path="/Report/Kapitel/Bad")
-    assert bad["code"] == "compile_error" and bad["diagnostics"][0]["file"] == "/Report/Kapitel/Bad" and bad["diagnostics"][0]["line"]
+    assert bad["code"] == "compile_error" and bad["diagnostics"][0]["file"] == "/Report/Kapitel/Bad.typ" and bad["diagnostics"][0]["line"]
     shots = a.raw("render", path="/Report/Good", pages="1")
     assert any(x["type"] == "image" for x in shots["content"])
 
@@ -256,22 +254,21 @@ def test_reviewer_key_cannot_write_directly_and_bearer_is_required(c):
     login(c, "alice")
 
 
-def test_text_file_and_document_convert_into_each_other(solo):
+def test_main_flag_promotes_a_typ_file_and_documents_move_by_path(solo):
     c, pid, a = solo
-    doc(c, pid, "Main", '#include "chapter.typ"\n')
+    doc(c, pid, "Main", '#include "Kapitel/Chapter.typ"\n')
     a("write", path="/Report/chapter.typ", content='= Chapter\n#image("img/a.png")\n')
     a("write", path="/Report/img/a.png", content_base64=base64.b64encode(b"x").decode())
-    made = a("move", path="/Report/chapter.typ", to="/Report/Kapitel/Chapter")
-    assert made["converted"] == "file to document" and made["broken_references"] == ["/Report/Main"]
+    made = a("write", path="/Report/chapter.typ", main=True)
+    assert made["main"] is True and made["path"] == "/Report/chapter.typ"
+    assert a("read", path="/Report/chapter.typ")["kind"] == "doc"
+    main = {e["path"]: e.get("main") for e in a("ls", path="/Report")["entries"]}
+    assert main["/Report/chapter.typ"] is True and not main["/Report/Main.typ"]
+    moved = a("move", path="/Report/chapter.typ", to="/Report/Kapitel/Chapter.typ")
+    assert moved["path"] == "/Report/Kapitel/Chapter.typ"
     assert a("read", path="/Report/Kapitel/Chapter")["content"] == '= Chapter\n#image("../img/a.png")\n'  # still reaches /img/a.png
     assert a.fail("read", path="/Report/chapter.typ")["code"] == "not_found"
-    back = a("move", path="/Report/Kapitel/Chapter", to="/Report/chapter.typ")
-    assert back["converted"] == "document to file"
-    assert a("read", path="/Report/chapter.typ")["content"] == '= Chapter\n#image("img/a.png")\n'
-    assert a.fail("read", path="/Report/Kapitel/Chapter")["code"] == "not_found"
-    doc(c, pid, "Layout", "#let x = 1\n")
-    assert a("move", path="/Report/Layout", to="/Report/Layout.typ")["converted"] == "document to file"  # in place
-    assert a("read", path="/Report/Layout.typ")["kind"] == "file"
+    assert a.fail("move", path="/Report/img/a.png", to="/Report/img/b")["code"] == "bad_path"
 
 
 def test_only_typ_files_and_documents_convert(solo):
@@ -330,4 +327,4 @@ def test_deleting_a_folder_trashes_documents_and_files_below(solo):
     a("delete", path="/Report/Old/")
     assert a.fail("read", path="/Report/Old/Part")["code"] == "not_found"
     assert a.fail("read", path="/Report/Old/img/a.png")["code"] == "not_found"
-    assert {e["name"] for e in a("ls", path="/.trash")["entries"]} >= {"Part", "Old/img/a.png"}
+    assert {e["name"] for e in a("ls", path="/.trash")["entries"]} >= {"Part.typ", "Old/img/a.png"}

@@ -12,8 +12,8 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
-from backend import auth, config, db, deps, sync
-from backend.constants import MAX_PW, MIN_PW, NAME_RE
+from backend import auth, config, db, deps, ratelimit, sync
+from backend.constants import KEYS_MAX, MAX_PW, MIN_PW, NAME_RE
 from backend.routers import share
 from backend.schemas import (
     AvatarSet,
@@ -24,14 +24,14 @@ from backend.schemas import (
     Login,
     LoginToken,
     NameChange,
+    Preferences,
     PwChange,
     PwOnly,
     Register,
-    SpellPreference,
 )
 from backend.services import quota as quota_svc
-from backend.services.apikeys import _ROLE_RANK, KEY_ROLES, MODE_RANK, me_with_key, mint_api_key
-from backend.services.locks import _drop_user_locks, _named_lock
+from backend.services.apikeys import KEY_ROLES, mint_api_key
+from backend.services.locks import _named_lock
 from backend.services.proxy import _proxy_trusted
 
 log = logging.getLogger("typst.main")
@@ -51,11 +51,17 @@ def _invite_ok(invite: str, token: str) -> bool:
 @router.post("/api/login")
 def login(b: Login, res: Response, req: Request) -> dict:
     name = b.username.strip()
-    deps.limited(req, "login", name.lower())
+    deps.limited(req, "login")
     if config.load().DISABLE_PASSWORD_LOGIN:
         raise HTTPException(403, "Password login disabled")
+    # failures per account and client network: a stranger elsewhere cannot lock the account out
+    lim, win = deps.rate("login")
+    failures = f"login:fail:{name.lower()}:{deps.client_net(req)}"
+    if ratelimit.blocked(failures, lim, win):
+        raise HTTPException(429, "Too many requests - try again shortly")
     token = auth.create_session(name, b.password, auth.detect_os(req.headers))
     if not token:
+        ratelimit.allow(failures, lim, win)
         log.warning("login failed")
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid login")
     set_cookie(res, req, token)
@@ -68,6 +74,8 @@ def login_with_token(b: LoginToken, res: Response, req: Request) -> dict:
 
     The URL token stays in the address bar: every reload re-validates it,
     and an existing session for the same user is reused (no session churn).
+    A session of another user is replaced only with `switch` (409 otherwise), so a
+    crafted link cannot sign a visitor into someone else's account silently.
     """
     deps.limited(req, "auth")  # part of every boot: the 10/min login bucket would throttle reloads
     current = auth.verify_session(deps.session_token(req))
@@ -76,6 +84,8 @@ def login_with_token(b: LoginToken, res: Response, req: Request) -> dict:
         log.warning("login-link failed")
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid login")
     user = hit["username"]
+    if current and current != user and not b.switch:
+        raise HTTPException(409, {"code": "other_session", "current": current, "user": user})
     if current != user:
         set_cookie(res, req, auth.mint(user, auth.detect_os(req.headers)))
     return {"user": user}
@@ -167,21 +177,14 @@ def register(b: Register, res: Response, req: Request) -> dict:
 async def logout(req: Request, res: Response) -> dict:
     deps.limited(req, "auth")
     tok = deps.session_token(req)
-    user = None
     if tok:
-        try:
-            user = auth.verify_session(tok)
-        except Exception as e:
-            log.warning("logout verify failed: %s", e)
-            user = None
-        # Drop cached session first so logged-out tokens die immediately.
+        # drop the cached session first so the token dies at once
         sync.drop_sess_token(tok)
         try:
             auth.delete_session(tok)
         except sqlite3.Error as e:
             raise deps.busy_503("logout", e) from e
-    if user:
-        await sync.kick_all(user)
+        await sync.kick_token_hash(auth.sha(tok))  # only this session: the user's other devices stay signed in
     clear_cookie(res, req)
     return {"ok": True}
 
@@ -278,10 +281,11 @@ def get_me(req: Request, user: str = Depends(deps.me)) -> dict:
     pw_enabled = not config.load().DISABLE_PASSWORD_LOGIN
     con = db.connect()
     try:
-        r = con.execute("SELECT hash, avatar, spell_language, git_email, git_token FROM users WHERE name=?", (user,)).fetchone()
+        r = con.execute("SELECT hash, avatar, spell_language, ui_language, git_email, git_token FROM users WHERE name=?", (user,)).fetchone()
         return {"user": user, "hasAvatar": bool(r and r["avatar"]),
                 "has_password": bool(pw_enabled and (auth.has_password(r["hash"]) if r else True)),
                 "spell_language": r["spell_language"] if r else "auto",
+                "ui_language": r["ui_language"] if r else "auto",
                 "git_email": r["git_email"] if r else "",
                 "has_git_token": bool(r and r["git_token"]),
                 "storage": {"used": quota_svc.user_bytes(user, con), "limit": quota_svc.user_cap(user, con),
@@ -291,11 +295,16 @@ def get_me(req: Request, user: str = Depends(deps.me)) -> dict:
 
 
 @router.post("/api/me/preferences")
-def save_preferences(b: SpellPreference, req: Request, user: str = Depends(deps.me)) -> dict:
+def save_preferences(b: Preferences, req: Request, user: str = Depends(deps.me)) -> dict:
+    """Store the given account preferences. Fields left out keep their value."""
     deps.limited(req, "auth")
+    changes = {k: v for k, v in (("spell_language", b.spell_language), ("ui_language", b.ui_language)) if v is not None}
+    if not changes:
+        raise HTTPException(400, "Nothing to change")
     with db.tx() as con:
-        con.execute("UPDATE users SET spell_language=? WHERE name=?", (b.spell_language, user))
-    return {"spell_language": b.spell_language}
+        for column, value in changes.items():
+            con.execute(f"UPDATE users SET {column}=? WHERE name=?", (value, user))
+    return changes
 
 
 @router.post("/api/me/git-email")
@@ -316,44 +325,35 @@ def save_git_token(b: GitToken, req: Request, user: str = Depends(deps.me)) -> d
     return {"has_git_token": bool(token)}
 
 
-def _key_role(role: str, cap: str) -> str:
-    # Same containment for create + update: a key never grants above its own cap.
+def session_user(req: Request) -> str:
+    """Return the signed-in user of a web session. API keys cannot manage keys."""
+    if req.headers.get("authorization", "").lower().startswith("bearer "):
+        raise HTTPException(403, "Manage API keys in the signed-in web app")
+    return deps.me(req)
+
+
+def _key_role(role: str) -> str:
     role = role.strip().lower()
     if role not in KEY_ROLES:
         raise HTTPException(400, "role must be editor or reviewer")
-    if _ROLE_RANK[role] > _ROLE_RANK.get(cap, 0):
-        raise HTTPException(403, "Cannot grant more than your own role")
     return role
 
 
-def _key_mode(mode: str, req: Request) -> str:
-    # A key in mode propose must not mint or switch to a key that writes directly.
-    if MODE_RANK[mode] > MODE_RANK[getattr(req.state, "key_mode", "direct")]:
-        raise HTTPException(403, "Cannot grant a freer mode than your own key")
-    return mode
-
-
 @router.post("/api/keys")
-def create_key(b: KeyCreate, req: Request, authn: tuple[str, str] = Depends(me_with_key)) -> dict:
-    user, cap = authn
+def create_key(b: KeyCreate, req: Request, user: str = Depends(session_user)) -> dict:
     deps.limited(req, "keys", user)
-    role = _key_role(b.role, cap)
-    mode = _key_mode(b.mode, req)
+    role = _key_role(b.role)
+    mode = b.mode
     nm = b.name.strip()[:40]
     if not nm:
         raise HTTPException(400, "Enter a key name.")
-    _dc = db.connect()
-    try:
-        _dup = _dc.execute("SELECT 1 FROM api_keys WHERE username=? AND name=? COLLATE NOCASE AND revoked=0",
-                           (user, nm)).fetchone()
-    finally:
-        _dc.close()
-    if _dup:
-        raise HTTPException(400, "Key name already used")
+    with db.tx() as con:
+        con.execute("DELETE FROM api_keys WHERE username=? AND revoked=1", (user,))
+        if con.execute("SELECT 1 FROM api_keys WHERE username=? AND name=? COLLATE NOCASE", (user, nm)).fetchone():
+            raise HTTPException(400, "Key name already used")
+        if con.execute("SELECT COUNT(*) FROM api_keys WHERE username=?", (user,)).fetchone()[0] >= KEYS_MAX:
+            raise HTTPException(400, "Too many API keys")
     expires_at = (datetime.now(UTC) + timedelta(days=b.expires_in_days)).isoformat() if b.expires_in_days else ""
-    parent = getattr(req.state, "key_expires", "")  # a key minted by an expiring key never outlives it
-    if parent and (not expires_at or expires_at > parent):
-        expires_at = parent
     for _ in range(2):  # hash collision retry (practically impossible, fail-closed)
         kid, full, prefix = mint_api_key()
         con = db.connect()
@@ -373,8 +373,7 @@ def create_key(b: KeyCreate, req: Request, authn: tuple[str, str] = Depends(me_w
 
 
 @router.get("/api/keys")
-def list_keys(req: Request, authn: tuple[str, str] = Depends(me_with_key)) -> dict:
-    user, _cap = authn
+def list_keys(req: Request, user: str = Depends(session_user)) -> dict:
     deps.limited(req, "keys", user)
     con = db.connect()
     try:
@@ -386,10 +385,8 @@ def list_keys(req: Request, authn: tuple[str, str] = Depends(me_with_key)) -> di
 
 
 @router.patch("/api/keys/{kid}")
-def update_key(kid: str, b: KeyUpdate, req: Request,
-               authn: tuple[str, str] = Depends(me_with_key)) -> dict:
+def update_key(kid: str, b: KeyUpdate, req: Request, user: str = Depends(session_user)) -> dict:
     """Change a key's role or mode in place: the secret stays valid, no reissue."""
-    user, cap = authn
     deps.limited(req, "keys", user)
     if b.role is None and b.mode is None:
         raise HTTPException(400, "Nothing to change")
@@ -398,8 +395,8 @@ def update_key(kid: str, b: KeyUpdate, req: Request,
         row = con.execute("SELECT role, mode FROM api_keys WHERE id=? AND username=? AND revoked=0", (kid, user)).fetchone()
         if not row:
             raise HTTPException(404, "Key gone")
-        role = _key_role(b.role, cap) if b.role is not None else row["role"]
-        mode = _key_mode(b.mode, req) if b.mode else row["mode"]
+        role = _key_role(b.role) if b.role is not None else row["role"]
+        mode = b.mode or row["mode"]
         con.execute("UPDATE api_keys SET role=?, mode=? WHERE id=?", (role, mode, kid))
         con.commit()
         return {"ok": True, "id": kid, "role": role, "mode": mode}
@@ -408,8 +405,7 @@ def update_key(kid: str, b: KeyUpdate, req: Request,
 
 
 @router.delete("/api/keys/{kid}")
-def revoke_key(kid: str, req: Request, authn: tuple[str, str] = Depends(me_with_key)) -> dict:
-    user, _cap = authn
+def revoke_key(kid: str, req: Request, user: str = Depends(session_user)) -> dict:
     deps.limited(req, "keys", user)
     con = db.connect()
     try:
@@ -420,6 +416,31 @@ def revoke_key(kid: str, req: Request, authn: tuple[str, str] = Depends(me_with_
         return {"ok": True}
     finally:
         con.close()
+
+
+@router.delete("/api/keys")
+def revoke_all_keys(req: Request, user: str = Depends(session_user)) -> dict:
+    """Revoke every API key of the user."""
+    deps.limited(req, "keys", user)
+    with db.tx() as con:
+        n = con.execute("UPDATE api_keys SET revoked=1 WHERE username=? AND revoked=0", (user,)).rowcount
+    return {"ok": True, "revoked": n}
+
+
+@router.get("/api/login-links")
+def list_login_links(req: Request, user: str = Depends(session_user)) -> dict:
+    """List the user's login links (minted by scripts/login_token.py), without secrets."""
+    deps.limited(req, "keys", user)
+    return {"links": auth.list_login_tokens(user)}
+
+
+@router.delete("/api/login-links/{tid}")
+def revoke_login_link(tid: str, req: Request, user: str = Depends(session_user)) -> dict:
+    """Revoke one of the user's login links."""
+    deps.limited(req, "keys", user)
+    if not auth.revoke_login_token(tid, user):
+        raise HTTPException(404, "Login link gone")
+    return {"ok": True}
 
 
 def check_pw(
@@ -457,6 +478,9 @@ async def change_password(b: PwChange, req: Request, res: Response, user: str = 
     try:
         con.execute("UPDATE users SET hash=? WHERE name=?", (auth.hash_password(b.new), user))
         con.execute("DELETE FROM sessions WHERE username=? AND token_hash!=?", (user, auth.sha(new_tok)))
+        con.execute("DELETE FROM login_tokens WHERE username=?", (user,))
+        if b.revoke_keys:
+            con.execute("UPDATE api_keys SET revoked=1 WHERE username=?", (user,))
         con.commit()
     finally:
         con.close()
@@ -480,7 +504,7 @@ async def rename_me(b: NameChange, req: Request, user: str = Depends(deps.me)) -
     try:
         with db.tx() as con:
             row = con.execute(
-                "SELECT hash, avatar, oidc_issuer, oidc_sub, migration_bytes, spell_language, git_email, git_token FROM users WHERE name=?",
+                "SELECT hash, avatar, oidc_issuer, oidc_sub, migration_bytes, spell_language, ui_language, git_email, git_token FROM users WHERE name=?",
                 (user,),
             ).fetchone()
             if not row:
@@ -490,10 +514,10 @@ async def rename_me(b: NameChange, req: Request, user: str = Depends(deps.me)) -
                 raise HTTPException(400, "Rename failed")
             con.execute("UPDATE users SET oidc_issuer='', oidc_sub='' WHERE name=?", (user,))
             con.execute(
-                "INSERT INTO users (name, hash, avatar, oidc_issuer, oidc_sub, migration_bytes, spell_language, git_email, git_token) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO users (name, hash, avatar, oidc_issuer, oidc_sub, migration_bytes, spell_language, ui_language, git_email, git_token) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (new, row["hash"], row["avatar"], row["oidc_issuer"], row["oidc_sub"],
-                 row["migration_bytes"], row["spell_language"], row["git_email"], row["git_token"]),
+                 row["migration_bytes"], row["spell_language"], row["ui_language"], row["git_email"], row["git_token"]),
             )
             con.execute("UPDATE sessions SET username=? WHERE username=?", (new, user))
             con.execute("UPDATE docs SET owner=? WHERE owner=?", (new, user))
@@ -532,9 +556,6 @@ async def rename_me(b: NameChange, req: Request, user: str = Depends(deps.me)) -
     sync.drop_role_cache(new)
     sync.drop_sess_cache(user)
     sync.drop_sess_cache(new)
-    _drop_user_locks(user)
-    quota_svc.invalidate_quota_cache(user)
-    quota_svc.invalidate_quota_cache(new)
     return {"user": new}
 
 
@@ -545,49 +566,30 @@ def set_avatar(b: AvatarSet, req: Request, user: str = Depends(deps.me)) -> dict
     if not m or len(b.img) > 200_000:
         raise HTTPException(400, "Only PNG/JPEG/WebP as data URL (max 200 KB)")
     new_val = m.group(1) + ":" + m.group(2)
-    _c = db.connect()
     try:
-        old = _c.execute("SELECT avatar FROM users WHERE name=?", (user,)).fetchone()
-        old_val = old["avatar"] if old and old["avatar"] else ""
-    finally:
-        _c.close()
-
-    def _restore_avatar() -> None:
-        _rb = db.connect()
-        try:
-            _rb.execute("UPDATE users SET avatar=? WHERE name=?", (old_val, user))
-            _rb.commit()
-        finally:
-            _rb.close()
-
-    try:
-        with quota_svc.quota_guard(user, max(0, len(b.img.encode("utf-8")) - len(old_val.encode("utf-8"))),
-                                   rollback=_restore_avatar):
-            con = db.connect()
-            try:
-                con.execute("UPDATE users SET avatar=? WHERE name=?", (new_val, user))
-                con.commit()
-            finally:
-                con.close()
+        with db.tx() as con:
+            con.execute("UPDATE users SET avatar=? WHERE name=?", (new_val, user))
+            quota_svc.check_quota(user, 0, con)
     except sqlite3.OperationalError as e:
         raise deps.busy_503("set_avatar", e) from e
-    from backend import sync as _sync_avatar
-    _sync_avatar.invalidate_quota_cache(user)
     return {"ok": True}
 
 
 @router.delete("/api/me/avatar")
 def del_avatar(req: Request, user: str = Depends(deps.me)) -> dict:
     deps.limited(req, "avatar")
-    from backend import sync as _sync_avatar_del
-    con = db.connect()
-    try:
+    with db.tx() as con:
         con.execute("UPDATE users SET avatar='' WHERE name=?", (user,))
-        con.commit()
-        _sync_avatar_del.invalidate_quota_cache(user)
-        return {"ok": True}
-    finally:
-        con.close()
+    return {"ok": True}
+
+
+_DOC_ACCESS = ("(d.owner=? OR EXISTS (SELECT 1 FROM shares WHERE doc_id=d.id AND username=?) "
+               "OR EXISTS (SELECT 1 FROM project_members WHERE project_id=d.project_id AND username=?))")
+
+
+def _share_a_doc(con: sqlite3.Connection, a: str, b: str) -> bool:
+    return bool(con.execute(f"SELECT 1 FROM docs d WHERE d.trashed=0 AND {_DOC_ACCESS} AND {_DOC_ACCESS} LIMIT 1",
+                            (a, a, a, b, b, b)).fetchone())
 
 
 @router.get("/api/avatar/{username}")
@@ -595,16 +597,8 @@ def get_avatar(username: str, req: Request, user: str = Depends(deps.me)) -> Res
     deps.limited(req, "files_list")
     con = db.connect()
     try:
-        if username != user:
-            ok = con.execute(
-                "SELECT 1 FROM docs d WHERE d.trashed=0 "
-                "AND (d.owner=? OR EXISTS (SELECT 1 FROM shares WHERE doc_id=d.id AND username=?) "
-                "OR EXISTS (SELECT 1 FROM project_members WHERE project_id=d.project_id AND username=?)) "
-                "AND (d.owner=? OR EXISTS (SELECT 1 FROM shares WHERE doc_id=d.id AND username=?) "
-                "OR EXISTS (SELECT 1 FROM project_members WHERE project_id=d.project_id AND username=?)) "
-                "LIMIT 1", (user, user, user, username, username, username)).fetchone()
-            if not ok:
-                raise HTTPException(404, "No image")
+        if username != user and not _share_a_doc(con, user, username):
+            raise HTTPException(404, "No image")
         r = con.execute("SELECT avatar FROM users WHERE name=?", (username,)).fetchone()
         if not r or not r["avatar"]:
             raise HTTPException(404, "No image")
@@ -637,33 +631,40 @@ async def delete_me(b: PwOnly, req: Request, res: Response, user: str = Depends(
     # Files first: trash-rename aside so a crash between FS and DB never loses
     # data (DB still points at the doc, files restorable from .trash-<id>).
     trashed_dirs: list[tuple[Path, Path]] = []
-    for did in owned + trees:
-        src = deps.get_files_dir() / did
+    for pid in trees:
+        src = deps.get_files_dir() / pid
         if src.is_dir():
-            dst = deps.get_files_dir() / f".trash-{did}"
+            dst = deps.get_files_dir() / f".trash-{pid}"
             try:
                 if dst.exists():
                     shutil.rmtree(dst, ignore_errors=True)
                 src.rename(dst)
                 trashed_dirs.append((src, dst))
             except OSError as e:
-                log.warning("delete_me %s: trash-rename failed: %s", did, e)
+                log.warning("delete_me %s: trash-rename failed: %s", pid, e)
     try:
         from backend.services import zotero as zotero_svc
         with zotero_svc._cred_lock(user):
             with db.tx() as con:
                 con.execute("DELETE FROM comments WHERE username=? AND parent_id IS NOT NULL", (user,))
                 con.execute("UPDATE comments SET username='[deleted]', author='' WHERE username=?", (user,))
+                # plain-name columns: a later account with this name must not inherit them
+                con.execute("DELETE FROM notifications WHERE recipient=?", (user,))
+                con.execute("UPDATE project_snapshots SET author='' WHERE author=?", (user,))
+                con.execute("UPDATE project_snapshots SET editors=TRIM(REPLACE(','||editors||',', ','||?||',', ','), ',') "
+                            "WHERE instr(','||editors||',', ','||?||',')>0", (user, user))
                 con.execute("DELETE FROM users WHERE name=?", (user,))
             zotero_svc.abort_writes(user=user)
-    except sqlite3.OperationalError as e:
+    except Exception as e:
         # DB delete failed: move files back, account still intact.
         for src, dst in trashed_dirs:
             try:
                 dst.rename(src)
             except OSError as re:
                 log.warning("delete_me %s: restore-rename failed: %s", dst.name, re)
-        raise deps.busy_503("delete_me", e) from e
+        if isinstance(e, sqlite3.OperationalError):
+            raise deps.busy_503("delete_me", e) from e
+        raise
     for did in owned:
         await sync.drop(did)
     for _src, dst in trashed_dirs:
@@ -672,7 +673,6 @@ async def delete_me(b: PwOnly, req: Request, res: Response, user: str = Depends(
         except OSError:
             log.warning("delete_me %s: rmtree failed", dst.name)
     await sync.kick_all(user)
-    _drop_user_locks(user)
     tok = deps.session_token(req)
     if tok:
         auth.delete_session(tok)

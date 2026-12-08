@@ -94,20 +94,26 @@ def test_project_invite_expired(c):
     assert c.post("/api/join", json={"token": tok}).status_code == 404
 
 
-def test_member_removal_and_downgrade_revoke_links(c):
+def test_member_removal_and_downgrade_revoke_only_their_link(c):
     register_user(c, "alice")
     register_user(c, "bob")
+    register_user(c, "carol")
     login(c, "alice")
     pid, _ = _project(c)
-    c.post(f"/api/projects/{pid}/members", json={"username": "bob", "role": "editor"})
     editor, reviewer = _invite(c, pid, "editor"), _invite(c, pid, "reviewer")
+    login(c, "bob")
+    assert c.post("/api/join", json={"token": editor}).status_code == 200
+    login(c, "alice")
     c.post(f"/api/projects/{pid}/members", json={"username": "bob", "role": "reviewer"})
     assert [i["role"] for i in c.get(f"/api/projects/{pid}/invites").json()["invites"]] == ["reviewer"]
+    c.post(f"/api/projects/{pid}/members", json={"username": "carol", "role": "editor"})
+    c.delete(f"/api/projects/{pid}/members/carol")  # added by name: no link ends
+    assert [i["role"] for i in c.get(f"/api/projects/{pid}/invites").json()["invites"]] == ["reviewer"]
     c.delete(f"/api/projects/{pid}/members/bob")
-    assert c.get(f"/api/projects/{pid}/invites").json()["invites"] == []
-    register_user(c, "carol")
-    for tok in (editor, reviewer):
-        assert c.post("/api/join", json={"token": tok}).status_code == 404
+    login(c, "bob")
+    assert c.post("/api/join", json={"token": editor}).status_code == 404
+    login(c, "carol")
+    assert c.post("/api/join", json={"token": reviewer}).status_code == 200
 
 
 def test_invite_link_admits_registration_only_when_enabled(c, monkeypatch):

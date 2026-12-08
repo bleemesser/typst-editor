@@ -2,8 +2,6 @@
 quota mutex, comment list caps and post-commit failure tolerance."""
 import asyncio
 import sqlite3
-import threading
-import time
 
 import pytest
 from conftest import make_doc, register_user
@@ -12,17 +10,15 @@ from fastapi import HTTPException
 from backend import db, deps, sync
 from backend import main as backend_main
 from backend.routers import change_packages as proposal_routes
-from backend.services import project_history, quota
+from backend.services import project_history
 
 
 def test_request_size_gate_rejects_oversized_content_length(c, monkeypatch):
     register_user(c, "alice")
-    # Default ceiling (32 MB) lets normal bodies through.
     assert c.post("/api/docs/create", json={"title": "Ok", "content": "x"}).status_code == 200
-    monkeypatch.setattr(backend_main, "MAX_REQUEST_BYTES", 8)
+    monkeypatch.setattr(backend_main, "BODY_MAX", 8)
     response = c.post("/api/docs/create", json={"title": "Big", "content": "x"})
     assert response.status_code == 413, response.text
-    assert response.json() == {"detail": "Request body too large"}
 
 
 def test_read_capped_body_allows_up_to_cap():
@@ -119,38 +115,3 @@ def test_auto_document_lookup_swallows_db_errors(monkeypatch):
 
     monkeypatch.setattr(db, "connect", broken)
     assert project_history.auto_document("d_missing") is None
-
-
-def test_quota_guard_serializes_writers_of_one_owner(monkeypatch):
-    calls = []
-    a_inside = threading.Event()
-    release = threading.Event()
-
-    def fake_bytes(owner, con=None):
-        calls.append("check")
-        return 0
-
-    monkeypatch.setattr(quota, "user_bytes", fake_bytes)
-    monkeypatch.setattr(quota, "user_cap", lambda *a, **k: 10 ** 6)
-
-    def writer_a():
-        with quota.quota_guard("alice", 0):
-            a_inside.set()
-            release.wait(2.0)
-
-    def writer_b():
-        with quota.quota_guard("alice", 0):
-            calls.append("body")
-
-    a = threading.Thread(target=writer_a)
-    a.start()
-    assert a_inside.wait(2.0)
-    b = threading.Thread(target=writer_b)
-    b.start()
-    time.sleep(0.1)  # B must be parked at the owner mutex, not run through
-    assert "body" not in calls
-    release.set()
-    a.join(2.0)
-    b.join(2.0)
-    # A's post-check strictly precedes B's pre-check: serialized window.
-    assert calls == ["check", "check", "check", "body", "check"]

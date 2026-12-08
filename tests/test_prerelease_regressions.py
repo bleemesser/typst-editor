@@ -65,7 +65,7 @@ def test_move_preview_and_stale_version(c):
     url = f'/api/projects/{pid}/files-move'
     body = {'path': 'layout.typ', 'target': 'renamed.typ'}
     preview = c.post(url + '-preview', json=body).json()
-    assert preview['references'] == ['First: layout.typ']
+    assert preview['references'] == ['First.typ: layout.typ']
     put_file(c, pid, 'layout.typ', b'new', version=preview['version'])
     assert c.post(url, json={**body, 'version': preview['version']}).status_code == 409
     preview = c.post(url + '-preview', json=body).json()
@@ -148,7 +148,7 @@ def test_migration_allowance_and_case_collisions(c):
         con.execute("INSERT INTO project_resources VALUES (?,?,?,?)", (pid, 'a.typ', 'copied', db.now_iso()))
         con.execute('DROP INDEX idx_projects_owner_title_nocase')
         con.execute('ALTER TABLE users DROP COLUMN migration_bytes')
-        con.execute("INSERT INTO projects VALUES ('legacy','alice','first','now',0)")
+        con.execute("INSERT INTO projects(id,owner,title,created_at,archived) VALUES ('legacy','alice','first','now',0)")
         db._migrate_v19(con)
         assert con.execute("SELECT migration_bytes FROM users WHERE name='alice'").fetchone()[0] == 6
         names = [r[0] for r in con.execute("SELECT title FROM projects WHERE owner='alice'")]
@@ -173,22 +173,6 @@ def test_mcp_shared_listing_uses_project_role_without_per_doc_queries(c, monkeyp
     assert '/First@alice/img/a.png' in {e['path'] for e in mcp_fs.ls(ctx, '/First@alice', depth=0)['entries']}
 
 
-def test_hard_delete_invalidates_quota_cache(c):
-    _, did = project(c)
-    c.delete(f'/api/docs/{did}')
-    sync._quota_cache['alice'] = (True, 0)
-    assert c.delete(f'/api/docs/{did}').status_code == 200
-    assert 'alice' not in sync._quota_cache
-
-
-def test_legacy_snapshot_delete_invalidates_quota_cache(c):
-    _, did = project(c)
-    sid = c.post(f'/api/docs/{did}/snapshots', json={}).json()['id']
-    sync._quota_cache['alice'] = (True, 0)
-    assert c.delete(f'/api/docs/{did}/snapshots/{sid}').status_code == 200
-    assert 'alice' not in sync._quota_cache
-
-
 def test_live_save_checks_final_quota_in_transaction(c, monkeypatch):
     _, did = project(c)
     before = c.get(f'/api/docs/{did}').json()['content']
@@ -208,8 +192,8 @@ def test_edit_arriving_during_flush_remains_dirty(c, monkeypatch):
     room.dirty = True
     save = db.save_room
 
-    def concurrent(doc_id, yjs, text):
-        save(doc_id, yjs, text)
+    def concurrent(doc_id, yjs, text, writers=None):
+        save(doc_id, yjs, text, writers=writers)
         with room.doc_lock, room.doc.transaction():
             room.doc.get('typst', type=Text).__iadd__('later')
 

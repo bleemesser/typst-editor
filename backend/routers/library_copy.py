@@ -157,7 +157,6 @@ def pull_module(b: Pull, req: Request, user: str = Depends(deps.me)) -> dict:
             raise
         if b.scope == "personal":
             deps.ensure_folder(con, user, "tpl", b.folder)
-    quota.invalidate_quota_cache(p["owner"])
     if b.scope == "project":
         projects.notify(b.project_id)
     else:

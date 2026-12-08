@@ -2,7 +2,7 @@
 ENTRY = "__doc__.typ"  # compile entry file name in temp dirs; a document is its title, never a file
 MAX_TXT = 200_000
 MAX_BIB_TXT = 2_000_000  # BibLaTeX files can be much larger than source/module text files
-MAX_FOLDER_DEPTH = 2  # folder levels inside a project (a/b/file.typ); projects themselves do not count
+MAX_FOLDER_DEPTH = 16  # folder levels inside a project (a/b/file.typ); projects themselves do not count
 SNAP_MAX = 50
 SNAP_EVERY = 900
 # Project versions re-embed every attachment (base64 inside the JSON
@@ -18,13 +18,20 @@ AUTO_SNAP_KEEP_RANGE = (1, 200)
 AWARE_MAX = 64 * 1024
 CACHE_TTL = 10.0
 TITLE_MAX = 100
-FOLDER_MAX = 40
+FOLDER_MAX = 240
 INVITE_SECONDS = 7 * 86400
+# per-account row caps for things the byte quota does not count
+ROWS_MAX = 1000  # projects per user, folders per project, template folders per user
+KEYS_MAX = 50  # live API keys per user
+READ_LINKS_MAX = 50  # live read links per document
 EXPORT_MAX = 100 * 1024 * 1024
 UPLOAD_MAX = 10 * 1024 * 1024
-# Request-body ceiling for /api + /mcp: Content-Length gate in main + chunked
-# read cap for the heaviest endpoints (read_capped_body).
+# request body caps, enforced on the bytes received (main.BodyLimit), chunked bodies included
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
+BODY_MAX = 2 * 1024 * 1024
+BODY_MAX_AUTH = 64 * 1024
+BODY_MAX_UPLOAD = UPLOAD_MAX + 1024 * 1024  # multipart framing around one UPLOAD_MAX file
+BODY_MAX_BULK = 16 * 1024 * 1024
 # Per-doc export formats (REST POST /api/docs/{id}/export + MCP export tool).
 EXPORT_FORMATS = ("pdf", "svg", "png", "zip")
 PBKDF2_ROUNDS = 300_000

@@ -11,7 +11,6 @@ import functools
 import ipaddress
 import logging
 import os
-import posixpath
 import re
 import shutil
 import socket
@@ -149,17 +148,18 @@ def _safe(path: str) -> bool:
 
 
 def tree(state: dict) -> dict[str, bytes]:
-    """Files of a version as the repository holds them: documents named like in the project ZIP export
-    (<folder>/<sanitized title>.typ) next to the project files, so an exported ZIP is a clean checkout."""
-    from backend.render import _export_stem
+    """Files of a version as the repository holds them: documents at their path (<folder>/<Title>.typ) next
+    to the project files, so an exported ZIP is a clean checkout."""
+    from backend.services.resources import clean_segment
+    from backend.services.tree import doc_path
 
     files = {path: base64.b64decode(encoded) for path, encoded in state["files"].items()}
     taken = {path.casefold() for path in files}
     for d in sorted(state["documents"], key=lambda d: d["id"]):
-        title = _export_stem(d["title"])
-        path = posixpath.join(d.get("folder") or "", title + ".typ")
+        title = clean_segment(d["title"]) or "Untitled"
+        path = doc_path(d.get("folder") or "", title)
         if path.casefold() in taken:
-            path = posixpath.join(d.get("folder") or "", f"{title}_{d['id']}.typ")
+            path = doc_path(d.get("folder") or "", f"{title}_{d['id']}")
         taken.add(path.casefold())
         files[path] = d["content"].encode("utf-8", errors="surrogateescape")
     return {path: data for path, data in files.items() if _safe(path)}
@@ -254,6 +254,9 @@ def _reason(output: str, token: str) -> str:
     return (lines[-1].removeprefix("fatal: ").removeprefix("error: ") if lines else "Push failed")[:300]
 
 
+COMMIT_TRIES = 3  # failed commits of one version before the mirror skips it
+_failed: dict[str, int] = {}  # version id -> failed commit attempts
+
 _ROW = "SELECT id,content,label,kind,author,summary,editors,created_at FROM project_snapshots"
 
 
@@ -299,7 +302,17 @@ def sync(project_id: str) -> None:
             if _full(repo):
                 log.warning("Git mirror of %s is full; versions are no longer committed", project_id)
                 break
-            _record(con, row["id"], _commit(con, repo, row, owner))
+            try:
+                _record(con, row["id"], _commit(con, repo, row, owner))
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                tries = _failed[row["id"]] = _failed.get(row["id"], 0) + 1
+                log.warning("Git mirror of %s: version %s failed (try %d): %s", project_id, row["id"], tries, e)
+                note = f"Version of {row['created_at'][:16]} could not be committed: {str(e)[:200]}"
+                con.execute("UPDATE project_versioning SET push_status=? WHERE project_id=?", (note, project_id))
+                con.commit()
+                if tries < COMMIT_TRIES:
+                    break
+                _failed.pop(row["id"], None)  # skipped for good: later versions still get their commits
             con.execute("UPDATE project_versioning SET git_head=? WHERE project_id=?", (row["created_at"], project_id))
             con.commit()
         if s["remote"] and s["push"] and rows and _head(repo):

@@ -133,7 +133,7 @@ def test_package_scoped_comments_isolated_and_cleaned(c):
 
 
 def test_upgrade_legacy_comments_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "app.db")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
     legacy_schema = tmp_path / "legacy.sql"
     schema = db.SCHEMA_PATH.read_text(encoding="utf-8")
     legacy_schema.write_text("\n".join(

@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from backend import db
 from backend.mcp_fs import Ctx, apply_edits, doc_text, err, fake_request, is_text, need_own, resolve, version
 from backend.services import change_packages as cp
-from backend.services import notifications, projects
+from backend.services import notifications, projects, tree
 
 CLIP = 300  # characters of a change shown when reading a package
 INBOX_MAX = 50
@@ -170,11 +170,8 @@ def _write_op(con, pid: str, op: dict, node: dict, files: dict) -> None:
     _modify(con, pid, files, stub, data if binary else data.decode("utf-8", errors="replace"), binary)
 
 
-async def propose(ctx: Ctx, project_id: str, ops: list[dict], title: str = "", package: str = "") -> dict:
-    return await asyncio.to_thread(_propose, ctx, project_id, ops, title, package)
-
-
-def _propose(ctx: Ctx, project_id: str, ops: list[dict], title: str, package: str) -> dict:
+def propose(ctx: Ctx, project_id: str, ops: list[dict], title: str = "", package: str = "") -> dict:
+    """Turn tool operations into one proposal package (new, or added to package)."""
     con = db.connect()
     try:
         try:
@@ -200,7 +197,7 @@ def _propose(ctx: Ctx, project_id: str, ops: list[dict], title: str, package: st
 # --- reading ----------------------------------------------------------------------------------
 
 def _doc_paths(con, project_id: str) -> dict[str, str]:
-    return {r["id"]: "/".join(x for x in (r["folder"], r["title"]) if x)
+    return {r["id"]: tree.doc_path(r["folder"], r["title"])
             for r in con.execute("SELECT id,title,folder FROM docs WHERE project_id=?", (project_id,))}
 
 
@@ -331,7 +328,7 @@ def _unread(ctx: Ctx, since: str) -> list[dict]:
 def _where(con, doc_id: str, project_id: str) -> str:
     row = con.execute("SELECT d.title,d.folder,p.title AS pt,p.owner,p.id AS pid FROM docs d JOIN projects p ON p.id=d.project_id WHERE d.id=?", (doc_id,)).fetchone() if doc_id else None
     if row:
-        return "/" + "/".join(x for x in (row["pt"], row["folder"], row["title"]) if x)
+        return f"/{row['pt']}/{tree.doc_path(row['folder'], row['title'])}"
     p = con.execute("SELECT title FROM projects WHERE id=?", (project_id,)).fetchone() if project_id else None
     return f"/{p['title']}/.proposals" if p else ""
 

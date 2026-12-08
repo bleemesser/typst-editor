@@ -1,5 +1,5 @@
 """Project-wide history and file actions."""
-from conftest import login, put_file, register_user
+from conftest import docs_in, login, put_file, register_user
 
 from backend import db
 
@@ -58,7 +58,7 @@ def test_project_file_moves_and_editor_delete(c):
     assert c.post(f'/api/docs/{did}/rename', json={'title': 'Renamed by editor'}).status_code == 200
     assert c.delete(f'/api/docs/{did}').status_code == 200
     assert c.delete(f'/api/docs/{did}').status_code == 403
-    assert c.get(f'/api/projects/{pid}').json()['documents'] == []
+    assert docs_in(c.get(f'/api/projects/{pid}').json()) == []
     login(c, 'alice')
     c.post(f'/api/projects/{pid}/members', json={'username': 'bob', 'role': 'reviewer'})
     login(c, 'bob')

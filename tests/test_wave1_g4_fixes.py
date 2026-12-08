@@ -8,14 +8,13 @@ from types import SimpleNamespace
 from conftest import login, make_doc, project_of, put_file, register_user
 
 from backend import config as backend_config
-from backend import db, deps
+from backend import db
 from backend.services import quota as quota_svc
 
 
 def _v12_db(tmp_path, monkeypatch):
     """Returning DB in v12 state (files/notifications/read_tokens dropped)."""
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "old.db")
-    monkeypatch.setattr(deps, "FILES_DIR", tmp_path / "files")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
     db.init_db()
     con = db.connect()
     try:
@@ -29,7 +28,7 @@ def _v12_db(tmp_path, monkeypatch):
         con.commit()
     finally:
         con.close()
-    return tmp_path / "old.db"
+    return tmp_path / "app.db"
 
 
 def _cap_config(monkeypatch, **over):
@@ -102,7 +101,7 @@ def test_parallel_init_db_single_v13_v34_and_backup(tmp_path, monkeypatch):
         assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         con.close()
-    assert len(list(tmp_path.glob("old-migrate-*.db"))) >= 1
+    assert len(list(tmp_path.glob("app-migrate-*.db"))) >= 1
 
 
 def test_migrate_v13_to_v34_skips_broken_files_and_symlinks(tmp_path, monkeypatch):

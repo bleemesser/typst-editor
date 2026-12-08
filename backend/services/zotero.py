@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 from fastapi import HTTPException
@@ -55,17 +55,17 @@ def abort_writes(*, project_id: str = "", path: str = "", user: str = "") -> Non
 
 
 async def _run_guarded_write[T](project_id: str, path: str, owner: str, actor: str,
-                             coro_fn: Callable[[Callable[[], None], Callable[[], None]], Coroutine[Any, Any, T]],
+                             coro_fn: Callable[[Callable[[], Awaitable[None]], Callable[[], None]], Coroutine[Any, Any, T]],
                              check: Callable[[], None]) -> T:
     """Run one outbound Zotero write so a concurrent revocation cancels it before bytes leave (bytes already on the wire cannot be recalled)."""
     loop = asyncio.get_running_loop()
     entry: dict[str, Any] = {"project_id": project_id, "path": path, "owner": owner, "actor": actor,
                              "loop": loop, "task": None, "aborted": False, "done": False}
 
-    def _guard() -> None:
+    async def _guard() -> None:
         if entry["aborted"]:
             raise HTTPException(409, "The Zotero link or credentials changed meanwhile - sync again")
-        check()
+        await asyncio.to_thread(check)  # it takes the files lock and the DB: never on the event loop
         if entry["aborted"]:
             raise HTTPException(409, "The Zotero link or credentials changed meanwhile - sync again")
 
@@ -256,7 +256,6 @@ def _commit_bib(project_id: str, path: str, payload: bytes, user: str, expected_
         except Exception:
             project_files.undo(backups)
             raise
-    quota.invalidate_quota_cache(owner)
     projects.notify(project_id)
     return v
 
@@ -664,7 +663,7 @@ async def _push(project_id: str, path: str, owner: str, actor: str, link: dict[s
     # Final locked-snapshot check + revocation cancel fence around each outbound write (bytes already on the wire cannot be recalled).
     check = lambda: _check_link(project_id, path, link, api_key, actor=actor, push=True, background=background, file_ver=version)  # noqa: E731
     for ck, m, fields, entry in patches:
-        def _do_patch(guard: Callable[[], None], done_cb: Callable[[], None],
+        def _do_patch(guard: Callable[[], Awaitable[None]], done_cb: Callable[[], None],
                       k: str = m["k"], v: int = m["v"], f: dict[str, Any] = fields) -> Coroutine[Any, Any, int]:
             return zotero_client.patch_item(lt, lid, api_key, k, v, f, before_send=guard, after_send=done_cb)
 
@@ -675,7 +674,7 @@ async def _push(project_id: str, path: str, owner: str, actor: str, link: dict[s
         done += 1
         await asyncio.to_thread(_save_link, project_id, path, owner, link, items=json.dumps(mapping))
     for i in range(0, len(creates), 50):
-        def _do_create(guard: Callable[[], None], done_cb: Callable[[], None],
+        def _do_create(guard: Callable[[], Awaitable[None]], done_cb: Callable[[], None],
                        batch: list[dict[str, Any]] = new_items[i:i + 50]) -> Coroutine[Any, Any, tuple[list[dict[str, Any] | None], str]]:
             return zotero_client.create_items(lt, lid, api_key, batch, before_send=guard, after_send=done_cb)
 
@@ -1015,6 +1014,5 @@ async def cite_into_project(project_id: str, user: str, *, library_type: str, li
 
     result, owner = await asyncio.to_thread(_append)
     if owner is not None:
-        quota.invalidate_quota_cache(owner)
         await asyncio.to_thread(projects.notify, project_id)
     return result

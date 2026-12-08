@@ -8,60 +8,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from pathlib import Path
 
 from fastapi import HTTPException
 
 log = logging.getLogger(__name__)
-
-# Per-owner quota mutexes (created under the guard, naming follows
-# services/locks.py). Kills the in-flight window: parallel writers of one
-# owner serialize across pre-check -> write -> post-check.
-_QUOTA_LOCKS: dict[str, threading.Lock] = {}
-
-_QUOTA_LOCKS_GUARD = threading.Lock()
-
-
-def _quota_lock_for(owner: str) -> threading.Lock:
-    with _QUOTA_LOCKS_GUARD:
-        lock = _QUOTA_LOCKS.get(owner)
-        if lock is None:
-            lock = threading.Lock()
-            _QUOTA_LOCKS[owner] = lock
-        return lock
-
-
-def files_dir() -> Path:
-    # Live view via deps.get_files_dir() (itself follows DATA_DIR unless
-    # FILES_DIR was explicitly reassigned); fall back to the patched
-    # deps.FILES_DIR attr directly so tmp isolation keeps working even if
-    # the accessor is unavailable, then to config, then to a static default.
-    try:
-        from backend import deps as _deps
-
-        get = getattr(_deps, "get_files_dir", None)
-        if callable(get):
-            try:
-                return get()
-            except Exception:
-                pass
-        p = getattr(_deps, "FILES_DIR", None)
-        if isinstance(p, Path):
-            return p
-        if p:
-            return Path(str(p))
-    except Exception:
-        pass
-    try:
-        from backend import config as _cfg
-
-        return _cfg.load().DATA_DIR / "files"
-    except Exception:
-        return Path(__file__).resolve().parent.parent.parent / "data" / "files"
-
 
 def quota_cap() -> int:
     try:
@@ -157,55 +107,13 @@ def doc_owner(doc_id: str, fallback: str = "") -> str:
 
 
 def check_quota(user: str, extra: int, con: sqlite3.Connection | None = None) -> None:
+    """Raise 413 when usage plus extra bytes passes the cap. A write that shrinks storage (extra < 0) always passes.
+
+    With extra=0 this is a post-check: call it after the write inside the same transaction.
+    """
+    if extra < 0:
+        return
     current = user_bytes(user) if con is None else user_bytes(user, con)
     if current + extra > user_cap(user, con):
         raise HTTPException(413, "Quota exceeded")
 
-
-def invalidate_quota_cache(owner: str) -> None:
-    """Drop sync's short-lived quota verdict after a quota-relevant write.
-
-    sync.py owns the cache and the real invalidate function; this wrapper
-    lazy-resolves it so callers stay cycle-free. Never raises.
-    """
-    try:
-        from backend import sync as _sync
-
-        inv = getattr(_sync, "invalidate_quota_cache", None)
-        if inv is not None:
-            inv(owner)
-    except Exception as e:
-        log.warning("invalidate_quota_cache failed for %s: %s", owner, e)
-
-
-@contextmanager
-def quota_guard(
-    owner: str,
-    extra: int = 0,
-    rollback: Callable[[], None] | None = None,
-) -> Iterator[None]:
-    """Pre-check (bytes + extra) then post-check with optional rollback.
-
-    Use around a write: pre-check fails fast before work, post-check catches
-    races (second walk) and calls rollback() before raising 413.
-    OperationalError passes through so callers map it to 503.
-    The per-owner mutex spans pre-check -> FS write -> post-check/record so
-    concurrency cannot overshoot the cap in-flight. It is the LAST lock a
-    caller takes (doc/upload locks are held first) and nothing under it
-    acquires other locks, so the order stays deadlock-free.
-    """
-    with _quota_lock_for(owner):
-        if user_bytes(owner) + extra > user_cap(owner):
-            raise HTTPException(413, "Quota exceeded")
-        yield
-        try:
-            over = user_bytes(owner) > user_cap(owner)
-        except sqlite3.OperationalError:
-            raise
-        if over:
-            if rollback is not None:
-                try:
-                    rollback()
-                except Exception as e:
-                    log.warning("quota_guard rollback failed: %s", e)
-            raise HTTPException(413, "Quota exceeded")

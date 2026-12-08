@@ -56,9 +56,9 @@ def test_shared_project_edits_become_one_package_with_hunks_folders_and_moves(sh
     a("delete", path="/Report/Gone", package=pkg_id)
     got = a("read", path=f"/Report/.proposals/{pkg_id}")
     by_path = {f["path"]: f for f in got["files"]}
-    assert len(by_path["/Report/Intro"]["changes"]) == 2  # ONE and TEN stay separate hunks
+    assert len(by_path["/Report/Intro.typ"]["changes"]) == 2  # ONE and TEN stay separate hunks
     assert by_path["/Report/Kapitel/New"]["action"] == "add" and by_path["/Report/Archiv/Old"]["action"] == "rename"
-    assert by_path["/Report/Gone"]["action"] == "delete"
+    assert by_path["/Report/Gone.typ"]["action"] == "delete"
     # nothing changed yet
     assert a("read", path="/Report/Intro")["content"].startswith("one\n")
     listed = a("ls", path="/Report/.proposals")["entries"]
@@ -156,7 +156,7 @@ def test_comments_quote_anchor_resolve_delete_and_key_mentions(shared):
     assert r.status_code == 200
     r = c.post(f"/api/docs/{did}/comments", json={"text": "@someone else", "anchor": 2})
     items = a("inbox")["items"]
-    assert [i["text"] for i in items] == ["@claude please tighten this"] and items[0]["path"] == "/Report/Notes"
+    assert [i["text"] for i in items] == ["@claude please tighten this"] and items[0]["path"] == "/Report/Notes.typ"
     assert a("inbox", since=a("inbox")["since"])["items"] == []
 
 
@@ -178,25 +178,19 @@ def test_reviewer_key_proposes_but_never_reaches_unshared_projects(c):
         con.close()
 
 
-def test_converting_between_document_and_file_is_a_proposal_in_shared_projects(shared):
+def test_a_document_move_by_typ_path_is_a_proposal_in_shared_projects(shared):
     c, pid = shared
     doc(c, pid, "Main", "= Main\n")
     a = make_agent(c, mode="direct", name="setup")
-    a("write", path="/Report/chapter.typ", content="= Chapter\n")
     p = make_agent(c, mode="propose", name="careful")
-    sent = p("move", path="/Report/chapter.typ", to="/Report/Kapitel/Chapter")
-    assert sent["proposal"] and sent["files"] == 2
-    assert a("read", path="/Report/chapter.typ")["content"] == "= Chapter\n"  # nothing changed yet
+    sent = p("move", path="/Report/Main.typ", to="/Report/Kapitel/Chapter.typ")
+    assert sent["proposal"]
+    assert a("read", path="/Report/Main.typ")["content"] == "= Main\n"  # nothing changed yet
     pk = package(c, pid, sent["proposal"])
     r = c.post(f"/api/projects/{pid}/proposals/{sent['proposal']}/accept", json={"revision": pk["revision"]})
     assert r.status_code == 200, r.text
-    assert a("read", path="/Report/Kapitel/Chapter")["content"] == "= Chapter\n"
-    assert a.fail("read", path="/Report/chapter.typ")["code"] == "not_found"
-    back = p("move", path="/Report/Kapitel/Chapter", to="/Report/chapter.typ")
-    pk = package(c, pid, back["proposal"])
-    assert c.post(f"/api/projects/{pid}/proposals/{back['proposal']}/accept", json={"revision": pk["revision"]}).status_code == 200
-    assert a("read", path="/Report/chapter.typ")["content"] == "= Chapter\n"
-    assert a.fail("read", path="/Report/Kapitel/Chapter")["code"] == "not_found"
+    assert a("read", path="/Report/Kapitel/Chapter.typ")["content"] == "= Main\n"
+    assert a.fail("read", path="/Report/Main.typ")["code"] == "not_found"
 
 
 def test_proposed_file_move_carries_the_reference_rewrite(shared):
@@ -207,7 +201,7 @@ def test_proposed_file_move_carries_the_reference_rewrite(shared):
     p = make_agent(c, mode="propose", name="careful")
     sent = p("move", path="/Report/part.typ", to="/Report/Chapters/part.typ")
     got = {f["path"]: f for f in p("read", path=f"/Report/.proposals/{sent['proposal']}")["files"]}
-    assert got["/Report/part.typ"]["to"] == "/Report/Chapters/part.typ" and got["/Report/Main"]["action"] == "modify"
+    assert got["/Report/part.typ"]["to"] == "/Report/Chapters/part.typ" and got["/Report/Main.typ"]["action"] == "modify"
     pk = package(c, pid, sent["proposal"])
     assert c.post(f"/api/projects/{pid}/proposals/{sent['proposal']}/accept", json={"revision": pk["revision"]}).status_code == 200
     assert a("read", path="/Report/Chapters/part.typ")["content"] == "= Part\n"
@@ -269,7 +263,7 @@ def test_doc_guests_see_only_the_files_their_document_reaches(c):
     assert b("search", query="secretplan")["hits"] == []
     assert not [h for h in b("search", query="secretword")["hits"] if "secretplan" in h["path"]]
     listed = {e["path"] for e in b("ls", path="/Report@alice", depth=0)["entries"]}
-    assert listed == {"/Report@alice/Ch/Shared", "/Report@alice/Ch/part.typ"}
+    assert listed == {"/Report@alice/Ch/Shared.typ", "/Report@alice/Ch/part.typ"}
     assert b("read", path="/Report@alice/Ch/part.typ")["content"].startswith("= Part")
     assert b.fail("read", path="/Report@alice/secretplan.typ")["code"] == "not_found"
     assert "/Report@alice/Ch/part.typ" in {h["path"] for h in b("search", query="part.typ")["hits"]}

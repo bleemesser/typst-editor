@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
 import sqlite3
 from contextlib import asynccontextmanager, suppress
@@ -11,13 +12,10 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
 from backend import config, db, deps, sync
-
-# Backwards-compatible names: older tests and tooling import these from
-# backend.main. New code should import from the owning module.
-from backend.constants import EXPORT_MAX, MAX_REQUEST_BYTES  # noqa: F401
-from backend.deps import check_quota, get_files_dir, user_bytes  # noqa: F401
+from backend.constants import BODY_MAX, BODY_MAX_AUTH, BODY_MAX_BULK, BODY_MAX_UPLOAD, MAX_REQUEST_BYTES
 from backend.mcp_server import mcp_http_app as _mcp_app
 from backend.routers import (
     auth,
@@ -43,24 +41,12 @@ from backend.routers import (
     ws,
     zotero,
 )
-from backend.routers.auth import _cookie_secure  # noqa: F401
-from backend.routers.export import prune_old_exports  # noqa: F401
-from backend.routers.frontend import FRONT_FILES  # noqa: F401
 from backend.services import project_git
 from backend.services import zotero as zotero_svc
-from backend.services.locks import (  # noqa: F401
-    _DOC_LOCKS,
-    _DOC_LOCKS_GUARD,
-    _EXPORT_LOCKS,
-    _acquire_single_lock,
-    _export_lock,
-    _named_lock,
-    _release_single_lock,
-)
+from backend.services.locks import _acquire_single_lock, _release_single_lock
 from backend.services.maintenance import reap_trash_dirs
 from backend.services.oidc import oidc_startup_check
-from backend.services.proxy import _proxy_peer_allowed, _proxy_startup_check, _proxy_trusted, client_ip  # noqa: F401
-from backend.services.sidebar import _SIDEBAR_Q  # noqa: F401
+from backend.services.proxy import _proxy_startup_check, _proxy_trusted
 
 log = logging.getLogger("typst.main")
 
@@ -144,8 +130,8 @@ async def _app_lifespan(app: FastAPI):
         try:
             await sync.stop_flusher()
             sync.flush_all()
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("shutdown flush failed: %s", e)
         _release_single_lock()
 
 
@@ -159,6 +145,92 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+# (method or "" for any, path pattern, cap in bytes), first match wins
+BODY_CAPS: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    ("", re.compile(r"/api/(login|login/token|register|join|logout)"), BODY_MAX_AUTH),
+    ("", re.compile(r"/mcp(/.*)?"), MAX_REQUEST_BYTES),
+    ("", re.compile(r"/api/projects/[^/]+/proposals(/.*)?"), MAX_REQUEST_BYTES),
+    ("PUT", re.compile(r"/api/projects/[^/]+/files/.+"), BODY_MAX_UPLOAD),
+    ("PUT", re.compile(r"/api/transfer/[^/]+"), BODY_MAX_UPLOAD),
+    ("POST", re.compile(r"/api/(docs/import-zip|zip-preview|projects/[^/]+/import-zip)"), BODY_MAX_UPLOAD),
+    ("POST", re.compile(r"/api/docs/[^/]+/suggestions/batch"), BODY_MAX_BULK),
+)
+
+
+def body_cap(method: str, path: str) -> int:
+    """Return the request body cap in bytes for a route."""
+    for m, pattern, cap in BODY_CAPS:
+        if (not m or m == method) and pattern.fullmatch(path):
+            return cap
+    return BODY_MAX
+
+
+class BodyTooLarge(HTTPException):
+    """Raised from `receive` once a request body passes its cap."""
+
+    def __init__(self) -> None:
+        super().__init__(413, "Request body too large")
+
+
+class BodyLimit:
+    """Answer 413 once a request body passes its cap, counting the bytes received (chunked bodies too)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        cap = body_cap(scope.get("method", ""), scope.get("path", ""))
+        too_large = JSONResponse({"detail": "Request body too large"}, status_code=413)
+        try:
+            declared = int(dict(scope.get("headers") or []).get(b"content-length", b"0") or 0)
+        except ValueError:
+            declared = 0
+        if declared > cap:
+            log.warning("request-size 413 %s", scope.get("path", ""))
+            await too_large(scope, receive, send)
+            return
+        total, started, over, replaced = 0, False, False, False
+
+        async def capped_receive() -> Any:
+            nonlocal total, over
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > cap:
+                    over = True
+                    raise BodyTooLarge()
+            return message
+
+        async def reply_413() -> None:
+            nonlocal started, replaced
+            started = replaced = True
+            log.warning("request-size 413 %s", scope.get("path", ""))
+            await too_large(scope, receive, send)
+
+        async def capped_send(message: Any) -> None:
+            nonlocal started
+            if replaced:
+                return
+            if over and not started:  # whatever the app made of the aborted read, the client gets the 413
+                await reply_413()
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, capped_receive, capped_send)
+        except BaseException:
+            if replaced:
+                return
+            if not over or started:
+                raise
+            await reply_413()
+
 
 app.mount("/mcp", _mcp_app)  # Streamable HTTP: POST /mcp (exact path normalized in middleware)
 
@@ -216,23 +288,6 @@ async def no_cache_html(req: Request, call: Any):
     return res
 
 
-@app.middleware("http")
-async def request_size_guard(req: Request, call: Any):
-    # Early 413 before any route or schema parses the body: proposal payloads
-    # accept ~14 MB fields, so an unbounded body could be buffered fully into
-    # RAM per request. Chunked bodies (no header) are capped by
-    # deps.read_capped_body() in the heaviest endpoints instead.
-    if req.url.path.startswith(("/api/",)) or req.url.path == "/mcp" or req.url.path.startswith("/mcp/"):
-        try:
-            declared = int(req.headers.get("content-length") or 0)
-        except ValueError:
-            declared = 0
-        if declared > MAX_REQUEST_BYTES:
-            log.warning("request-size 413 %s", req.url.path)
-            return JSONResponse({"detail": "Request body too large"}, status_code=413)
-    return await call(req)
-
-
 @app.exception_handler(sqlite3.OperationalError)
 async def sqlite_busy_handler(req: Request, exc: sqlite3.OperationalError) -> JSONResponse:
     # single place instead of 20 try-blocks: locked/busy -> 503, rest -> 500
@@ -246,6 +301,8 @@ async def sqlite_busy_handler(req: Request, exc: sqlite3.OperationalError) -> JS
 
 # Route registration. Order matters only for the catch-alls: the API fallback
 # (in `system`) must come after every /api route and the static frontend last.
+app.add_middleware(BodyLimit)  # outermost: no other middleware or route reads a byte past the cap
+
 app.include_router(ws.router)
 app.include_router(auth.router)
 app.include_router(oidc.router)

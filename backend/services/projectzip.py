@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from backend import config, db, deps
 from backend.constants import EXPORT_MAX, MAX_TXT, TITLE_MAX, UPLOAD_MAX
-from backend.services import project_files, projects, quota, resources
+from backend.services import project_files, projects, quota, resources, tree
 from backend.services.docfiles import safe_name
 from backend.services.sidebar import notify_sidebar
 
@@ -77,6 +77,43 @@ def listed(raw: str) -> list[str]:
     return value
 
 
+def zip_folders(data: bytes) -> list[str]:
+    """Return the directory entries of a ZIP as clean folder paths (no .git, no unsafe names)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = [e.filename.strip("/") for e in archive.infolist() if e.is_dir()]
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError, EOFError):
+        return []
+    out = []
+    for n in names:
+        if n and not _is_git(n + "/") and ".." not in PurePosixPath(n).parts and "\\" not in n:
+            try:
+                if safe_name(n) == n:
+                    out.append(n)
+            except HTTPException:
+                continue
+    return sorted(set(out))
+
+
+def pick_main(docs: list[tuple[str, str, str]], files: dict[str, str], base: str, project_title: str) -> int:
+    """Return the index of the main document among (folder, title, text): main.typ at the base folder, then a
+    base-folder document named like the project, then the one that reaches the most files, then the first by path."""
+    if not docs:
+        return -1
+    root = [i for i, (f, _, _) in enumerate(docs) if f == base]
+    for i in root:
+        if docs[i][1].casefold() == "main":
+            return i
+    for i in root:
+        if docs[i][1].casefold() == project_title.casefold():
+            return i
+    paths = set(files) | {tree.doc_path(f, t) for f, t, _ in docs}
+    texts = {**{p: t for p, t in files.items() if p.lower().endswith(".typ")}, **{tree.doc_path(f, t): x for f, t, x in docs}}
+    reach = [len(resources.reachable(paths, texts, f, x)) for f, _, x in docs]
+    order = sorted(range(len(docs)), key=lambda i: (-reach[i], tree.doc_path(docs[i][0], docs[i][1]).casefold()))
+    return order[0]
+
+
 def read_project_zip(data: bytes, git: dict[str, bytes] | None = None) -> list[tuple[str, bytes]]:
     """Every file of the ZIP at its path, validated (paths, count, sizes, UTF-8 texts). A top-level .git/ never
     becomes project files: its entries go to `git` (path below .git/ -> bytes) when given, else they are dropped."""
@@ -134,9 +171,9 @@ def import_project_zip(user: str, data: bytes, documents: list[str], *, folder: 
     names = {n for n, _ in files}
     if any(d not in names or not d.lower().endswith(".typ") for d in documents):
         raise HTTPException(400, "A chosen document is not a .typ file of the ZIP")
-    docs = [(posixpath.join(folder, posixpath.dirname(n)).strip("/"), PurePosixPath(n).stem, content.decode("utf-8")) for n, content in files if n in documents]
-    if any(not title or len(title) > TITLE_MAX for _, title, _ in docs):
-        raise HTTPException(400, f"Title: 1-{TITLE_MAX} chars")
+    docs = [(posixpath.join(folder, posixpath.dirname(n)).strip("/"), tree.clean_title(PurePosixPath(n).stem), content.decode("utf-8"))
+            for n, content in files if n in documents]
+    dirs = [posixpath.join(folder, d) for d in zip_folders(data)]
     backups: project_files.Backups = {}
     created: list[str] = []
     # A new project's id is unknown yet, but nobody else can write to it either. Undo runs under the lock:
@@ -154,20 +191,31 @@ def import_project_zip(user: str, data: bytes, documents: list[str], *, folder: 
                 if con.execute("SELECT COUNT(*) FROM docs WHERE owner=?", (owner,)).fetchone()[0] + len(docs) > config.load().MAX_DOCS_PER_USER:
                     raise HTTPException(400, "Too many docs")
                 now = db.now_iso()
-                for doc_folder, title, text in docs:
-                    if con.execute("SELECT 1 FROM docs WHERE project_id=? AND folder=? AND title=? COLLATE NOCASE AND trashed=0", (pid, doc_folder, title)).fetchone():
-                        raise HTTPException(409, f"Document title already exists in this folder: {title}")
-                    did = db.new_id("d_")
-                    con.execute("INSERT INTO docs(id,owner,title,content,folder,project_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-                                (did, owner, title, text, doc_folder, pid, now, now))
-                    created.append(did)
                 for n, content in files:
                     if n in documents:
                         continue
                     path = project_files.clean(posixpath.join(folder, n), new=False)
-                    if con.execute("SELECT 1 FROM project_files WHERE project_id=? AND path=? COLLATE NOCASE", (pid, path)).fetchone():
-                        raise HTTPException(409, f"Name already exists in this project: {path}")
+                    if hit := tree.taken(con, pid, path):
+                        raise HTTPException(409, f"Name already exists in this project: {hit}")
                     project_files.put(con, pid, path, content, backups)
+                for doc_folder, title, text in docs:
+                    tree.check_free(con, pid, doc_folder, title)
+                    did = db.new_id("d_")
+                    con.execute("INSERT INTO docs(id,owner,title,content,folder,project_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                                (did, owner, title, text, doc_folder, pid, now, now))
+                    created.append(did)
+                for d in dirs:
+                    parts = d.split("/")
+                    for i in range(1, len(parts) + 1):
+                        con.execute("INSERT OR IGNORE INTO project_folders VALUES (?,?,?)", (pid, "/".join(parts[:i]), now))
+                main = pick_main(docs, {posixpath.join(folder, n): c.decode("utf-8", errors="replace") for n, c in files if n not in documents},
+                                 folder, con.execute("SELECT title FROM projects WHERE id=?", (pid,)).fetchone()[0])
+                if main >= 0:
+                    if project_id:
+                        tree.adopt_main(con, pid, created[main])
+                    else:
+                        con.execute("UPDATE projects SET main_doc=? WHERE id=?", (created[main], pid))
+                main_doc, main_path = tree.main_path(con, pid)
                 quota.check_quota(owner, 0, con)
         except sqlite3.IntegrityError as e:
             project_files.undo(backups)
@@ -178,10 +226,10 @@ def import_project_zip(user: str, data: bytes, documents: list[str], *, folder: 
         except Exception:
             project_files.undo(backups)
             raise
-    quota.invalidate_quota_cache(owner)
     if git and not project_id:  # a whole project with its Git history: keep history, remote and branch
         from backend.services import project_git
         project_git.adopt(pid, git)
     projects.notify(pid)
     notify_sidebar(user)
-    return {"project_id": pid, "documents": created, "id": created[0] if created else "", "files": len(files) - len(docs)}
+    chosen = created[main] if main >= 0 else ""
+    return {"project_id": pid, "documents": created, "id": chosen, "main": main_doc, "main_path": main_path, "files": len(files) - len(docs)}

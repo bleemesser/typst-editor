@@ -7,6 +7,8 @@ to agent_log. Failures reach the agent as JSON {code, message, hint, ...}.
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 from typing import Literal
@@ -24,9 +26,10 @@ from backend import mcp_fs as fs
 
 log = logging.getLogger("typst.mcp")
 
-INSTRUCTIONS = """Typst documents in projects. Each project is one file tree: documents (/{Project}/{folder}/{Document}; a document IS
-its title) and files at their paths (/P/Chapters/part.typ, /P/img/a.png). Quoted paths in a document or .typ file are
-relative to its folder ("../img/a.png"; "/img/a.png" from the project root). Proposals live under /P/.proposals/, private
+INSTRUCTIONS = """Typst documents in projects. Each project is one file tree of files at their paths (/P/Chapters/part.typ,
+/P/img/a.png). Documents are .typ files with their own preview, shares and comments (ls marks them kind "doc"; main:true is the
+main document that the project opens and exports). Quoted paths in a .typ file are relative to its folder ("../img/a.png";
+"/img/a.png" from the project root), and a document can #include another .typ file or document. Proposals live under /P/.proposals/, private
 templates under /.templates/, deleted things under /.trash/. Foreign projects are "Title@owner". Start with ls.
 Work: ls -> read(outline=true) -> edit/write -> render (errors) -> render(pages=...) to look -> export.
 Pass base_version (from read) when overwriting. Send related changes as ONE package: in shared projects and for reviewer keys
@@ -92,7 +95,7 @@ def _auth() -> tuple[fs.Ctx, str, str]:
     if _proxy_trusted(req) and req.headers.get("x-forwarded-proto"):
         scheme = req.headers["x-forwarded-proto"].split(",")[-1].strip()
     base = f"{scheme}://{req.headers.get('host', req.url.netloc)}"
-    ctx = fs.Ctx(user=hit["user"], cap=hit["role"], author=(hit.get("key_name") or "").strip() or hit["user"], mode=hit.get("mode", "auto"))
+    ctx = fs.Ctx(user=hit["user"], cap=hit["role"], author=(hit.get("key_name") or "").strip() or hit["user"], mode=hit.get("mode", "auto"), key_id=hit["id"])
     return ctx, hit["id"], base
 
 
@@ -110,14 +113,17 @@ def _log(key_id: str, tool: str, path: str, ok: bool) -> None:
 
 
 async def _run(tool: str, path: str, call):
-    ctx, key_id, base = _auth()
+    """Authenticate, run the tool and log it. Synchronous tool bodies (DB, disk) run in a worker;
+    an async tool returns a coroutine there, which then runs on the loop."""
+    ctx, key_id, base = await asyncio.to_thread(_auth)
     try:
-        out = call(ctx, base)
-        out = await out if hasattr(out, "__await__") else out
+        out = await fs.run_tool(call, ctx, base)
+        if inspect.isawaitable(out):
+            out = await out
     except HTTPException as e:
-        _log(key_id, tool, path, False)
+        await asyncio.to_thread(_log, key_id, tool, path, False)
         raise _fail(e) from None
-    _log(key_id, tool, path, True)
+    await asyncio.to_thread(_log, key_id, tool, path, True)
     return out
 
 
@@ -139,9 +145,9 @@ async def read(path: str, offset: int = 1, limit: int = 0, outline: bool = False
 
 @mcp.tool()
 async def write(path: str, content: str | None = None, content_base64: str = "", copy_from: str = "", base_version: str = "",
-                force: bool = False, package: str = "") -> dict:
-    """Create or overwrite. /Project = new project; /P/Folder/ = folder; /P/Folder/Name (no suffix) = document; /P/Folder/file.typ or /P/img/a.png = project file (content_base64 for binaries); /.templates/x.typ = template. copy_from=<path> copies server-side (also across projects). Overwriting needs base_version from read (or force=true). In shared projects this becomes a proposal."""
-    return await _run("write", path, lambda c, b: fs.write(c, path, content, content_base64, copy_from, base_version, force, package))
+                force: bool = False, package: str = "", main: bool = False) -> dict:
+    """Create or overwrite. /Project = new project; /P/Folder/ = folder; /P/Folder/Name (no suffix) = the document Name.typ; /P/Folder/file.typ or /P/img/a.png = project file (content_base64 for binaries); /.templates/x.typ = template. main=true makes the .typ file the main document (a plain .typ file becomes a document first). The first document of a project without one becomes main. copy_from=<path> copies server-side (also across projects). Overwriting needs base_version from read (or force=true). In shared projects this becomes a proposal."""
+    return await _run("write", path, lambda c, b: fs.write(c, path, content, content_base64, copy_from, base_version, force, package, main))
 
 
 @mcp.tool()
@@ -152,7 +158,7 @@ async def edit(path: str, edits: list[Edit], base_version: str = "", package: st
 
 @mcp.tool()
 async def move(path: str, to: str, fix_refs: bool = True, package: str = "") -> dict:
-    """Rename or move inside one project: a document (new title and/or folder), a file, a folder (end both paths with /; to a folder path keeps the name), a project (/NewTitle), a template, or restore /.trash/<id> (to="/"; it returns to its original place). A .typ file moved to a document path (no suffix) becomes a document, a document moved to a .typ path becomes a file. Quoted references to a moved file are rewritten when fix_refs is true."""
+    """Rename or move inside one project: a document or file (to another path; a document keeps the .typ suffix), a folder (end both paths with /; to a folder path keeps the name), a project (/NewTitle), a template, or restore /.trash/<id> (to="/"; it returns to its original place). Quoted references to a moved document or file are rewritten when fix_refs is true."""
     return await _run("move", path, lambda c, b: fs.move(c, path, to, fix_refs, package))
 
 
@@ -196,7 +202,7 @@ async def comment(path: str, text: str = "", quote: str = "", line: int = 0, rep
 @mcp.tool()
 async def propose(project: str, ops: list[Op], title: str = "", package: str = "") -> dict:
     """Hand in related changes as ONE proposal package: ops are write, edit, move or delete on paths of that project (same arguments as the tools). The server works out the hunks; humans accept single hunks, files or all. Use package=<id> to add to or correct your package; delete it via delete(/P/.proposals/<id>)."""
-    async def call(c: fs.Ctx, b: str):
+    def call(c: fs.Ctx, b: str):
         node = fs.resolve(c, project)
         if node["kind"] != "project":
             raise fs.err(400, "bad_path", "project must be a project path like /Report")
@@ -211,7 +217,7 @@ async def propose(project: str, ops: list[Op], title: str = "", package: str = "
                 internal += fs.move_ops(c, o.path, o.to)
             else:
                 internal.append({"op": "delete", "path": o.path})
-        return await mcp_review.propose(c, node["project_id"], internal, title, package)
+        return mcp_review.propose(c, node["project_id"], internal, title, package)
 
     return await _run("propose", project, call)
 

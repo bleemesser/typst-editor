@@ -2,7 +2,7 @@
 
 Queue items are strings: "sidebar" (legacy list refresh) or
 "<type>:<doc_id>" / "<type>" for typed events. Types: comment, file,
-member, notification.
+member, notification, and project (data is the project id).
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ log = logging.getLogger("typst.main")
 
 _SIDEBAR_Q: dict[str, set] = {}  # user -> {(loop, queue)} live /api/events streams (single worker)
 
-EVENT_TYPES = ("sidebar", "comment", "file", "member", "notification")
+EVENT_TYPES = ("sidebar", "comment", "file", "member", "notification", "project")
 
 # Typed events are never coalesced (each one crosses the stream); only the
 # idempotent sidebar refresh collapses. Cap guards a stuck consumer.

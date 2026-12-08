@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from backend import auth, db, deps, sync
 from backend.constants import INVITE_SECONDS
 from backend.schemas import InviteNew, JoinBody, Share
-from backend.services import notifications, projects
+from backend.services import notifications, project_files, projects
 from backend.services.sidebar import notify_sidebar
 
 router = APIRouter()
@@ -31,18 +31,15 @@ async def share_doc(doc_id: str, b: Share, req: Request, user: str = Depends(dep
             raise HTTPException(403, "Only owner can invite")
         if not con.execute("SELECT 1 FROM users WHERE name=?", (b.username,)).fetchone():
             raise HTTPException(400, "Sharing failed")
-        prev = con.execute("SELECT role FROM shares WHERE doc_id=? AND username=?",
+        prev = con.execute("SELECT role, via FROM shares WHERE doc_id=? AND username=?",
                            (doc_id, b.username)).fetchone()
-        con.execute("INSERT INTO shares (doc_id, username, role) VALUES (?,?,?) "
+        con.execute("INSERT INTO shares (doc_id, username, role, via) VALUES (?,?,?,'') "
                     "ON CONFLICT (doc_id, username) DO UPDATE SET role=excluded.role",
                     (doc_id, b.username, b.role))
-        if prev and prev["role"] != b.role:
-            if b.role == "reviewer" and prev["role"] == "editor":
-                downgraded = True
-                # invites carry no username (token -> doc + role), so per-user delete
-                # is impossible without migration; wipe editor links fail-closed.
-                con.execute("DELETE FROM invites WHERE doc_id=? AND role='editor'",
-                            (doc_id,))
+        project_files.init_guest_refs(con, doc_id)
+        if prev and prev["role"] == "editor" and b.role == "reviewer":
+            downgraded = True
+            drop_doc_invites(con, doc_id, prev["via"], editor_only=True)
     sync.drop_role_cache(b.username)
     if downgraded:
         await sync.kick_user(doc_id, b.username)
@@ -58,20 +55,15 @@ async def unshare_doc(doc_id: str, username: str, req: Request, user: str = Depe
     deps.limited(req, "share")
     if deps.need_access(user, doc_id) != "owner":
         raise HTTPException(403, "Only owner can remove")
-    # Single tx with the owner check on the tx connection (the outer
-    # need_access is a fast-path only). Only wipe invites when a share
-    # row was actually removed — unsharing a never-shared username must not
-    # nuke every pending link (fail-closed wipe stays for real removals, and
-    # per-invite attribution would need a migration, which is out of scope).
+    # single tx with the owner check on the tx connection (the outer need_access is a fast path only)
     with db.tx() as con:
         if deps._tx_role(con, user, doc_id) != "owner":
             raise HTTPException(403, "Only owner can remove")
-        cur = con.execute("DELETE FROM shares WHERE doc_id=? AND username=?", (doc_id, username))
-        if cur.rowcount == 0:
+        row = con.execute("SELECT via FROM shares WHERE doc_id=? AND username=?", (doc_id, username)).fetchone()
+        if not row:
             raise HTTPException(404, "Not shared")
-        # invites carry no username (token -> doc + role), so per-user delete is
-        # impossible without migration; wipe all links fail-closed (no rejoin).
-        con.execute("DELETE FROM invites WHERE doc_id=?", (doc_id,))
+        con.execute("DELETE FROM shares WHERE doc_id=? AND username=?", (doc_id, username))
+        drop_doc_invites(con, doc_id, row["via"])
     await sync.kick_user(doc_id, username)
     notify_sidebar(username)  # ex-sharee's list changed
     return {"ok": True}
@@ -178,6 +170,26 @@ def drop_project_invite(project_id: str, hint: str, req: Request, user: str = De
     return {"ok": True}
 
 
+def drop_doc_invites(con, doc_id: str, via: str | None, editor_only: bool = False) -> None:
+    """End the doc invite link a removed grant came through (`via`), so its holder cannot rejoin.
+
+    via '' is a direct share (no link to end). via None is a grant from before links were recorded:
+    every link of the document ends (only editor links with editor_only).
+    """
+    if via:
+        con.execute("DELETE FROM invites WHERE doc_id=? AND token=?" + (" AND role='editor'" if editor_only else ""), (doc_id, via))
+    elif via is None:
+        con.execute("DELETE FROM invites WHERE doc_id=?" + (" AND role='editor'" if editor_only else ""), (doc_id,))
+
+
+def drop_project_invites(con, project_id: str, via: str | None, editor_only: bool = False) -> None:
+    """Project counterpart of drop_doc_invites."""
+    if via:
+        con.execute("DELETE FROM project_invites WHERE project_id=? AND token=?" + (" AND role='editor'" if editor_only else ""), (project_id, via))
+    elif via is None:
+        con.execute("DELETE FROM project_invites WHERE project_id=?" + (" AND role='editor'" if editor_only else ""), (project_id,))
+
+
 def _invite_cut() -> str:
     return (datetime.now(UTC) - timedelta(seconds=INVITE_SECONDS)).isoformat()
 
@@ -199,8 +211,8 @@ def redeem(con, token: str, user: str) -> dict:
             raise HTTPException(410, "In trash - restore first")
         # Never an upgrade: an existing member keeps their role (like doc invites).
         added = p["owner"] != user and con.execute(
-            "INSERT INTO project_members (project_id, username, role) VALUES (?,?,?) "
-            "ON CONFLICT (project_id, username) DO NOTHING", (pid, user, inv["role"])).rowcount == 1
+            "INSERT INTO project_members (project_id, username, role, via) VALUES (?,?,?,?) "
+            "ON CONFLICT (project_id, username) DO NOTHING", (pid, user, inv["role"], h)).rowcount == 1
         first = con.execute("SELECT id FROM docs WHERE project_id=? AND trashed=0 ORDER BY folder, title LIMIT 1",
                             (pid,)).fetchone()
         return {"id": first["id"] if first else None, "project": pid,
@@ -214,8 +226,9 @@ def redeem(con, token: str, user: str) -> dict:
     if d["trashed"]:
         raise HTTPException(410, "In trash - restore first")
     if d["owner"] != user:
-        con.execute("INSERT INTO shares (doc_id, username, role) VALUES (?,?,?) "
-                    "ON CONFLICT (doc_id, username) DO NOTHING", (inv["doc_id"], user, inv["role"]))
+        con.execute("INSERT INTO shares (doc_id, username, role, via) VALUES (?,?,?,?) "
+                    "ON CONFLICT (doc_id, username) DO NOTHING", (inv["doc_id"], user, inv["role"], h))
+        project_files.init_guest_refs(con, inv["doc_id"])
     return {"id": inv["doc_id"]}
 
 
@@ -229,11 +242,6 @@ def joined(res: dict, user: str) -> dict:
         notifications.notify_share(note[0], user, project_id=res["project"], role=note[1], joined=True)
         projects.notify(res["project"])
     return res
-
-
-@router.post("/api/join/{token}")
-def join_doc(token: str, req: Request, user: str = Depends(deps.me)) -> dict:
-    raise HTTPException(410, "Use POST /api/join with body")
 
 
 @router.post("/api/join")

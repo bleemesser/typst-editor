@@ -207,47 +207,6 @@ def test_rehash_on_login_upgrades_old_hash(c):
     assert int(new_hash.split("$", 3)[1]) >= 600_000
 
 
-def test_avatar_set_delete_invalidate_quota_cache(c, monkeypatch):
-    """Avatar set/delete drop the WS quota verdict (R1 blocker 2 contract).
-
-    Prime the short-lived quota cache, verify the cached verdict is served
-    without a recheck, then prove avatar set AND delete each force a recheck
-    (cache-miss counter on services.quota.is_over_quota).
-    """
-    import base64 as _b64
-
-    from backend.services import quota as _quota_svc
-
-    register_user(c, "alice")
-    login(c, "alice")
-    did = make_doc(c, "Q", content="x")
-    calls = {"n": 0}
-
-    def _counting(user):
-        calls["n"] += 1
-        return False
-
-    monkeypatch.setattr(_quota_svc, "is_over_quota", _counting)
-    assert sync._quota_ok_sync(did) is True
-    assert calls["n"] == 1
-    # Fresh cache entry: served without a recheck.
-    assert sync._quota_ok_sync(did) is True
-    assert calls["n"] == 1
-    # Avatar set invalidates -> next flush path rechecks.
-    img = "data:image/png;base64," + _b64.b64encode(b"fakepngdata").decode()
-    r = c.post("/api/me/avatar", json={"img": img})
-    assert r.status_code == 200, r.text
-    assert "alice" not in sync._quota_cache
-    assert sync._quota_ok_sync(did) is True
-    assert calls["n"] == 2
-    # Avatar delete invalidates too.
-    r = c.delete("/api/me/avatar")
-    assert r.status_code == 200, r.text
-    assert "alice" not in sync._quota_cache
-    assert sync._quota_ok_sync(did) is True
-    assert calls["n"] == 3
-
-
 def test_new_hash_uses_600k_rounds():
     h = auth.hash_password("pass1234")
     assert h.split("$", 3)[1] == str(auth.CURRENT_ROUNDS)
@@ -327,7 +286,6 @@ def test_b2_writer_flusher_consistent(c):
         futs += [ex.submit(_flusher) for _ in range(NF)]
         for f in _fut.as_completed(futs, timeout=30):
             f.result()
-    sync._quota_cache.clear()
     sync.flush_all()
     live = sync.room_text(did) or ""
     for i in range(NW):
@@ -477,8 +435,7 @@ def test_b4_quota_persist_under_over(c, monkeypatch):
         r.text_len = len(text)
 
     # Under-quota persistiert (beide Pfade: persist + flush_all).
-    sync._quota_cache.clear()
-    monkeypatch.setattr(_qs, "is_over_quota", lambda _u: False)
+    monkeypatch.setattr(_qs, "quota_cap", lambda: 10**12)
     _dirty("under-ok")
     assert sync.persist(did) is True
     assert _db_content(did) == "under-ok"
@@ -489,8 +446,7 @@ def test_b4_quota_persist_under_over(c, monkeypatch):
     assert _db_content(did) == "under-ok2"
     assert sync.save_status(did)["quota_blocked"] is False
     # Over-quota: weder persistiert noch gedroppt (dirty + sichtbarer Status).
-    sync._quota_cache.clear()
-    monkeypatch.setattr(_qs, "is_over_quota", lambda _u: True)
+    monkeypatch.setattr(_qs, "quota_cap", lambda: 0)
     _dirty("over-blocked-content")
     assert sync.persist(did) is False
     assert _db_content(did) == "under-ok2"

@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
+import posixpath
 import secrets
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from backend import auth, db, deps
+from backend.constants import READ_LINKS_MAX
+from backend.services import project_files
 
 log = logging.getLogger("typst.main")
 
@@ -43,7 +48,7 @@ def check_read_token(token: str) -> dict:
                 con.execute("DELETE FROM read_tokens WHERE token_hash=?", (auth.sha(tok),))
                 con.commit()
                 raise HTTPException(404, "Link invalid")
-        d = con.execute("SELECT id, title, content, owner, updated_at, trashed FROM docs WHERE id=?",
+        d = con.execute("SELECT id, title, content, owner, updated_at, trashed, folder, project_id FROM docs WHERE id=?",
                         (row["doc_id"],)).fetchone()
         if not d:
             raise HTTPException(404, "Doc gone")
@@ -51,7 +56,7 @@ def check_read_token(token: str) -> dict:
             # 404 like a dead link: no validity oracle for the unauthenticated.
             raise HTTPException(404, "Link invalid")
         return {"id": d["id"], "title": d["title"], "content": d["content"],
-                "owner": d["owner"], "updated_at": d["updated_at"]}
+                "owner": d["owner"], "updated_at": d["updated_at"], "folder": d["folder"], "project_id": d["project_id"]}
     finally:
         con.close()
 
@@ -70,6 +75,9 @@ def make_read_token(doc_id: str, b: ReadTokenNew, req: Request, user: str = Depe
         exp = (datetime.now(UTC) + timedelta(days=min(b.expires_in_days, READ_TOKEN_DAYS_MAX))).isoformat()
     con = db.connect()
     try:
+        con.execute("DELETE FROM read_tokens WHERE doc_id=? AND expires_at<>'' AND expires_at<?", (doc_id, now))
+        if con.execute("SELECT COUNT(*) FROM read_tokens WHERE doc_id=?", (doc_id,)).fetchone()[0] >= READ_LINKS_MAX:
+            raise HTTPException(400, "Too many read links")
         con.execute("INSERT INTO read_tokens (token_hash, doc_id, hint, created_at, expires_at) "
                     "VALUES (?,?,?,?,?)", (auth.sha(tok), doc_id, hint, now, exp))
         con.commit()
@@ -118,4 +126,32 @@ def read_public(token: str, req: Request) -> dict:
     # bucket, so a hot link cannot starve other readers (RATE_READ_PER_MIN,
     # default 30/min, via deps.limited scope "read").
     deps.limited(req, "read", key=(token or "")[:16])
-    return check_read_token(token)
+    d = check_read_token(token)
+    allowed, rows = _shared_files(d)
+    return {**{k: v for k, v in d.items() if k != "project_id"},
+            "files": [{"path": r["path"], "version": r["version"]} for r in rows if r["path"] in allowed]}
+
+
+@router.get("/api/r/{token}/files/{path:path}")
+def read_public_file(token: str, path: str, req: Request) -> Response:
+    """Serve a project file that the shared document may read (the guest rule of project_files.visible)."""
+    deps.limited(req, "read", key=(token or "")[:16])
+    d = check_read_token(token)
+    allowed, _rows = _shared_files(d)
+    if path not in allowed:
+        raise HTTPException(404, "File not found")
+    data = project_files.read(d["project_id"], path)
+    name = posixpath.basename(path)
+    mime = "application/octet-stream" if name.lower().endswith(".svg") else mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return Response(data, media_type=mime, headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}",
+                                                    "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+
+def _shared_files(d: dict) -> tuple[set[str], list]:
+    if not d["project_id"]:
+        return set(), []
+    con = db.connect()
+    try:
+        return project_files.doc_reach(con, d["id"]), project_files.listing(con, d["project_id"])
+    finally:
+        con.close()

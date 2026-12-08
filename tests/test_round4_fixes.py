@@ -4,7 +4,7 @@ import datetime
 import io
 import zipfile
 
-from conftest import login, make_doc, put_file, register_user
+from conftest import docs_in, login, make_doc, put_file, register_user
 
 from backend import constants, db
 from backend.services import project_history
@@ -174,7 +174,7 @@ def test_selected_drift_marks_stale_instead_of_409(c):
     assert c.get(f"/api/docs/{did}").json()["content"] == "alpha gamma\n"
 
 
-def test_whole_package_accept_stays_hard_409_with_occurrence_hint(c):
+def test_whole_package_accept_stays_hard_409_when_the_passage_was_edited(c):
     register_user(c, "bob")
     pid, did = project(c, "alpha beta tail\n")
     member(c, pid, "bob", "reviewer")
@@ -187,7 +187,7 @@ def test_whole_package_accept_stays_hard_409_with_occurrence_hint(c):
     response = c.post(f"/api/projects/{pid}/proposals/{pack['id']}/accept",
                       json={"revision": pack["revision"]})
     assert response.status_code == 409
-    assert "2 occurrences" in response.json()["detail"], response.text
+    assert "Original passage changed" in response.json()["detail"], response.text
     assert c.get(f"/api/docs/{did}").json()["content"] == "beta tail beta\n"
 
 
@@ -246,7 +246,7 @@ def test_zip_import_respects_existing_file_names(c):
 # --- #6 open review packages in the topbar summary ---------------------------
 
 def proj_package(c, pid, title="Review", old="x", new="y", content="x"):
-    did = c.get(f"/api/projects/{pid}").json()["documents"][0]["id"]
+    did = docs_in(c.get(f"/api/projects/{pid}").json())[0]["id"]
     body = {"kind": "document", "doc_id": did, "path": "main.typ", "action": "modify",
             "base": content, "content": content.replace(old, new),
             "changes": [{"old_string": old, "new_string": new}]}

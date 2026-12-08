@@ -12,35 +12,13 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parent
 ROOT = BACKEND_DIR.parent
 SCHEMA_PATH = BACKEND_DIR / "schema.sql"
-try:
-    from backend.config import load as _load
-    DB_PATH = _load().DATA_DIR / "app.db"
-except Exception:
-    DB_PATH = ROOT / "data" / "app.db"
-
-# Startup default (backwards compat); get_db_path() below is the live view.
-_STARTUP_DB_PATH = DB_PATH
 
 
 def get_db_path() -> Path:
-    """Live DB location: current DATA_DIR unless DB_PATH was overridden.
+    """Return the SQLite file inside the configured DATA_DIR."""
+    from backend import config
 
-    Tests monkeypatch db.DB_PATH for tmp isolation; honor that override.
-    Otherwise follow config.load().DATA_DIR so a later DATA_DIR change
-    stays consistent with get_files_dir().
-    """
-    try:
-        from backend import config as _cfg
-
-        live = _cfg.load().DATA_DIR / "app.db"
-    except Exception:
-        return DB_PATH
-    try:
-        if DB_PATH != _STARTUP_DB_PATH:
-            return DB_PATH
-    except Exception:
-        return DB_PATH
-    return live
+    return config.load().DATA_DIR / "app.db"
 
 
 def now_iso() -> str:
@@ -122,12 +100,17 @@ def backup_before_migrate(con: sqlite3.Connection, done: set[int]) -> Path | Non
     return target
 
 
+_AFTER_COMMIT: dict[int, list[Callable[[], None]]] = {}
+
+
 @contextmanager
 def tx() -> Iterator[sqlite3.Connection]:
     # One transaction, one owner: BEGIN IMMEDIATE on entry, commit on clean
     # exit, ROLLBACK on any error (HTTPException included). Callers map
     # OperationalError to 503; no manual ROLLBACKs inside the block.
     con = connect()
+    hooks: list[Callable[[], None]] = []
+    _AFTER_COMMIT[id(con)] = hooks
     try:
         con.execute("BEGIN IMMEDIATE")
         yield con
@@ -139,7 +122,22 @@ def tx() -> Iterator[sqlite3.Connection]:
             pass
         raise
     finally:
+        _AFTER_COMMIT.pop(id(con), None)
         con.close()
+    for fn in hooks:
+        try:
+            fn()
+        except Exception as e:
+            logging.getLogger(__name__).warning("after-commit hook failed: %s", e)
+
+
+def after_commit(con: sqlite3.Connection, fn: Callable[[], None]) -> None:
+    """Run `fn` once the tx() transaction of `con` commits, never after a rollback. Outside tx() run it now."""
+    hooks = _AFTER_COMMIT.get(id(con))
+    if hooks is None:
+        fn()
+    else:
+        hooks.append(fn)
 
 
 def _cols(con: sqlite3.Connection, table: str) -> set[str]:
@@ -197,8 +195,7 @@ def _migrate_v7(con: sqlite3.Connection) -> None:
 
 
 def _migrate_v8(con: sqlite3.Connection) -> None:
-    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_owner_title "
-                "ON docs(owner, title COLLATE NOCASE)")
+    # no unique title index here: old data can hold case duplicates, and v18 replaces it per project
     con.execute("CREATE INDEX IF NOT EXISTS idx_shares_user ON shares(username, doc_id)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_shares_doc ON shares(doc_id)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_docs_updated ON docs(updated_at)")
@@ -351,16 +348,71 @@ def _migrate_v15(con: sqlite3.Connection) -> None:
 
 
 def _migrate_v16(con: sqlite3.Connection) -> None:
-    from backend.services import projects
     con.execute("CREATE TABLE IF NOT EXISTS legacy_project_folders (owner TEXT NOT NULL, folder TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, PRIMARY KEY(owner,folder))")
     for d in con.execute("SELECT id FROM docs WHERE project_id IS NULL ORDER BY owner,folder,trashed,id").fetchall():
-        projects.attach_doc(con, d["id"], check_quota=False)
+        _v16_attach(con, d["id"])
     for f in con.execute("SELECT owner,name FROM folders WHERE kind='doc'").fetchall():
         title = f["name"].split("/")[0]
         if not con.execute("SELECT 1 FROM legacy_project_folders WHERE owner=? AND folder=?", (f["owner"], title)).fetchone():
-            pid = projects.create(con, f["owner"], title)
+            pid = _v16_project(con, f["owner"], title)
             con.execute("INSERT INTO legacy_project_folders VALUES (?,?,?)", (f["owner"], title, pid))
     con.execute("DELETE FROM folders WHERE kind='doc'")
+
+
+def _v16_project(con: sqlite3.Connection, owner: str, title: str, archived: bool = False) -> str:
+    base, suffix = title, 2
+    while con.execute("SELECT 1 FROM projects WHERE owner=? AND title=? COLLATE NOCASE", (owner, title)).fetchone():
+        tail = f" ({suffix})"
+        title = base[:100 - len(tail)] + tail
+        suffix += 1
+    pid = new_id("p_")
+    con.execute("INSERT INTO projects(id,owner,title,created_at,archived) VALUES (?,?,?,?,?)", (pid, owner, title, now_iso(), int(archived)))
+    return pid
+
+
+def _v16_attach(con: sqlite3.Connection, doc_id: str) -> None:
+    # a project per top folder (or per document), with the private templates the text quotes copied in
+    import hashlib
+    import posixpath
+    import re
+
+    from backend.services.docfiles import safe_name, store
+
+    quoted = re.compile(r'"([^"\n]{1,240})"')
+    d = con.execute("SELECT * FROM docs WHERE id=?", (doc_id,)).fetchone()
+    title = d["folder"].split("/")[0] if d["folder"] else d["title"]
+    pid = None
+    if d["folder"]:
+        row = con.execute("SELECT project_id FROM legacy_project_folders WHERE owner=? AND folder=?", (d["owner"], title)).fetchone()
+        pid = row[0] if row else None
+        pid = pid or _v16_project(con, d["owner"], title, bool(d["trashed"]))
+        con.execute("INSERT OR IGNORE INTO legacy_project_folders VALUES (?,?,?)", (d["owner"], title, pid))
+    pid = pid or _v16_project(con, d["owner"], title, bool(d["trashed"]))
+    folder = d["folder"].partition("/")[2]
+    shelf = {r[0]: r[1] for r in con.execute("SELECT name,content FROM templates WHERE owner=?", (d["owner"],))}
+    present = {r[0].casefold() for r in con.execute("SELECT path FROM project_files WHERE project_id=?", (pid,))}
+    added: dict[str, str] = {}
+    queue = [(folder, d["content"] or "")]
+    while queue and len(added) < 500:
+        base, text = queue.pop()
+        for m in quoted.finditer(text):
+            raw = m.group(1).strip().replace("\\", "/")
+            p = posixpath.normpath(raw.lstrip("/") if raw.startswith("/") else posixpath.join(base or "", raw)) if raw else ""
+            path = None if p in ("", ".", "..") or p.startswith("../") else p
+            name = m.group(1).strip().lstrip("/")
+            if name in shelf and path and path.casefold() not in present and path not in added:
+                added[path] = shelf[name]
+                if path.lower().endswith(".typ"):
+                    queue.append((posixpath.dirname(path), shelf[name]))
+    for path, content in added.items():
+        path = safe_name(path, new=False)
+        data = content.encode()
+        store.put(pid, path, data)
+        con.execute("INSERT OR REPLACE INTO project_files(project_id,path,size,mtime,type,version,updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (pid, path, len(data), time.time(), posixpath.splitext(path)[1].lower(), hashlib.sha256(data).hexdigest()[:16], now_iso()))
+    con.execute("UPDATE docs SET project_id=?,folder=? WHERE id=?", (pid, folder, doc_id))
+    if not d["trashed"]:
+        con.execute("UPDATE projects SET archived=0 WHERE id=?", (pid,))
 
 
 def _migrate_v17(con: sqlite3.Connection) -> None:
@@ -527,7 +579,7 @@ def _migrate_v34(con: sqlite3.Connection) -> None:
 
     from backend import deps
     from backend.services import project_files as pf
-    from backend.services import resources, snapshots, trash
+    from backend.services import resources
     from backend.services.docfiles import file_type, store
 
     has_files, has_res = bool(_cols(con, "files")), bool(_cols(con, "project_resources"))
@@ -610,7 +662,8 @@ def _migrate_v34(con: sqlite3.Connection) -> None:
                     text = data.decode("utf-8", errors="surrogateescape")
                     data = pf.legacy_refs(text, posixpath.dirname(old), posixpath.dirname(new), local, module_map).encode("utf-8", errors="surrogateescape")
                 if d["trashed"]:
-                    trash.archive(con, owner, "file", new, data, project_id=pid, doc_id=d["id"])  # goes with the document when it is purged
+                    con.execute("INSERT INTO trash_entries (id,owner,kind,project_id,doc_id,name,content,line,folder,created_at) "
+                                "VALUES (?,?,'file',?,?,?,?,'','',?)", (new_id("tr_"), owner, pid, d["id"], new, data, now_iso()))  # goes with the document when it is purged
                 else:
                     add(pid, new, data)
             folder = folders[d["id"]]
@@ -623,7 +676,8 @@ def _migrate_v34(con: sqlite3.Connection) -> None:
             if fixed != text:
                 con.execute("INSERT INTO snapshots (id, doc_id, content, label, created_at) VALUES (?,?,?,?,?)",
                             (new_id("s_"), d["id"], text, "project-files migration", now_iso()))
-                snapshots.prune_snaps(con, d["id"])
+                con.execute("DELETE FROM snapshots WHERE doc_id=? AND id NOT IN "
+                            "(SELECT id FROM snapshots WHERE doc_id=? ORDER BY created_at DESC, rowid DESC LIMIT 50)", (d["id"], d["id"]))
                 con.execute("UPDATE docs SET content=?,yjs=? WHERE id=?", (fixed, pf.yjs_with(yjs, fixed), d["id"]))
     for t in old_trash:
         if t["kind"] == "resource" or not t["doc_id"]:
@@ -762,11 +816,91 @@ def _migrate_v45(con: sqlite3.Connection) -> None:
     con.execute("CREATE INDEX IF NOT EXISTS idx_comments_path ON comments(path) WHERE path<>''")
 
 
+def _migrate_v46(con: sqlite3.Connection) -> None:
+    import json
+    import posixpath
+    import re
+
+    # trusted guest references (services/project_files.note_doc_save), seeded from the text as stored now
+    if "guest_refs" not in _cols(con, "docs"):
+        con.execute("ALTER TABLE docs ADD COLUMN guest_refs TEXT")
+    # the invite token hash a grant came through: '' direct, NULL unknown (granted before this column)
+    for table in ("shares", "project_members"):
+        if "via" not in _cols(con, table):
+            con.execute(f"ALTER TABLE {table} ADD COLUMN via TEXT")
+    if "project_id" not in _cols(con, "docs"):
+        return
+    quoted = re.compile(r'"([^"\n]{1,240})"')
+    for d in con.execute("SELECT id,folder,content FROM docs WHERE project_id IS NOT NULL AND guest_refs IS NULL").fetchall():
+        refs = set()
+        for m in quoted.finditer(d["content"] or ""):
+            raw = m.group(1).strip().replace("\\", "/")
+            if not raw:
+                continue
+            p = posixpath.normpath(raw.lstrip("/") if raw.startswith("/") else posixpath.join(d["folder"] or "", raw))
+            if p not in ("", ".", "..") and not p.startswith("../"):
+                refs.add(p)
+        con.execute("UPDATE docs SET guest_refs=? WHERE id=?", (json.dumps(sorted(refs)), d["id"]))
+
+
+def _migrate_v47(con: sqlite3.Connection) -> None:
+    if "ui_language" not in _cols(con, "users"):
+        con.execute("ALTER TABLE users ADD COLUMN ui_language TEXT NOT NULL DEFAULT 'auto'")
+
+
+_DOC_PATH_SQL = "lower(CASE WHEN {t}.folder='' THEN {t}.title||'.typ' ELSE {t}.folder||'/'||{t}.title||'.typ' END)"
+
+
+def _migrate_v48(con: sqlite3.Connection) -> None:
+    import posixpath
+
+    from backend.services.tree import place_docs, stored_title
+
+    log = logging.getLogger(__name__)
+    if "main_doc" not in _cols(con, "projects"):
+        con.execute("ALTER TABLE projects ADD COLUMN main_doc TEXT NOT NULL DEFAULT ''")
+    if "project_id" not in _cols(con, "docs"):
+        return
+    for p in con.execute("SELECT id,title,main_doc FROM projects").fetchall():
+        pid = p["id"]
+        files = [r[0] for r in con.execute("SELECT path FROM project_files WHERE project_id=?", (pid,))]
+        folders = [r[0] for r in con.execute("SELECT path FROM project_folders WHERE project_id=?", (pid,))]
+        docs = con.execute("SELECT id,title,folder,trashed FROM docs WHERE project_id=? ORDER BY trashed,created_at,id", (pid,)).fetchall()
+        live = [d for d in docs if not d["trashed"]]
+        spots = dict(zip((d["id"] for d in live), place_docs([(d["folder"] or "", d["title"]) for d in live], files, folders), strict=True))
+        for d in docs:
+            folder, stem = spots.get(d["id"], (d["folder"] or "", stored_title(d["title"])))
+            if stem != d["title"] or folder != (d["folder"] or ""):
+                log.info("v48 renamed document %s: %r -> %r", d["id"], posixpath.join(d["folder"] or "", d["title"]), posixpath.join(folder, stem))
+                con.execute("UPDATE docs SET title=?,folder=? WHERE id=?", (stem, folder, d["id"]))
+        live = [d for d in con.execute("SELECT id,title,folder FROM docs WHERE project_id=? AND trashed=0 ORDER BY created_at,id", (pid,))]
+        if p["main_doc"] and any(d["id"] == p["main_doc"] for d in live):
+            continue
+        root = [d for d in live if not d["folder"]]
+        pick = (next((d for d in root if d["title"].casefold() == "main"), None)
+                or next((d for d in root if d["title"].casefold() == (p["title"] or "").casefold()), None)
+                or (root[0] if root else None) or (live[0] if live else None))
+        con.execute("UPDATE projects SET main_doc=? WHERE id=?", (pick["id"] if pick else "", pid))
+    con.execute("DROP INDEX IF EXISTS idx_docs_project_title")
+    con.execute("DROP INDEX IF EXISTS idx_docs_project_folder_title")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_docs_project_path ON docs(project_id, folder, title COLLATE NOCASE) "
+                "WHERE project_id IS NOT NULL AND trashed=0")
+    new_doc = _DOC_PATH_SQL.format(t="NEW")
+    files_vs_docs = ("SELECT RAISE(ABORT, 'path taken by a document') WHERE EXISTS (SELECT 1 FROM docs d WHERE d.project_id=NEW.project_id "
+                     f"AND d.trashed=0 AND {_DOC_PATH_SQL.format(t='d')}=lower(NEW.path))")
+    docs_vs_files = ("SELECT RAISE(ABORT, 'path taken by a file') WHERE NEW.project_id IS NOT NULL AND NEW.trashed=0 AND EXISTS "
+                     f"(SELECT 1 FROM project_files f WHERE f.project_id=NEW.project_id AND lower(f.path)={new_doc})")
+    con.execute(f"CREATE TRIGGER IF NOT EXISTS trg_files_vs_docs_ins BEFORE INSERT ON project_files BEGIN {files_vs_docs}; END")
+    con.execute(f"CREATE TRIGGER IF NOT EXISTS trg_files_vs_docs_upd BEFORE UPDATE OF path, project_id ON project_files BEGIN {files_vs_docs}; END")
+    con.execute(f"CREATE TRIGGER IF NOT EXISTS trg_docs_vs_files_ins BEFORE INSERT ON docs BEGIN {docs_vs_files}; END")
+    con.execute(f"CREATE TRIGGER IF NOT EXISTS trg_docs_vs_files_upd BEFORE UPDATE OF title, folder, trashed, project_id ON docs BEGIN {docs_vs_files}; END")
+
+
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4,
     _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8, _migrate_v9, _migrate_v10,
     _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27, _migrate_v28, _migrate_v29, _migrate_v30, _migrate_v31, _migrate_v32, _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36,
-    _migrate_v37, _migrate_v38, _migrate_v39, _migrate_v40, _migrate_v41, _migrate_v42, _migrate_v43, _migrate_v44, _migrate_v45,
+    _migrate_v37, _migrate_v38, _migrate_v39, _migrate_v40, _migrate_v41, _migrate_v42, _migrate_v43, _migrate_v44, _migrate_v45, _migrate_v46, _migrate_v47, _migrate_v48,
 )
 
 
@@ -890,8 +1024,9 @@ def get_room_state(doc_id: str) -> tuple[bytes | None, str]:
         con.close()
 
 
-def save_room(doc_id: str, yjs: bytes, text: str) -> None:
-    from backend.services import quota
+def save_room(doc_id: str, yjs: bytes, text: str, writers: frozenset[str] | None = None) -> None:
+    """Save a room's state. `writers` are the users whose edits this save holds, None when unknown."""
+    from backend.services import project_files, quota
 
     with tx() as con:
         row = con.execute("SELECT owner,content,yjs,trashed FROM docs WHERE id=?", (doc_id,)).fetchone()
@@ -899,9 +1034,9 @@ def save_room(doc_id: str, yjs: bytes, text: str) -> None:
             return
         extra = len(text.encode("utf-8")) + len(yjs) - len(row["content"].encode("utf-8")) - len(row["yjs"] or b'')
         quota.check_quota(row["owner"], extra, con)
+        project_files.note_doc_save(con, doc_id, row["content"], text, writers)
         con.execute("UPDATE docs SET yjs=?, content=?, updated_at=? WHERE id=?",
                     (yjs, text, now_iso(), doc_id))
-    quota.invalidate_quota_cache(row["owner"])
 
 
 def trashed_or_gone(doc_id: str) -> bool:

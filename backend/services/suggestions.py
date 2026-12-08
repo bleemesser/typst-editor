@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-import time
 
 from fastapi import HTTPException
 from pycrdt import Doc, Text
@@ -11,7 +10,7 @@ from pycrdt import Doc, Text
 from backend import db, deps, sync
 from backend.constants import MAX_TXT
 from backend.schemas import SuggestionNew
-from backend.services import quota
+from backend.services import project_files, quota
 
 log = logging.getLogger("typst.main")
 
@@ -29,11 +28,17 @@ def create(user: str, doc_id: str, change: SuggestionNew, author: str = "") -> d
 
 
 def create_batch(user: str, doc_id: str, changes: list[SuggestionNew], author: str = "") -> list[dict]:
+    """Store pending suggestions against the live text; the document itself does not change."""
     deps.need_access(user, doc_id)
-    room = sync.room(doc_id)
     results = []
-    with room.doc_lock:
-        current = str(room.doc.get("typst", type=Text))
+    with db.tx() as con:
+        if not db.role_on(con, user, doc_id):
+            raise HTTPException(404, "Document not found")
+        row = con.execute("SELECT owner,trashed,content FROM docs WHERE id=?", (doc_id,)).fetchone()
+        if row["trashed"]:
+            raise HTTPException(410, "In trash - restore first")
+        live = sync.room_text(doc_id)
+        current = row["content"] if live is None else live
         spans: list[tuple[int, int]] = []
         for change in changes:
             if change.old_string == change.new_string:
@@ -44,42 +49,37 @@ def create_batch(user: str, doc_id: str, changes: list[SuggestionNew], author: s
             if any(at < end and at + len(change.old_string) > start for start, end in spans):
                 raise HTTPException(400, "Suggestions overlap; combine them")
             spans.append((at, at + len(change.old_string)))
-        with db.tx() as con:
-            if not db.role_on(con, user, doc_id):
-                raise HTTPException(404, "Document not found")
-            row = con.execute("SELECT owner,trashed FROM docs WHERE id=?", (doc_id,)).fetchone()
-            if row["trashed"]:
-                raise HTTPException(410, "In trash - restore first")
-            extra = sum(len(c.old_string.encode("utf-8")) + len(c.new_string.encode("utf-8")) for c in changes)
-            pending = con.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(suggestion_old AS BLOB)) "
-                "+ LENGTH(CAST(replacement AS BLOB))),0) AS b FROM comments "
-                "WHERE doc_id=? AND suggestion_status='pending'", (doc_id,)).fetchone()
-            if pending["n"] + len(changes) > MAX_PENDING_PER_DOC or pending["b"] + extra > MAX_PENDING_BYTES_PER_DOC:
-                raise HTTPException(413, "Too many pending suggestions on this document")
-            quota.check_quota(row["owner"], extra, con)
-            for change, (at, _) in zip(changes, spans, strict=True):
-                cid = db.new_id("c_")
-                anchor = current[:at].count("\n") + 1
-                con.execute("INSERT INTO comments (id,doc_id,username,author,anchor,quote,text,created_at,"
-                            "suggestion_old,replacement,suggestion_status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                            (cid, doc_id, user, author[:40], anchor, change.old_string[:500], change.text.strip(),
-                             db.now_iso(), change.old_string, change.new_string, "pending"))
-                results.append({"id": cid, "status": "pending", "anchor": anchor})
-    quota.invalidate_quota_cache(row["owner"])
+        extra = sum(len(c.old_string.encode("utf-8")) + len(c.new_string.encode("utf-8")) for c in changes)
+        pending = con.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(suggestion_old AS BLOB)) "
+            "+ LENGTH(CAST(replacement AS BLOB))),0) AS b FROM comments "
+            "WHERE doc_id=? AND suggestion_status='pending'", (doc_id,)).fetchone()
+        if pending["n"] + len(changes) > MAX_PENDING_PER_DOC or pending["b"] + extra > MAX_PENDING_BYTES_PER_DOC:
+            raise HTTPException(413, "Too many pending suggestions on this document")
+        quota.check_quota(row["owner"], extra, con)
+        for change, (at, _) in zip(changes, spans, strict=True):
+            cid = db.new_id("c_")
+            anchor = current[:at].count("\n") + 1
+            con.execute("INSERT INTO comments (id,doc_id,username,author,anchor,quote,text,created_at,"
+                        "suggestion_old,replacement,suggestion_status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (cid, doc_id, user, author[:40], anchor, change.old_string[:500], change.text.strip(),
+                         db.now_iso(), change.old_string, change.new_string, "pending"))
+            results.append({"id": cid, "status": "pending", "anchor": anchor})
     return results
 
 
 def accept(user: str, doc_id: str, cid: str) -> tuple[sync.Room, bytes]:
+    """Apply one pending suggestion to the room and the row. Returns the room and the update to broadcast."""
     deps.need_access(user, doc_id)
     room = sync.room(doc_id, pin=True)  # pinned: the commit lands on the room the editors use
-    # Clone first: a failed quota/permission/anchor check cannot change live Yjs state.
-    # save_lock: a flush snapshot taken before this commit must not land after it.
     try:
-        with room.save_lock, room.doc_lock:
-            live = room.doc
+        # save_lock orders the commit against flush snapshots. doc_lock is held only to copy the state:
+        # sockets take it on the event loop, so it never spans the transaction.
+        with room.save_lock:
+            with room.doc_lock:
+                state = room.doc.get_update()
             trial: Doc = Doc()
-            trial.apply_update(live.get_update())
+            trial.apply_update(state)
             text = trial.get("typst", type=Text)
             current = str(text)
             with db.tx() as con:
@@ -102,39 +102,29 @@ def accept(user: str, doc_id: str, cid: str) -> tuple[sync.Room, bytes]:
                 content = current[:at] + new + current[at + len(old):]
                 if len(content.encode("utf-8")) > MAX_TXT:
                     raise HTTPException(400, "Document too large")
-                # pycrdt Text indices are UTF-8 byte offsets.
-                start = len(current[:at].encode("utf-8"))
+                start = len(current[:at].encode("utf-8"))  # pycrdt Text indices are UTF-8 byte offsets
                 with trial.transaction():
                     del text[start:start + len(old.encode("utf-8"))]
                     text.insert(start, new)
                 update = trial.get_update()
                 extra = len(content.encode("utf-8")) + len(update) - len(row["content"].encode("utf-8")) - len(row["yjs"] or b'')
                 quota.check_quota(row["owner"], extra, con)
+                project_files.note_doc_save(con, doc_id, current, content, frozenset({user}))
                 con.execute("UPDATE docs SET content=?,yjs=?,updated_at=? WHERE id=?", (content, update, db.now_iso(), doc_id))
-                # Refresh the quote to the accepted text: the old quote no longer
-                # exists once accepted, and stale half-matches would feed the
-                # re-anchoring.
+                # the old quote no longer exists once accepted: stale half-matches would feed the re-anchoring
                 con.execute("UPDATE comments SET suggestion_status='accepted',resolved=1,quote=? WHERE id=?",
                             (new[:500], cid))
-            live.apply_update(update)
-            room.text_len = len(content.encode("utf-8"))
-            room.dirty = False
-            sync._mark_quota_blocked(room, False)
-            room.dirty_since = 0.0
-            room.saved = time.monotonic()
+            diff = sync.commit_update(room, update, content, user)
     finally:
         sync._unpin(room)
-    # Snapshot of the pre-accept state: after the commit so a failed
-    # accept leaves no stray snapshot; failures only warn. Outside the room
-    # lock: the project checkpoint takes the files lock, which package
-    # acceptance holds while it waits for this room.
+        sync._pop_idle(doc_id, room)
+    # after the commit and outside the room locks: the project checkpoint takes the files lock
     try:
         from backend.services import snapshots as snapsvc
         snapsvc.auto_snap(doc_id, current, label="suggestion-accept")
     except (HTTPException, sqlite3.Error, OSError) as e:
         log.warning("suggestion accept snap: %s", e)
-    quota.invalidate_quota_cache(row["owner"])
-    return room, update
+    return room, diff
 
 
 def reject(user: str, doc_id: str, cid: str) -> dict:

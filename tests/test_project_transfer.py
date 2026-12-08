@@ -3,14 +3,14 @@ import io
 import zipfile
 
 import pytest
-from conftest import login, put_file, register_user
+from conftest import docs_in, files_in, login, put_file, register_user
 from pycrdt import Doc, Text
 
 from backend import db, sync
 
 
 def paths(c, pid):
-    return [f['path'] for f in c.get(f'/api/projects/{pid}').json()['files']]
+    return [f['path'] for f in files_in(c.get(f'/api/projects/{pid}').json())]
 
 
 def setup_projects(c):
@@ -35,7 +35,8 @@ def test_document_names_are_folder_local_and_restore_never_overwrites(c):
     assert c.delete(f'/api/docs/{docs[0]}').status_code == 200
     replacement = c.post(f'/api/projects/{pids[0]}/docs', json={'title': 'main.typ', 'content': 'keep'})
     assert replacement.status_code == 200, replacement.text
-    assert c.post(f'/api/docs/{docs[0]}/restore').status_code == 409
+    restored = c.post(f'/api/docs/{docs[0]}/restore')
+    assert restored.status_code == 200 and restored.json()['title'] == 'main (2)'
     assert c.get(f'/api/docs/{replacement.json()["id"]}').json()['content'] == 'keep'
     assert c.post(f'/api/docs/{docs[1]}/rename', json={'title': 'A'}).status_code == 200
 
@@ -67,8 +68,8 @@ def test_document_copy_rejects_a_conflicting_file_in_the_target(c):
         'kind': 'document', 'doc_id': did, 'target_project_id': target, 'target_name': 'Doc'})
     assert result.status_code == 409
     assert 'img.png' in result.text
-    assert did in [d['id'] for d in c.get(f'/api/projects/{source}').json()['documents']]
-    assert 'Doc' not in [d['title'] for d in c.get(f'/api/projects/{target}').json()['documents']]
+    assert did in [d['id'] for d in docs_in(c.get(f'/api/projects/{source}').json())]
+    assert 'Doc' not in [d['title'] for d in docs_in(c.get(f'/api/projects/{target}').json())]
 
 
 def test_document_transfer_brings_reached_files_and_detects_conflicts(c):
@@ -92,7 +93,7 @@ def test_document_transfer_brings_reached_files_and_detects_conflicts(c):
     assert moved.status_code == 200, moved.text  # identical files already there: no conflict
     assert c.get(f'/api/docs/{did}').json()['project_id'] == target
     assert c.get(f'/api/docs/{did}').json()['folder'] == 'chapters/sub'
-    assert did not in [d['id'] for d in c.get(f'/api/projects/{source}').json()['documents']]
+    assert did not in [d['id'] for d in docs_in(c.get(f'/api/projects/{source}').json())]
     assert 'layout.typ' in paths(c, source)  # files stay where other documents may need them
 
 
@@ -107,7 +108,7 @@ def test_document_transfer_can_choose_a_target_folder(c):
     duplicate = c.post(url, json={'kind': 'document', 'doc_id': did, 'target_project_id': source, 'duplicate': True, 'target_folder': 'copies'})
     assert duplicate.status_code == 200, duplicate.text
     assert c.get(f'/api/docs/{duplicate.json()["doc_id"]}').json()['folder'] == 'copies'
-    assert c.post(url, json={**body, 'target_name': 'Deep', 'target_folder': '/'.join('abcdefghijk')}).status_code == 400
+    assert c.post(url, json={**body, 'target_name': 'Deep', 'target_folder': '/'.join('abcdefghijklmnopq')}).status_code == 400
     moved = c.post(url, json={**body, 'target_name': 'Moved chapter', 'move': True, 'target_folder': 'archive'})
     assert moved.status_code == 200, moved.text
     assert c.get(f'/api/docs/{did}').json()['folder'] == 'archive'
@@ -191,7 +192,7 @@ def test_project_zip_contains_the_tree_for_readers(c):
     c.post(f'/api/projects/{source}/docs', json={'title': 'Second', 'folder': 'ch', 'content': 'second'})
     put_file(c, source, 'unused.typ', b'unused')
     put_file(c, source, 'img/image.png', b'image')
-    put_file(c, source, 'ch/Second.typ', b'clash')
+    assert put_file(c, source, 'ch/Second.typ', b'clash').status_code == 409  # one namespace: the document holds the path
     c.post(f'/api/docs/{ids[0]}/save', json={'content': '#image("img/image.png")', 'force': True})
     register_user(c, 'bob')
     login(c, 'alice')
@@ -204,7 +205,7 @@ def test_project_zip_contains_the_tree_for_readers(c):
         assert archive.read('A.typ') == b'#image("img/image.png")'
         assert archive.read('img/image.png') == b'image'
         assert archive.read('unused.typ') == b'unused'
-        assert 'ch/Second.typ' in archive.read('SKIPPED.txt').decode()
+        assert 'SKIPPED.txt' not in archive.namelist()
     login(c, 'alice')
     c.delete(f'/api/projects/{source}/members/bob')
     c.post(f'/api/docs/{ids[0]}/share', json={'username': 'bob', 'role': 'reviewer'})

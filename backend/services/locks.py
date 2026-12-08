@@ -44,16 +44,6 @@ def _export_lock(user: str) -> threading.Lock:
     return _lock_for(_EXPORT_LOCKS, user)
 
 
-def _drop_doc_locks(doc_id: str) -> None:
-    # Weak entries disappear only after every holder and prospective waiter
-    # releases its reference. Explicit removal could split mutual exclusion.
-    pass
-
-
-def _drop_user_locks(user: str) -> None:
-    pass
-
-
 def _lock_path() -> Path:
     return Path(str(db.get_db_path())).parent / LOCK_NAME
 

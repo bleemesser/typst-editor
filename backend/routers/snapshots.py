@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from urllib.parse import urlsplit
 
@@ -9,10 +10,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from backend import config, db, deps, sync
 from backend.schemas import SnapNew, SnapRename, SnapRestore, VersionSettings
-from backend.services import quota
+from backend.services import project_files, quota, tree
 from backend.services.snapshots import prune_snaps
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 
 @router.get("/api/docs/{doc_id}/snapshots")
@@ -48,7 +50,6 @@ def make_snap(doc_id: str, b: SnapNew, req: Request, user: str = Depends(deps.me
                     (sid, doc_id, cur, b.label.strip()[:80], db.now_iso()))
         prune_snaps(con, doc_id)
         quota.check_quota(owner, 0, con)
-    quota.invalidate_quota_cache(owner)
     return {"id": sid}
 
 
@@ -102,9 +103,10 @@ async def restore_snap(doc_id: str, sid: str, req: Request, user: str = Depends(
                             (db.new_id("s_"), doc_id, before, "Before restore", db.now_iso()))
                 prune_snaps(con, doc_id)
                 quota.check_quota(owner, max(0, len((s["content"] or "").encode("utf-8")) - len((cur["content"] or "").encode("utf-8"))), con)
+                project_files.note_doc_save(con, doc_id, cur["content"] or "", s["content"] or "")
                 con.execute("UPDATE docs SET content=?, updated_at=? WHERE id=?", (s["content"], db.now_iso(), doc_id))
             if r is not None:
-                sync.set_text(doc_id, r, s["content"])
+                sync.set_text(doc_id, r, s["content"], user)
         return owner, s["content"]
 
     try:
@@ -112,7 +114,6 @@ async def restore_snap(doc_id: str, sid: str, req: Request, user: str = Depends(
     except sqlite3.OperationalError as e:
         raise deps.busy_503("restore_snap", e) from e
     await sync.publish(doc_id)
-    quota.invalidate_quota_cache(owner)
     return {"ok": True}
 
 
@@ -124,7 +125,6 @@ def delete_snap(doc_id: str, sid: str, req: Request, user: str = Depends(deps.me
         if deps._tx_role(con, user, doc_id) != "owner":
             raise HTTPException(403, "Only the owner can delete versions")
         con.execute("DELETE FROM snapshots WHERE id=? AND doc_id=?", (sid, doc_id))
-    quota.invalidate_quota_cache(user)
     return {"ok": True}
 
 
@@ -148,7 +148,7 @@ def list_project_snaps(project_id: str, req: Request, user: str = Depends(deps.m
 
 @router.post("/api/projects/{project_id}/snapshots")
 def make_project_snap(project_id: str, b: SnapNew, req: Request, user: str = Depends(deps.me)) -> dict:
-    from backend.services import notifications, project_git, project_history, projects, quota
+    from backend.services import notifications, project_git, project_history, projects
     deps.limited(req, "snapshots")
     for attempt in range(2):
         try:
@@ -156,12 +156,10 @@ def make_project_snap(project_id: str, b: SnapNew, req: Request, user: str = Dep
                 projects.require(con, project_id, user, edit=True, note=False)  # saving a version changes nothing: no co-author for it
                 project_history.unchanged(con, project_id, expected)
                 sid = project_history.save(con, project_id, state, b.label.strip(), author=user, editors=notifications.take_writers(project_id))
-                owner = con.execute("SELECT owner FROM projects WHERE id=?", (project_id,)).fetchone()[0]
             break
         except HTTPException as e:
             if e.status_code != 409 or attempt == 1:
                 raise
-    quota.invalidate_quota_cache(owner)
     project_git.schedule(project_id)
     return {"id": sid}
 
@@ -216,7 +214,7 @@ def rename_project_snap(project_id: str, sid: str, b: SnapRename, req: Request, 
 
 @router.delete("/api/projects/{project_id}/snapshots/{sid}")
 def delete_project_snap(project_id: str, sid: str, req: Request, user: str = Depends(deps.me)) -> dict:
-    from backend.services import projects, quota
+    from backend.services import projects
     deps.limited(req, "snapshots")
     with db.tx() as con:
         projects.require(con, project_id, user, edit=True, note=False)
@@ -227,7 +225,6 @@ def delete_project_snap(project_id: str, sid: str, req: Request, user: str = Dep
         if user != owner and user != row["author"]:
             raise HTTPException(403, "Only the owner or the author can delete a version")
         con.execute("DELETE FROM project_snapshots WHERE project_id=? AND id=?", (project_id, sid))
-    quota.invalidate_quota_cache(owner)
     return {"ok": True}
 
 
@@ -277,19 +274,28 @@ def _restore_project_state(project_id: str, sid: str, b: SnapRestore, user: str)
                 if new_docs + con.execute('SELECT COUNT(*) FROM docs WHERE owner=?', (owner,)).fetchone()[0] > config.load().MAX_DOCS_PER_USER:
                     raise HTTPException(400, 'Too many docs')
                 con.execute('UPDATE docs SET trashed=1 WHERE project_id=?', (project_id,))
+                for path in [r[0] for r in con.execute('SELECT path FROM project_files WHERE project_id=?', (project_id,))]:
+                    if path not in state['files']:
+                        project_files.remove(con, project_id, path, backups)
                 for d in state['documents']:
                     try:  # a stored checkpoint is data: its folder passes the same rule as a new one
                         d['folder'] = project_files.doc_folder(d['folder'])
                     except ValueError:
                         d['folder'] = ''
-                    if not con.execute('SELECT 1 FROM docs WHERE id=?', (d['id'],)).fetchone():
+                folders = [r[0] for r in con.execute('SELECT path FROM project_folders WHERE project_id=?', (project_id,))]
+                spots = tree.place_docs([(d['folder'], d['title']) for d in state['documents']], state['files'], folders)
+                for d, (folder, title) in zip(state['documents'], spots, strict=True):
+                    if (folder, title) != (d['folder'], d['title']):
+                        log.info("restore renamed document %s: %r -> %r", d['id'], tree.doc_path(d['folder'], d['title']), tree.doc_path(folder, title))
+                    d['folder'], d['title'] = folder, title
+                    old = con.execute('SELECT content FROM docs WHERE id=?', (d['id'],)).fetchone()
+                    if not old:
                         con.execute('INSERT INTO docs(id,owner,title,folder,content,project_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
                                     (d['id'], owner, d['title'], d['folder'], d['content'], project_id, d.get('created_at') or db.now_iso(), db.now_iso()))
                     else:
                         con.execute('UPDATE docs SET title=?,folder=?,content=?,trashed=0,updated_at=? WHERE id=?', (d['title'], d['folder'], d['content'], db.now_iso(), d['id']))
-                for path in [r[0] for r in con.execute('SELECT path FROM project_files WHERE project_id=?', (project_id,))]:
-                    if path not in state['files']:
-                        project_files.remove(con, project_id, path, backups)
+                    # old text may hold guest typing: trusted only where no guest edits (unknown writers)
+                    project_files.note_doc_save(con, d['id'], (old[0] or '') if old else '', d['content'] or '')
                 for path, encoded in state['files'].items():
                     project_files.put(con, project_id, path, base64.b64decode(encoded), backups)
                 quota.check_quota(owner, 0, con)
@@ -303,18 +309,17 @@ def _restore_project_state(project_id: str, sid: str, b: SnapRestore, user: str)
 
 @router.post("/api/projects/{project_id}/snapshots/{sid}/restore")
 async def restore_project_snap(project_id: str, sid: str, b: SnapRestore, req: Request, user: str = Depends(deps.me)) -> dict:
-    from backend.services import project_git, projects, quota
+    from backend.services import project_git, projects
 
     deps.limited(req, "snapshots")
     state, current, owner = await asyncio.to_thread(_restore_project_state, project_id, sid, b, user)
     project_git.schedule(project_id)
     for d in state['documents']:
         await asyncio.to_thread(sync.reopen, d['id'])
-        await sync.replace_text(d['id'], d['content'])
+        await sync.replace_text(d['id'], d['content'], user)
     for did in set(current) - {d['id'] for d in state['documents']}:
         await sync.drop(did)
     await sync.sync_file_rooms(f"{sync.FILE_ROOM}{project_id}/", force=True)  # open modules show the restored text, live edits do not merge back
-    quota.invalidate_quota_cache(owner)
     await asyncio.to_thread(projects.notify, project_id)
     return {"ok": True, "documents": [d['id'] for d in state['documents']]}
 
@@ -367,9 +372,7 @@ def set_versioning(project_id: str, b: VersionSettings, req: Request, user: str 
         if remote != old["remote"] or branch != old["branch"]:
             con.execute("UPDATE project_versioning SET push_status='',pushed_at='',pushed_hash='' WHERE project_id=?", (project_id,))
         project_history.retain(con, project_id)
-        owner = con.execute("SELECT owner FROM projects WHERE id=?", (project_id,)).fetchone()[0]
         out = _versioning(con, project_id)
-    quota.invalidate_quota_cache(owner)
     if b.git:
         project_git.schedule(project_id)
     return out

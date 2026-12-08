@@ -19,12 +19,13 @@ class Register(BaseModel):
 
 class LoginToken(BaseModel):
     token: str = Field(max_length=200)
+    switch: bool = False  # replace a session of another user
 
 
 class DocCreate(BaseModel):
     title: str = Field(default="New document", max_length=100)
     content: str = Field(default="", max_length=200001)
-    folder: str = Field(default="", max_length=40)
+    folder: str = Field(default="", max_length=240)
 
 
 class DocSave(BaseModel):
@@ -91,8 +92,9 @@ class SuggestionBatch(BaseModel):
     changes: list[SuggestionNew] = Field(min_length=1, max_length=50)
 
 
-class SpellPreference(BaseModel):
-    spell_language: str = Field(pattern="^(auto|de|en|off)$")
+class Preferences(BaseModel):
+    spell_language: str | None = Field(default=None, pattern="^(auto|de|en|off)$")
+    ui_language: str | None = Field(default=None, pattern="^(auto|de|en)$")
 
 
 class ResolveSet(BaseModel):
@@ -100,7 +102,7 @@ class ResolveSet(BaseModel):
 
 
 class FolderSet(BaseModel):
-    folder: str = Field(default="", max_length=40)
+    folder: str = Field(default="", max_length=240)
 
 
 class FolderRename(BaseModel):
@@ -142,6 +144,7 @@ class JoinBody(BaseModel):
 class PwChange(BaseModel):
     old: str = Field(max_length=200)
     new: str = Field(max_length=200)
+    revoke_keys: bool = False
 
 
 class NameChange(BaseModel):

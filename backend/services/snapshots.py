@@ -7,8 +7,9 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException
 
-from backend import db, deps
+from backend import db
 from backend.constants import SNAP_EVERY, SNAP_MAX
+from backend.services import quota
 
 log = logging.getLogger("typst.main")
 
@@ -35,7 +36,7 @@ def auto_snap(doc_id: str, content: str, label: str = "", actor: str = "") -> No
                 row = con.execute("SELECT owner FROM docs WHERE id=?", (doc_id,)).fetchone()
                 if row:
                     try:
-                        deps.check_quota(row["owner"], len(content.encode("utf-8")))
+                        quota.check_quota(row["owner"], len(content.encode("utf-8")), con)
                     except HTTPException:
                         con.execute("ROLLBACK")
                         raise

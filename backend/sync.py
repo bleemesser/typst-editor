@@ -31,7 +31,6 @@ from pycrdt import Doc, Text
 
 from backend import auth, db
 from backend.constants import AWARE_MAX, CACHE_TTL, MAX_TXT, ROOMS_MAX, SESSION_RECHECK_TTL
-from backend.services import quota as _quota
 from backend.services.locks import _named_lock
 
 log = logging.getLogger("typst.sync")
@@ -39,22 +38,18 @@ log = logging.getLogger("typst.sync")
 
 MSG_SYNC = 0
 MSG_AWARENESS = 1
+MSG_SAVE_STATE = 4  # server to client: [4][varUint SAVE_*], sent on change and on connect when not SAVE_OK
 STEP1 = 0
 STEP2 = 1
 UPDATE = 2
+SAVE_OK = 0
+SAVE_QUOTA = 1  # the owner is over quota: edits that grow storage stay unsaved
 
 # Max loss window on a hard crash (the documented kill -9 loss bound).
-# Flush every 2s + on last disconnect.
 WRITE_BEHIND_FLUSH_SECONDS = 2.0
-# Short-lived quota cache in sync.py ONLY (quota internals stay in
-# services/quota.py). Keyed by owner -> (is_over, monotonic_ts).
-QUOTA_CACHE_TTL = 10.0
-# Trash-status cache per room (invalidated on drop/kick/delete).
-# TTL is 0 (revalidate on every WS message via to_thread): trash/delete must
-# kick immediately, like every message did before the cache existed. The room
-# still holds the last value (r.trashed) so flush/drop paths share state,
-# but message guards never serve stale.
-TRASH_CACHE_TTL = 0.0
+AWARE_BYTES_PER_SEC = 64 * 1024
+AWARE_CLIENTS_MAX = 8  # awareness client ids remembered per socket
+EDIT_TRIES = 8  # optimistic edit attempts while people type into the same room
 
 
 
@@ -80,6 +75,10 @@ class Room:
     trashing: bool = False
     quota_blocked: bool = False
     quota_blocked_at: float = 0.0
+    save_state_sent: int = SAVE_OK
+    too_large: bool = False
+    retired: bool = False  # file rooms: the file was removed, a new file at that path gets a new room
+    aware: dict[WebSocket, dict[int, tuple[int, bytes]]] = field(default_factory=dict)  # per socket: clientID -> (clock, state JSON)
     pins: int = 0
     doc_lock: threading.RLock = field(default_factory=threading.RLock)  # every Doc access; RLock: _size_ok nests in handle
     save_lock: threading.RLock = field(default_factory=threading.RLock)  # orders snapshot + commit (_persist); row writers take it too
@@ -89,6 +88,7 @@ class Room:
         self.users.pop(ws, None)
         self.tokens.pop(ws, None)
         self.sess_at.pop(ws, None)
+        self.aware.pop(ws, None)
 
     def take_writers(self) -> set[str | None]:
         writers, self.writers = self.writers, set()
@@ -97,8 +97,11 @@ class Room:
 
 rooms: dict[str, Room] = {}
 _sess_cache: dict[str, tuple[str | None, float]] = {}
-_quota_cache: dict[str, tuple[bool, float]] = {}
 _flush_task: asyncio.Task | None = None
+# saved rooms waiting for their checkpoint and writer notes: key -> (people present, writers)
+_after_save: dict[str, tuple[set[str], set[str]]] = {}
+_AFTER_SAVE_LOCK = threading.Lock()
+_after_task: asyncio.Task | None = None
 
 # A socket further behind than this many messages is closed (it reconnects and catches up by sync step 1).
 SEND_QUEUE_MAX = 64
@@ -125,13 +128,9 @@ def _store(key: str) -> Any:
     return db
 
 
-def _owner(key: str) -> str:
-    return _store(key).owner(key, "") if _is_file(key) else _quota.doc_owner(key, "")
-
-
-def _save(key: str, r: Room, yjs: bytes, text: str) -> None:
+def _save(key: str, r: Room, yjs: bytes, text: str, writers: frozenset[str]) -> None:
     if not _is_file(key):
-        db.save_room(key, yjs, text)
+        db.save_room(key, yjs, text, writers=writers)
         return
     from backend.services import file_rooms
     v = file_rooms.save_room(key, yjs, text, r.base)  # RuntimeError: written elsewhere since, the flusher merges first
@@ -145,13 +144,7 @@ def _mark_quota_blocked(r: Room, blocked: bool) -> None:
 
 
 def save_status(doc_id: str) -> dict | None:
-    """Visible save state for over-quota dirt (B4/G4-4).
-
-    Returns None when no room is cached; otherwise
-    {"dirty": bool, "quota_blocked": bool, "quota_blocked_at": float,
-     "saved": float}. Over-quota dirt stays dirty + blocked (never silently
-    persisted nor dropped); the next connect can surface this to the user.
-    """
+    """Save state of a cached room, or None. Over-quota dirt stays dirty and quota_blocked until a save fits."""
     r = rooms.get(doc_id)
     if not r:
         return None
@@ -161,29 +154,16 @@ def save_status(doc_id: str) -> dict | None:
             "saved": r.saved}
 
 
-def _quota_ok_sync(doc_id: str) -> bool:
-    """Quota verdict of every persist path, cached per owner for QUOTA_CACHE_TTL (invalidate_quota_cache
-    after quota-relevant writes). Fail-closed: any DB error -> False (keep dirty)."""
-    try:
-        owner = _owner(doc_id)
-    except Exception as e:
-        log.warning("quota_sync owner failed for %s: %s", doc_id, e)
-        return False
-    if not owner:
-        return False
-    now = time.monotonic()
-    hit = _quota_cache.get(owner)
-    if hit and now - hit[1] < QUOTA_CACHE_TTL:
-        return not hit[0]
-    try:
-        over = _quota.is_over_quota(owner)
-    except Exception as e:
-        log.warning("quota_sync check failed for %s: %s", doc_id, e)
-        return hit[0] is False if hit else False
-    _quota_cache[owner] = (over, now)
-    if len(_quota_cache) > 5000:
-        _quota_cache.clear()
-    return not over
+def _save_state_msg(state: int) -> bytes:
+    return write_var(MSG_SAVE_STATE) + write_var(state)
+
+
+async def _announce(r: Room) -> None:
+    """Tell the room's sockets when its save state changed."""
+    state = SAVE_QUOTA if r.quota_blocked else SAVE_OK
+    if state != r.save_state_sent:
+        r.save_state_sent = state
+        await bcast(r.conns, None, _save_state_msg(state))
 
 
 def read_var(data: bytes, pos: int) -> tuple[int, int]:
@@ -358,7 +338,6 @@ def _pop_idle(doc_id: str, r: Room) -> bool:
         if rooms.get(doc_id) is not r or r.conns or r.dirty or r.pins:
             return False
         rooms.pop(doc_id)
-    _drop_locks(doc_id)
     return True
 
 
@@ -407,11 +386,8 @@ def fresh_trashed(doc_id: str) -> bool:
 
 
 async def _trashed_async(doc_id: str, r: Room | None = None) -> bool:
-    """Room-cached trash status without blocking the loop."""
+    """Fresh trash status without blocking the loop; the room keeps the last verdict for flush and drop paths."""
     now = time.monotonic()
-    if r is not None:
-        if now - r.trashed_at < TRASH_CACHE_TTL:
-            return r.trashed
     try:
         trashed = await asyncio.to_thread(_store(doc_id).is_trashed, doc_id)
     except Exception as e:
@@ -423,11 +399,6 @@ async def _trashed_async(doc_id: str, r: Room | None = None) -> bool:
         r.trashed = trashed
         r.trashed_at = now
     return trashed
-
-
-def fresh_trashed_ok(doc_id: str) -> bool:
-    # True when persisting is safe (doc not trashed).
-    return not fresh_trashed(doc_id)
 
 
 def drop_role_cache(username: str) -> None:
@@ -446,34 +417,12 @@ def drop_sess_cache(username: str) -> None:
             _sess_cache.pop(tok, None)
 
 
-def _drop_locks(doc_id: str) -> None:
-    # Room gone: drop per-doc locks (lazy import keeps sync free of import cycles).
-    try:
-        from backend.services.locks import _drop_doc_locks
-        _drop_doc_locks(doc_id)
-    except Exception as e:
-        log.warning("drop_locks %s failed: %s", doc_id, e)
-
-
 def drop_sess_token(token: str) -> str | None:
-    # Public API: drop one cached session token, return its user (logout path).
+    """Drop one cached session token and every cached session of its user; return that user."""
     hit = _sess_cache.pop(token, None)
     if hit and hit[0]:
         drop_sess_cache(hit[0])
-        return hit[0]
     return hit[0] if hit else None
-
-def invalidate_quota_cache(owner: str = "") -> None:
-    """Drop quota cache entries.
-
-    Call invalidate_quota_cache(owner) after quota-relevant writes
-    (avatar, files, templates) so the WS path re-reads instead of serving a
-    stale over/under-quota verdict for up to QUOTA_CACHE_TTL.
-    """
-    if owner:
-        _quota_cache.pop(owner, None)
-    else:
-        _quota_cache.clear()
 
 
 def _size_ok(r: Room, payload: bytes) -> bool:
@@ -495,7 +444,7 @@ def _size_ok(r: Room, payload: bytes) -> bool:
         return False
 
 
-def _mark_dirty(doc_id: str, r: Room) -> None:
+def _mark_dirty(r: Room) -> None:
     now = time.monotonic()
     r.dirty = True
     if not r.dirty_since:
@@ -503,53 +452,87 @@ def _mark_dirty(doc_id: str, r: Room) -> None:
 
 
 async def _flush_one(doc_id: str, r: Room) -> bool:
-    """Persist one dirty room via to_thread (flusher + disconnect path)."""
+    """Persist one dirty room in a worker and tell its sockets when the save state changed."""
     if not r.dirty:
         return True
-    if not await asyncio.to_thread(_persist, doc_id, r):
-        return False
-    if _is_file(doc_id):
-        try:
-            await asyncio.to_thread(_store(doc_id).note_writers, doc_id, frozenset(u for u in r.take_writers() if u))
-        except Exception as e:
-            log.warning("file room %s writers failed: %s", doc_id, e)
-        return True
     try:
-        from backend.services.project_history import auto_document
-        writers = frozenset(u for u in r.take_writers() if u)
-        await asyncio.to_thread(auto_document, doc_id, frozenset(u for u in r.users.values() if u), writers=writers)
-    except Exception as e:
-        log.warning("Project checkpoint %s failed: %s", doc_id, e)
-    return True
+        return await asyncio.to_thread(_persist, doc_id, r)
+    finally:
+        await _settle(doc_id, r)
+
+
+async def _settle(key: str, r: Room) -> None:
+    """After a save attempt: announce the save state, close sockets of a room over its size limit."""
+    await _announce(r)
+    if r.too_large and r.conns:
+        for c in list(r.conns):
+            try:
+                await c.close(code=4409)
+            except Exception as e:
+                log.debug("too large %s: close failed: %s", key, e)
+
+
+def _queue_after_save(key: str, r: Room, writers: set[str]) -> None:
+    """Queue the checkpoint and writer notes of a saved room; they outlive the room."""
+    present = {u for u in list(r.users.values()) if u}
+    with _AFTER_SAVE_LOCK:
+        old = _after_save.get(key)
+        if old:
+            old[0].update(present)
+            old[1].update(writers)
+        else:
+            _after_save[key] = (present, writers)
+
+
+def run_after_save() -> None:
+    """Run the queued checkpoints and writer notes (a worker, or shutdown after the last flush)."""
+    from backend.services.project_history import auto_document
+    while True:
+        with _AFTER_SAVE_LOCK:
+            if not _after_save:
+                return
+            key = next(iter(_after_save))
+            present, writers = _after_save.pop(key)
+        try:
+            if _is_file(key):
+                _store(key).note_writers(key, frozenset(writers))
+            else:
+                auto_document(key, present=frozenset(present), writers=frozenset(writers))
+        except Exception as e:
+            log.warning("checkpoint %s failed: %s", key, e)
+
+
+def _kick_after_save() -> None:
+    global _after_task
+    if _after_save and (_after_task is None or _after_task.done()):
+        _after_task = asyncio.ensure_future(asyncio.to_thread(run_after_save))
+
+
+async def _flush_dirty() -> None:
+    with _ROOMS_LOCK:
+        snapshot = list(rooms.items())
+    for doc_id, r in snapshot:
+        if r.dirty:
+            try:
+                await _flush_one(doc_id, r)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("flusher %s failed: %s", doc_id, e)
+        _pop_idle(doc_id, r)
 
 
 async def _flusher_loop() -> None:
+    """Every tick: merge file rooms behind their file, save every dirty room, then start the checkpoints."""
     try:
         while True:
-            try:
-                await asyncio.sleep(WRITE_BEHIND_FLUSH_SECONDS)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                log.warning("flusher sleep failed: %s", e)
-                break
+            await asyncio.sleep(WRITE_BEHIND_FLUSH_SECONDS)
             try:
                 await sync_file_rooms()
             except Exception as e:
                 log.warning("file room sync failed: %s", e)
-            # B1-1: snapshot + pops take _ROOMS_LOCK (creator holds it too).
-            with _ROOMS_LOCK:
-                _snapshot = list(rooms.items())
-            for doc_id, r in _snapshot:
-                if not r.dirty:
-                    continue
-                try:
-                    await _flush_one(doc_id, r)
-                except asyncio.CancelledError:
-                    return
-                except Exception as e:
-                    log.warning("flusher %s failed: %s", doc_id, e)
-                _pop_idle(doc_id, r)
+            await _flush_dirty()
+            _kick_after_save()
     except asyncio.CancelledError as e:
         log.debug("flusher loop cancelled: %s", e)
     except Exception as e:
@@ -604,32 +587,28 @@ def merge3(base: str, ours: str, theirs: str) -> str:
 def _merge_file(key: str, r: Room, version: str, theirs: str, force: bool) -> bytes | None:
     """Merge the file text written elsewhere into the room; returns the update to broadcast. Where the write
     and live edits touch the same span the write wins: it was acknowledged to its writer (accept, MCP, restore).
-    The diffs run outside doc_lock (sockets take it on the event loop); the last try, still typed over, runs under it."""
-    for attempt in range(3):
+    The diffs run outside doc_lock (sockets take it on the event loop). A room typed over on every try stays
+    behind its file and merges on the next flusher tick."""
+    for _ in range(EDIT_TRIES):
         with r.doc_lock:
             ours = str(r.doc.get("typst", type=Text))
         merged = theirs if force else merge3(r.file_text, theirs, ours)
         spans = text_spans(ours, merged)
         with r.doc_lock:
             text = r.doc.get("typst", type=Text)
-            if str(text) != ours:
-                if attempt < 2:
-                    continue
-                ours = str(text)
-                merged = theirs if force else merge3(r.file_text, theirs, ours)
-                spans = text_spans(ours, merged)
-            return _apply_merge(key, r, text, ours, merged, spans, version, theirs)
+            if str(text) == ours:
+                return _apply_merge(r, text, ours, merged, spans, version, theirs)
     return None
 
 
-def _apply_merge(key: str, r: Room, text: Text, ours: str, merged: str, spans: list, version: str, theirs: str) -> bytes | None:
+def _apply_merge(r: Room, text: Text, ours: str, merged: str, spans: list, version: str, theirs: str) -> bytes | None:
     if spans:
         with r.doc.transaction():
             apply_spans(text, ours, spans)
     r.base, r.file_text = version, theirs
     r.text_len = len(merged.encode("utf-8"))
     if spans or merged != theirs:
-        _mark_dirty(key, r)  # new CRDT identities are saved too, even when the file bytes stay
+        _mark_dirty(r)  # new CRDT identities are saved too, even when the file bytes stay
     return r.doc.get_update() if spans else None
 
 
@@ -637,6 +616,8 @@ def _catch_up(key: str, r: Room, force: bool) -> bytes | None | Literal[False]:
     """Bring a file room up to the file; False when the file is gone. The merge is saved before it is broadcast,
     so a reload after eviction never recreates the same insertion with other CRDT identities."""
     with r.save_lock:
+        if r.retired:
+            return False
         now = _store(key).current(key)
         if now is None:
             return False
@@ -648,11 +629,39 @@ def _catch_up(key: str, r: Room, force: bool) -> bytes | None | Literal[False]:
         return update
 
 
+def retire_file_room(project_id: str, path: str) -> None:
+    """A removed file's live room never merges into a file created later at the same path: it closes on the next tick."""
+    r = rooms.get(f"{FILE_ROOM}{project_id}/{path}")
+    if r is not None:
+        r.retired = True
+
+
+async def close_room(key: str, code: int) -> None:
+    """Forget a room and close its connections with `code` (4410: the file became a document)."""
+    r = rooms.get(key)
+    if r is None:
+        return
+    r.retired = True
+    r.dirty = False
+    with _ROOMS_LOCK:
+        if rooms.get(key) is r and not r.pins:
+            rooms.pop(key)
+    for c in list(r.conns):
+        try:
+            await c.close(code=code)
+        except Exception as e:
+            log.warning("close_room %s: close failed: %s", key, e)
+
+
 async def sync_file_rooms(prefix: str = FILE_ROOM, force: bool = False) -> None:
     """Live file rooms follow writes from elsewhere (upload, proposal, MCP, restore); a gone file closes its room.
     force: the file text replaces the live text (a project restore)."""
     with _ROOMS_LOCK:
         live = [(k, r) for k, r in rooms.items() if k.startswith(prefix) and _is_file(k)]
+    if live and not force:  # one cheap version query; only rooms behind their file read it from disk
+        from backend.services import file_rooms
+        versions = await asyncio.to_thread(file_rooms.versions, [k for k, _ in live])
+        live = [(k, r) for k, r in live if r.retired or versions.get(k) is None or versions[k] != r.base]
     for key, r in live:
         update = await asyncio.to_thread(_catch_up, key, r, force)
         if update is False:
@@ -776,7 +785,6 @@ async def drop(doc_id: str) -> None:
         with _ROOMS_LOCK:
             if rooms.get(doc_id) is r and not r.pins:
                 rooms.pop(doc_id)
-        _drop_locks(doc_id)
     for c in list(r.conns):
         try:
             await c.close(code=4403)
@@ -863,28 +871,30 @@ def _persist(doc_id: str, r: Room) -> bool:
     after a newer one (nor after an accept, which writes the row under the same lock); dirty clears only
     when nothing changed since the snapshot.
 
-    Over-quota dirt is never persisted nor dropped: it stays dirty + quota_blocked (save_status) and the
-    result is False so callers retry instead of clearing. A trashed doc clears dirty without saving.
+    A save the quota refuses keeps the room dirty and quota_blocked, and the result is False so callers retry.
+    A save that does not grow storage lands even over quota. A trashed doc clears dirty without saving.
     """
     with r.save_lock:
         if not r.dirty or rooms.get(doc_id) is not r:
             return True  # clean: nothing to save; retired: a newer room of this doc may have saved since, this snapshot must not land
-        if not fresh_trashed_ok(doc_id):
-            r.dirty = False  # trashed or deleted: skip persist into trashed doc
+        if fresh_trashed(doc_id):
+            r.dirty = False
             _mark_quota_blocked(r, False)
             return False
-        if not _quota_ok_sync(doc_id):
-            _mark_dirty(doc_id, r)
-            _mark_quota_blocked(r, True)
-            return False
-        with r.doc_lock:
+        with r.doc_lock:  # the writers are taken with the snapshot: edits after it record theirs anew
             yjs, text = r.doc.get_update(), str(r.doc.get("typst", type=Text))
+            taken = r.take_writers()
+        writers = {u for u in taken if u}
         try:
-            _save(doc_id, r, yjs, text)
+            _save(doc_id, r, yjs, text, frozenset(writers))
         except Exception as e:
             log.warning("persist %s: save failed, keep dirty: %s", doc_id, e)
-            _mark_dirty(doc_id, r)
-            _mark_quota_blocked(r, getattr(e, "status_code", 0) == 413)
+            with r.doc_lock:
+                r.writers |= taken
+            _mark_dirty(r)
+            if getattr(e, "status_code", 0) == 413:
+                r.too_large = len(text.encode("utf-8")) > r.max_len
+                _mark_quota_blocked(r, not r.too_large)
             return False
         with r.doc_lock:
             r.dirty = r.doc.get_update() != yjs
@@ -892,7 +902,9 @@ def _persist(doc_id: str, r: Room) -> bool:
                 r.dirty_since = 0.0
             r.text_len = len(str(r.doc.get("typst", type=Text)).encode("utf-8"))  # typing during the save counts
         r.saved = time.monotonic()
+        r.too_large = False
         _mark_quota_blocked(r, False)
+        _queue_after_save(doc_id, r, writers)
     return True
 
 
@@ -903,22 +915,31 @@ def persist(doc_id: str) -> bool:
 
 
 def flush_all() -> None:
-    """Sync bulk flush (tests/shutdown); same rules as _persist, failures keep dirty for retry."""
+    """Save every dirty room now and run the queued checkpoints (shutdown, tests). A failing room is logged and skipped."""
     with _ROOMS_LOCK:
-        _snapshot = list(rooms.items())
-    for doc_id, r in _snapshot:
-        if r.dirty and rooms.get(doc_id) is r:
+        snapshot = list(rooms.items())
+    for doc_id, r in snapshot:
+        if not r.dirty or rooms.get(doc_id) is not r:
+            continue
+        try:
             if _is_file(doc_id) and _catch_up(doc_id, r, False) is not None:
                 continue  # merged a write from elsewhere and saved (or the file is gone); the flusher may be stopped already
             _persist(doc_id, r)
+        except Exception as e:
+            log.warning("flush_all %s failed, its unsaved edits are lost: %s", doc_id, e)
+    run_after_save()
+
+
+def snapshot_of(r: Room) -> tuple[bytes, str]:
+    """The room's CRDT state and text, read together."""
+    with r.doc_lock:
+        return r.doc.get_update(), str(r.doc.get("typst", type=Text))
 
 
 def room_snapshot(doc_id: str) -> tuple[bytes, str] | None:
+    """snapshot_of the cached room of a doc, or None."""
     r = rooms.get(doc_id)
-    if not r:
-        return None
-    with r.doc_lock:
-        return r.doc.get_update(), str(r.doc.get("typst", type=Text))
+    return snapshot_of(r) if r else None
 
 
 def trash_row(con: sqlite3.Connection, doc_id: str, snaps: dict[str, tuple[bytes, str]]) -> None:
@@ -977,45 +998,64 @@ def apply_spans(text: Text, old: str, spans: list[tuple[int, int, str]]) -> None
             text.insert(b0, new)
 
 
-def _edit(doc_id: str, r: Room, fn: Any) -> tuple[str, str]:
-    with r.doc_lock:
-        if r.trashing or r.trashed:
-            raise HTTPException(410, "In trash - restore first")
-        text = r.doc.get("typst", type=Text)
-        old = str(text)
+def _edit(r: Room, fn: Any, writer: str | None = None) -> tuple[str, str, bytes]:
+    """Run fn on the live text outside doc_lock (it may do I/O) and apply its spans only to the text it saw;
+    retry when people typed meanwhile. Returns (old, new, state vector before the edit)."""
+    for _ in range(EDIT_TRIES):
+        with r.doc_lock:
+            if r.trashing or r.trashed:
+                raise HTTPException(410, "In trash - restore first")
+            old = str(r.doc.get("typst", type=Text))
         new = fn(old)
         spans = text_spans(old, new)
-        if spans:
-            with r.doc.transaction():
-                apply_spans(text, old, spans)
-            r.text_len = len(new.encode("utf-8"))
-            _mark_dirty(doc_id, r)
-    return old, new
+        with r.doc_lock:
+            if r.trashing or r.trashed:
+                raise HTTPException(410, "In trash - restore first")
+            text = r.doc.get("typst", type=Text)
+            if str(text) != old:
+                continue
+            sv = r.doc.get_state()
+            if spans:
+                with r.doc.transaction():
+                    apply_spans(text, old, spans)
+                r.text_len = len(new.encode("utf-8"))
+                _mark_dirty(r)
+                if writer:
+                    r.writers.add(writer)
+            return old, new, sv
+    raise HTTPException(409, "The document is being edited right now; try again")
 
 
 def edit_text(doc_id: str, fn: Any) -> tuple[str, str]:
-    """fn(live text) -> new text, run under the room lock; only the changed spans enter the CRDT, so concurrent typing and cursors survive."""
+    """fn(live text) -> new text; only the changed spans enter the CRDT, so concurrent typing and cursors survive."""
     r = room(doc_id, pin=True)
     try:
-        return _edit(doc_id, r, fn)
+        old, new, _ = _edit(r, fn)
+        return old, new
     finally:
         _unpin(r)
 
 
-async def edit_doc(doc_id: str, fn: Any) -> tuple[str, str]:
+def update_msg(update: bytes) -> bytes:
+    """Frame a Yjs update as a sync message for bcast."""
+    return blob(write_var(MSG_SYNC), write_var(UPDATE), write_var(len(update)), update)
+
+
+async def edit_doc(doc_id: str, fn: Any, writer: str | None = None) -> tuple[str, str]:
     """edit_text + persist + broadcast to open editors. The edit is live either way; when it could not be
-    saved the caller learns it (413 over quota, else 503) and the flusher keeps retrying."""
+    saved the caller learns it (413 over quota, else 503) and the flusher keeps retrying. writer: who made it."""
     r = await _pinned_room(doc_id)
     try:
-        old, new = await asyncio.to_thread(_edit, doc_id, r, fn)
+        old, new, sv = await asyncio.to_thread(_edit, r, fn, writer)
         if old == new and not r.dirty:  # a repeated write after a failed save retries that save instead of claiming success
             return old, new
-        saved = await asyncio.to_thread(_persist, doc_id, r)
+        saved = await _flush_one(doc_id, r)
         with r.doc_lock:
-            update = r.doc.get_update()
-        await bcast(r.conns, None, blob(write_var(MSG_SYNC), write_var(UPDATE), write_var(len(update)), update))
+            update = r.doc.get_update(sv)
+        await bcast(r.conns, None, update_msg(update))
     finally:
         _unpin(r)
+        _pop_idle(doc_id, r)
     if not saved and r.dirty:
         if r.quota_blocked:
             raise HTTPException(413, "Quota exceeded: the edit is live but not saved")
@@ -1023,7 +1063,27 @@ async def edit_doc(doc_id: str, fn: Any) -> tuple[str, str]:
     return old, new
 
 
-def set_text(doc_id: str, r: Room, content: str) -> None:
+def commit_update(r: Room, update: bytes, text: str, writer: str | None = None) -> bytes:
+    """Apply a state that a write transaction stored as the row (accepts). The room stays dirty when people typed
+    since that snapshot. Returns the diff to broadcast."""
+    with r.doc_lock:
+        sv = r.doc.get_state()
+        r.doc.apply_update(update)
+        if writer:
+            r.writers.add(writer)
+        live = r.doc.get_update()
+        r.text_len = len(str(r.doc.get("typst", type=Text)).encode("utf-8"))
+        diff = r.doc.get_update(sv)
+    if live != update:
+        _mark_dirty(r)
+    else:
+        r.dirty, r.dirty_since = False, 0.0
+    r.saved = time.monotonic()
+    _mark_quota_blocked(r, False)
+    return diff
+
+
+def set_text(doc_id: str, r: Room, content: str, writer: str | None = None) -> None:
     """The room text becomes `content` by spans: unchanged text keeps its CRDT identities, equal text changes nothing.
     The diff runs outside doc_lock (long repetitive text takes a while, and sockets take that lock on the event loop);
     it is applied only to the text it was computed for."""
@@ -1048,11 +1108,13 @@ def set_text(doc_id: str, r: Room, content: str) -> None:
                 with r.doc.transaction():
                     apply_spans(text, old, spans)
                 r.text_len = len(content.encode("utf-8"))
-                _mark_dirty(doc_id, r)
+                _mark_dirty(r)
+                if writer:
+                    r.writers.add(writer)
             return
 
 
-async def replace_text(doc_id: str, content: str) -> None:
+async def replace_text(doc_id: str, content: str, writer: str | None = None) -> None:
     """The room text becomes `content` (a REST save or restore already wrote the row); text and CRDT are then saved from one snapshot."""
     with _ROOMS_LOCK:
         r = rooms.get(doc_id)
@@ -1060,22 +1122,51 @@ async def replace_text(doc_id: str, content: str) -> None:
             return  # the next load brings the stored CRDT state up to the new text by spans
         r.pins = r.pins + 1  # the room must stay the one that gets saved, also if its last editor leaves meanwhile
     try:
-        await asyncio.to_thread(set_text, doc_id, r, content)  # the diff can take a while on long repetitive text: never on the event loop
-        await publish(doc_id)
+        with r.doc_lock:
+            sv = r.doc.get_state()
+        await asyncio.to_thread(set_text, doc_id, r, content, writer)  # the diff can take a while on long repetitive text: never on the event loop
+        await publish(doc_id, sv)
     finally:
         _unpin(r)
+        _pop_idle(doc_id, r)
 
 
-async def publish(doc_id: str) -> None:
-    """Save the open room as it is now and send its state to the editors (its text was set already)."""
+async def publish(doc_id: str, since: bytes | None = None) -> None:
+    """Save the open room as it is now and send the editors its state, or only what changed after the state vector since."""
     r = rooms.get(doc_id)
     if not r:
         return
-    await asyncio.to_thread(_persist, doc_id, r)
+    await _flush_one(doc_id, r)
     with r.doc_lock:
-        update = r.doc.get_update()
-    await bcast(r.conns, None, blob(write_var(MSG_SYNC), write_var(UPDATE),
-                                       write_var(len(update)), update))
+        update = r.doc.get_update(since) if since is not None else r.doc.get_update()
+    await bcast(r.conns, None, update_msg(update))
+
+
+def _aware_entries(data: bytes) -> list[tuple[int, int, bytes]] | None:
+    """(clientID, clock, state JSON) of each entry of an awareness message; None when it is malformed."""
+    try:
+        _, p = read_var(data, 0)
+        size, p = read_var(data, p)
+        if p + size != len(data):
+            return None
+        n, p = read_var(data, p)
+        out = []
+        for _ in range(n):
+            cid, p = read_var(data, p)
+            clock, p = read_var(data, p)
+            ln, p = read_var(data, p)
+            if p + ln > len(data):
+                return None
+            out.append((cid, clock, data[p:p + ln]))
+            p += ln
+        return out
+    except ValueError:
+        return None
+
+
+def _aware_msg(entries: list[tuple[int, int, bytes]]) -> bytes:
+    body = write_var(len(entries)) + b"".join(write_var(c) + write_var(k) + write_var(len(st)) + st for c, k, st in entries)
+    return write_var(MSG_AWARENESS) + write_var(len(body)) + body
 
 
 async def _close(ws: WebSocket, doc_id: str, code: int, why: str) -> None:
@@ -1136,12 +1227,8 @@ async def handle(ws: WebSocket, doc_id: str) -> None:
     r.tokens[ws] = token
     r.sess_at[ws] = time.monotonic()
     _unpin(r)
-    # Surface a pending over-quota block on the next connect (logs +
-    # save_status()). The dirt stays cached; the flusher keeps retrying.
-    if r.quota_blocked:
-        log.warning("handle %s: over-quota dirt pending (save blocked, retrying)", doc_id)
     ensure_flusher()
-    aware_n = 0
+    aware_n = aware_bytes = 0
     aware_win = time.monotonic()
     try:
         # A revocation between the handshake and the registration above missed this socket: check again.
@@ -1162,6 +1249,11 @@ async def handle(ws: WebSocket, doc_id: str) -> None:
         try:
             await ws.send_bytes(blob(write_var(MSG_SYNC), write_var(STEP1),
                                      write_var(len(sv)), sv))
+            if r.quota_blocked:
+                await ws.send_bytes(_save_state_msg(SAVE_QUOTA))
+            peers = [(cid, clock, state) for c, seen in list(r.aware.items()) if c is not ws for cid, (clock, state) in seen.items()]
+            if peers:
+                await ws.send_bytes(_aware_msg(peers))
         except Exception as e:
             log.warning("handle %s: step1 send failed: %s", doc_id, e)
             return
@@ -1250,6 +1342,7 @@ async def handle(ws: WebSocket, doc_id: str) -> None:
                             refused = r.trashing
                             if not refused:
                                 doc.apply_update(payload)
+                                r.writers.add(user)
                     except Exception as e:
                         log.warning("handle %s: apply_update failed: %s", doc_id, e)
                         continue
@@ -1264,22 +1357,21 @@ async def handle(ws: WebSocket, doc_id: str) -> None:
                     # Write-behind: mark dirty only. The flusher persists
                     # every WRITE_BEHIND_FLUSH_SECONDS; the final disconnect
                     # below flushes immediately. No DB here.
-                    _mark_dirty(doc_id, r)
-                    r.writers.add(user)
-                    try:
-                        await bcast(r.conns, ws, blob(write_var(MSG_SYNC), write_var(UPDATE),
-                                                         write_var(len(payload)), payload))
-                    except Exception as e:
-                        log.warning("handle %s: bcast failed: %s", doc_id, e)
+                    _mark_dirty(r)
+                    await bcast(r.conns, ws, update_msg(payload))
             elif t == MSG_AWARENESS:
                 if len(data) > AWARE_MAX:
                     continue
                 _now = time.monotonic()
                 if _now - aware_win >= 1.0:
-                    aware_win, aware_n = _now, 0
+                    aware_win, aware_n, aware_bytes = _now, 0, 0
                 aware_n += 1
-                if aware_n > 60:
+                aware_bytes += len(data)
+                if aware_n > 60 or aware_bytes > AWARE_BYTES_PER_SEC:
                     continue  # awareness flood: drop, keep connection
+                entries = _aware_entries(data)
+                if entries is None:
+                    continue
                 sess = await _session_async(token)
                 if sess is None:
                     await _close(ws, doc_id, 4403, "session-expiry")
@@ -1288,10 +1380,13 @@ async def handle(ws: WebSocket, doc_id: str) -> None:
                 if not role_now or r.trashed:
                     await _close(ws, doc_id, 4403, "role-loss")
                     break
-                try:
-                    await bcast(r.conns, ws, data)
-                except Exception as e:
-                    log.warning("handle %s: awareness bcast failed: %s", doc_id, e)
+                seen = r.aware.setdefault(ws, {})
+                for cid, clock, state in entries:
+                    if state == b"null":
+                        seen.pop(cid, None)
+                    elif cid in seen or len(seen) < AWARE_CLIENTS_MAX:
+                        seen[cid] = (clock, state)
+                await bcast(r.conns, ws, data)
     except sqlite3.OperationalError as e:
         log.warning("handle %s: loop busy: %s", doc_id, e)
         await _close(ws, doc_id, 1011, "loop-busy")
@@ -1300,12 +1395,15 @@ async def handle(ws: WebSocket, doc_id: str) -> None:
     except Exception as e:
         log.warning("handle %s: loop failed: %s", doc_id, e)
     finally:
+        gone = r.aware.get(ws) or {}
         r.forget(ws)
+        if gone:  # peers drop this socket's cursors now instead of after the 30 s awareness timeout
+            await bcast(r.conns, None, _aware_msg([(cid, clock + 1, b"null") for cid, (clock, _) in gone.items()]))
         # Write-behind: flush on last disconnect, in a worker (a busy save never stalls other sockets).
         # Loss window = WRITE_BEHIND_FLUSH_SECONDS.
         if r.dirty and not r.conns:
             try:
-                await asyncio.to_thread(_persist, doc_id, r)
+                await _flush_one(doc_id, r)
             except Exception as e:
                 log.warning("handle %s: final flush failed, the flusher retries: %s", doc_id, e)
         _outq.pop(ws, None)

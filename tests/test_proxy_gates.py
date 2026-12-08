@@ -11,8 +11,9 @@ import pytest
 from conftest import register_user
 from starlette.datastructures import Headers
 
-import backend.main as main
 from backend import config
+from backend.routers import auth as auth_routes
+from backend.services import proxy
 
 
 def _stub_req(peer="testclient", xff="", proto="http", scheme="http"):
@@ -45,7 +46,7 @@ def _stub_req(peer="testclient", xff="", proto="http", scheme="http"):
     ("", "127.0.0.1,::1", False),
 ])
 def test_peer_allowed_matrix(peer, allow, want):
-    assert main._proxy_peer_allowed(peer, allow) is want
+    assert proxy._proxy_peer_allowed(peer, allow) is want
 
 
 def test_config_default_and_env(monkeypatch):
@@ -64,7 +65,7 @@ def _cfg(trust, allow):
 @pytest.mark.parametrize("allow", ["*", "0.0.0.0/0", "::/0", "127.0.0.1, *", "[*]", "[0.0.0.0/0]", "[::/0]"])
 def test_startup_refuses_open_allowlist(allow):
     with pytest.raises(SystemExit):
-        main._proxy_startup_check(_cfg(True, allow))
+        proxy._proxy_startup_check(_cfg(True, allow))
 
 
 @pytest.mark.parametrize("trust,allow", [
@@ -75,32 +76,32 @@ def test_startup_refuses_open_allowlist(allow):
     (False, ""),
 ])
 def test_startup_accepts_safe_combos(trust, allow):
-    main._proxy_startup_check(_cfg(trust, allow))  # must not raise
+    proxy._proxy_startup_check(_cfg(trust, allow))  # must not raise
 
 
 # --- request helpers honor the gate ---
 
 def test_client_ip_ignores_spoofed_xff_by_default(c):
-    assert main.client_ip(_stub_req(xff="9.9.9.9")) == "testclient"
+    assert proxy.client_ip(_stub_req(xff="9.9.9.9")) == "testclient"
 
 
 def test_client_ip_trusted_peer_uses_xff(monkeypatch):
     monkeypatch.setenv("TRUST_PROXY", "true")
-    assert main.client_ip(_stub_req(peer="127.0.0.1", xff="9.9.9.9")) == "9.9.9.9"
+    assert proxy.client_ip(_stub_req(peer="127.0.0.1", xff="9.9.9.9")) == "9.9.9.9"
     # the client can prepend anything; the hop the trusted proxy appended wins
-    assert main.client_ip(_stub_req(peer="127.0.0.1", xff="1.2.3.4, 9.9.9.9")) == "9.9.9.9"
-    assert main.client_ip(_stub_req(peer="127.0.0.1", xff="1.2.3.4, 9.9.9.9, 127.0.0.1")) == "9.9.9.9"
+    assert proxy.client_ip(_stub_req(peer="127.0.0.1", xff="1.2.3.4, 9.9.9.9")) == "9.9.9.9"
+    assert proxy.client_ip(_stub_req(peer="127.0.0.1", xff="1.2.3.4, 9.9.9.9, 127.0.0.1")) == "9.9.9.9"
 
 
 def test_client_ip_untrusted_peer_ignores_xff(monkeypatch):
     monkeypatch.setenv("TRUST_PROXY", "true")
-    assert main.client_ip(_stub_req(peer="203.0.113.7", xff="9.9.9.9")) == "203.0.113.7"
+    assert proxy.client_ip(_stub_req(peer="203.0.113.7", xff="9.9.9.9")) == "203.0.113.7"
 
 
 def test_cookie_secure_spoofed_proto_ignored(monkeypatch):
     monkeypatch.setenv("TRUST_PROXY", "true")
-    assert main._cookie_secure(_stub_req(peer="203.0.113.7", proto="https")) is False
-    assert main._cookie_secure(_stub_req(peer="127.0.0.1", proto="https")) is True
+    assert auth_routes._cookie_secure(_stub_req(peer="203.0.113.7", proto="https")) is False
+    assert auth_routes._cookie_secure(_stub_req(peer="127.0.0.1", proto="https")) is True
 
 
 def test_hsts_not_forced_by_spoofed_proto(c, monkeypatch):
@@ -129,4 +130,4 @@ def test_ratelimit_buckets_peer_not_spoofed_xff(c, monkeypatch):
 def test_client_ip_reads_every_forwarded_for_field(monkeypatch):
     monkeypatch.setenv("TRUST_PROXY", "true")
     # the client sent one field, the trusted proxy appended its hop as a second field
-    assert main.client_ip(_stub_req(peer="127.0.0.1", xff=["1.2.3.4", "9.9.9.9"])) == "9.9.9.9"
+    assert proxy.client_ip(_stub_req(peer="127.0.0.1", xff=["1.2.3.4", "9.9.9.9"])) == "9.9.9.9"

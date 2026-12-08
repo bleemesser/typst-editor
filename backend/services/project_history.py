@@ -251,7 +251,6 @@ def auto(project_id: str, present: frozenset[str] = frozenset()) -> None:
             if newest and newest['content'] == json.dumps(state, ensure_ascii=False, sort_keys=True):
                 return  # nothing changed since the last version
             save(con, project_id, state, kind='auto', editors=notifications.take_writers(project_id))
-        quota.invalidate_quota_cache(p['owner'])
         project_git.schedule(project_id)
         notifications.notify_changes(project_id, present)
     except (HTTPException, sqlite3.Error, OSError) as e:

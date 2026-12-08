@@ -5,14 +5,16 @@ Downloads hold the already rendered bytes, uploads are one-shot writes to a path
 """
 from __future__ import annotations
 
+import asyncio
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
-from backend import deps
+from backend import db, deps
 from backend.constants import UPLOAD_MAX
 from backend.mcp_fs import Ctx
 
@@ -31,6 +33,7 @@ class Link:
     name: str = ""  # download file name
     mime: str = ""
     data: bytes = b""
+    key_id: str = ""  # uploads: the API key that asked, checked again on use
 
 
 _links: dict[str, Link] = {}
@@ -55,8 +58,26 @@ def offer_download(ctx: Ctx, name: str, mime: str, data: bytes) -> str:
     return _add(Link(ctx, time.monotonic() + TTL, name=name, mime=mime, data=data))
 
 
-def offer_upload(ctx: Ctx, path: str) -> str:
-    return _add(Link(ctx, time.monotonic() + TTL, path=path))
+def offer_upload(ctx: Ctx, path: str, key_id: str) -> str:
+    """Offer a one-shot upload link to `path` with the rights of the API key `key_id`."""
+    return _add(Link(ctx, time.monotonic() + TTL, path=path, key_id=key_id))
+
+
+def _key_live(key_id: str) -> bool:
+    con = db.connect()
+    try:
+        row = con.execute("SELECT revoked, expires_at FROM api_keys WHERE id=?", (key_id,)).fetchone()
+    finally:
+        con.close()
+    if not row or row["revoked"]:
+        return False
+    if not row["expires_at"]:
+        return True
+    try:
+        exp = datetime.fromisoformat(row["expires_at"])
+    except ValueError:
+        return False
+    return (exp if exp.tzinfo else exp.replace(tzinfo=UTC)) > datetime.now(UTC)
 
 
 @router.get("/api/transfer/{token}")
@@ -78,7 +99,7 @@ async def upload(token: str, req: Request) -> dict:
     deps.limited(req, "files")
     _sweep()
     link = _links.pop(token, None)  # taken before the body arrives: a second PUT with the same token finds nothing
-    if not link or not link.path:
+    if not link or not link.path or not await asyncio.to_thread(_key_live, link.key_id):
         raise HTTPException(404, "Link expired or unknown")
     body = await deps.read_capped_body(req, UPLOAD_MAX)
     import base64

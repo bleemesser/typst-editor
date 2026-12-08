@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import posixpath
 import re
 import shutil
 import sqlite3
@@ -11,9 +12,10 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from backend import config, db, deps, sync
-from backend.constants import MAX_TXT
+from backend.constants import MAX_TXT, ROWS_MAX
+from backend.routers import share
 from backend.schemas import Share
-from backend.services import notifications, project_files, projects, quota
+from backend.services import notifications, project_files, projects, quota, tree
 from backend.services.docfiles import safe_name
 from backend.services.sidebar import notify_sidebar
 
@@ -25,17 +27,21 @@ class ProjectDoc(BaseModel):
     content: str = Field(default="", max_length=200001)
 
 @router.get("/api/projects")
-def list_projects(req: Request, user: str = Depends(deps.me)) -> dict:
+def list_projects(req: Request, summary: bool = False, user: str = Depends(deps.me)) -> dict:
+    """List the projects `user` sees. With summary=1 return one short row per project for the switcher."""
     deps.limited(req, "sidebar")
     con = db.connect()
     try:
-        ids = con.execute("SELECT DISTINCT p.id FROM projects p LEFT JOIN project_members m ON m.project_id=p.id AND m.username=? LEFT JOIN docs d ON d.project_id=p.id LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? WHERE p.archived=0 AND (p.owner=? OR m.username IS NOT NULL OR (s.username IS NOT NULL AND d.trashed=0)) ORDER BY p.title", (user, user, user)).fetchall()
+        ids = con.execute("SELECT DISTINCT p.id, p.title FROM projects p LEFT JOIN project_members m ON m.project_id=p.id AND m.username=? LEFT JOIN docs d ON d.project_id=p.id LEFT JOIN shares s ON s.doc_id=d.id AND s.username=? WHERE p.archived=0 AND (p.owner=? OR m.username IS NOT NULL OR (s.username IS NOT NULL AND d.trashed=0)) ORDER BY p.title COLLATE NOCASE, p.id", (user, user, user)).fetchall()
+        if summary:
+            return {"projects": [row for r in ids if (row := projects.summary(con, r[0], user))]}
         return {"projects": [projects.payload(con, r[0], user) for r in ids]}
     finally:
         con.close()
 
 @router.get("/api/projects/{project_id}")
-def get_project(project_id: str, user: str = Depends(deps.me)) -> dict:
+def get_project(project_id: str, req: Request, user: str = Depends(deps.me)) -> dict:
+    deps.limited(req, "files_list")
     con = db.connect()
     try:
         p = projects.payload(con, project_id, user)
@@ -67,7 +73,8 @@ def _scan_bib_usage(text: str, usage: dict[str, int], keys: set[str]) -> None:
 
 
 @router.get("/api/projects/{project_id}/bib-usage")
-def bib_usage(project_id: str, user: str = Depends(deps.me)) -> dict:
+def bib_usage(project_id: str, req: Request, user: str = Depends(deps.me)) -> dict:
+    deps.limited(req, "files_list")
     con = db.connect()
     try:
         try:
@@ -80,10 +87,11 @@ def bib_usage(project_id: str, user: str = Depends(deps.me)) -> dict:
             if not docs:
                 raise HTTPException(404, "Project not found")
         usage: dict[str, int] = {}
-        keys = {m.group(1) for text in project_files.texts(con, project_id, (".bib",)).values() for m in _BIB_ENTRY_RE.finditer(text)}
+        allowed = project_files.visible(con, project_id, user)
+        keys = {m.group(1) for path, text in project_files.texts(con, project_id, (".bib",)).items()
+                if allowed is None or path in allowed for m in _BIB_ENTRY_RE.finditer(text)}
         for d in docs:
             _scan_bib_usage(project_files.doc_text(d["id"], d["content"] or ""), usage, keys)
-        allowed = project_files.visible(con, project_id, user)
         for path, text in project_files.texts(con, project_id).items():
             if allowed is None or path in allowed:
                 _scan_bib_usage(text, usage, keys)
@@ -100,12 +108,12 @@ async def set_member(project_id: str, b: Share, req: Request, user: str = Depend
         projects.require(con, project_id, user, owner=True)
         if b.username == user or not con.execute("SELECT 1 FROM users WHERE name=?", (b.username,)).fetchone():
             raise HTTPException(400, "Invalid member")
-        prev = con.execute("SELECT role FROM project_members WHERE project_id=? AND username=?", (project_id, b.username)).fetchone()
-        con.execute("INSERT INTO project_members VALUES (?,?,?) ON CONFLICT(project_id,username) DO UPDATE SET role=excluded.role",
+        prev = con.execute("SELECT role, via FROM project_members WHERE project_id=? AND username=?", (project_id, b.username)).fetchone()
+        con.execute("INSERT INTO project_members (project_id, username, role, via) VALUES (?,?,?,'') "
+                    "ON CONFLICT(project_id,username) DO UPDATE SET role=excluded.role",
                     (project_id, b.username, b.role))
         if prev and prev["role"] == "editor" and b.role == "reviewer":
-            # Links carry no username: whoever got an editor link from this person keeps it otherwise.
-            con.execute("DELETE FROM project_invites WHERE project_id=? AND role='editor'", (project_id,))
+            share.drop_project_invites(con, project_id, prev["via"], editor_only=True)
         ids = [r[0] for r in con.execute("SELECT id FROM docs WHERE project_id=?", (project_id,))]
     if b.role != "editor":
         from backend.services.zotero import abort_writes
@@ -125,15 +133,17 @@ async def remove_member(project_id: str, username: str, req: Request, user: str 
     deps.limited(req, "share")
     with db.tx() as con:
         projects.require(con, project_id, user, owner=True)
-        removed = con.execute("DELETE FROM project_members WHERE project_id=? AND username=?", (project_id, username))
-        if not removed.rowcount:
+        member = con.execute("SELECT via FROM project_members WHERE project_id=? AND username=?", (project_id, username)).fetchone()
+        if not member:
             raise HTTPException(404, "Not a project member")
+        con.execute("DELETE FROM project_members WHERE project_id=? AND username=?", (project_id, username))
         ids = [r[0] for r in con.execute("SELECT id FROM docs WHERE project_id=?", (project_id,))]
-        # Removing a member revokes their access throughout this project.
+        # removing a member revokes their access throughout this project, and the links they came through
         for did in ids:
+            for s in con.execute("SELECT via FROM shares WHERE doc_id=? AND username=?", (did, username)).fetchall():
+                share.drop_doc_invites(con, did, s["via"])
             con.execute("DELETE FROM shares WHERE doc_id=? AND username=?", (did, username))
-            con.execute("DELETE FROM invites WHERE doc_id=?", (did,))
-        con.execute("DELETE FROM project_invites WHERE project_id=?", (project_id,))
+        share.drop_project_invites(con, project_id, member["via"])
     from backend.services.zotero import abort_writes
     abort_writes(project_id=project_id, user=username)
     sync.drop_role_cache(username)
@@ -149,7 +159,8 @@ async def remove_member(project_id: str, username: str, req: Request, user: str 
 def create_document(project_id: str, b: ProjectDoc, req: Request, user: str = Depends(deps.me)) -> dict:
     deps.limited(req, "create")
     folder = safe_name(b.folder + "/placeholder.typ", new=True).rsplit("/", 1)[0] if b.folder else ""
-    if not b.title.strip() or len(b.content.encode("utf-8")) > MAX_TXT:
+    title = tree.clean_title(b.title)
+    if len(b.content.encode("utf-8")) > MAX_TXT:
         raise HTTPException(400, "Invalid title or content too large")
     with db.tx() as con:
         projects.require(con, project_id, user, edit=True)
@@ -157,19 +168,18 @@ def create_document(project_id: str, b: ProjectDoc, req: Request, user: str = De
         quota.check_quota(owner, len(b.content.encode("utf-8")), con)
         if con.execute("SELECT COUNT(*) FROM docs WHERE owner=?", (owner,)).fetchone()[0] >= config.load().MAX_DOCS_PER_USER:
             raise HTTPException(400, "Too many docs")
-        if con.execute("SELECT 1 FROM docs WHERE project_id=? AND folder=? AND title=? COLLATE NOCASE AND trashed=0", (project_id, folder, b.title.strip())).fetchone():
-            raise HTTPException(409, "Document title already exists in this folder")
+        tree.check_free(con, project_id, folder, title)
         did, now = db.new_id("d_"), db.now_iso()
         try:
             con.execute("INSERT INTO docs(id,owner,title,content,folder,project_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-                        (did, owner, b.title.strip(), b.content, folder, project_id, now, now))
+                        (did, owner, title, b.content, folder, project_id, now, now))
         except sqlite3.IntegrityError as e:
             raise HTTPException(409, "Document title already exists") from e
         if user == owner:  # only the owner's own private templates may land in the shared library
             projects.attach_doc(con, did, project_id)
-    quota.invalidate_quota_cache(owner)
+        tree.adopt_main(con, project_id, did)
     projects.notify(project_id)
-    return {"id": did}
+    return {"id": did, "title": title, "path": tree.doc_path(folder, title)}
 
 
 @router.delete("/api/projects/{project_id}")
@@ -193,12 +203,14 @@ async def trash_project_documents(project_id: str, req: Request, user: str = Dep
                 sync.trash_row(con, did, snaps)
             con.execute("UPDATE projects SET archived=1 WHERE id=?", (project_id,))
             # Keep the library and membership while trashed documents can be restored.
-            if not con.execute("SELECT 1 FROM docs WHERE project_id=?", (project_id,)).fetchone():
+            gone = not con.execute("SELECT 1 FROM docs WHERE project_id=?", (project_id,)).fetchone()
+            if gone:
                 # Hard-deleted project: no document can pull its trash back, so
                 # archived resource copies could never be restored again.
                 con.execute("DELETE FROM trash_entries WHERE project_id=?", (project_id,))
                 con.execute("DELETE FROM projects WHERE id=?", (project_id,))
-                shutil.rmtree(deps.get_files_dir() / project_id, ignore_errors=True)
+        if gone:  # after the commit: a rolled-back delete keeps its bytes
+            shutil.rmtree(deps.get_files_dir() / project_id, ignore_errors=True)
         return ids
 
     def owner() -> None:
@@ -225,15 +237,43 @@ class ProjectTitle(BaseModel):
     title: str = Field(min_length=1, max_length=100)
 
 
+class ProjectNew(ProjectTitle):
+    main: bool = False
+    main_title: str = Field(default="", max_length=100)
+    content: str = Field(default="", max_length=200001)
+
+
 @router.post("/api/projects")
-def create_project(b: ProjectTitle, req: Request, user: str = Depends(deps.me)) -> dict:
+def create_project(b: ProjectNew, req: Request, user: str = Depends(deps.me)) -> dict:
+    """Create a project in one step. With main=true (or main_title/content) it starts with a main document
+    named main_title (default "main") holding `content`."""
     deps.limited(req, "create")
     if not b.title.strip():
         raise HTTPException(400, "Title is required")
+    want_main = b.main or bool(b.main_title.strip()) or bool(b.content)
+    try:
+        stem = tree.clean_title(b.main_title) if b.main_title.strip() else "main"
+    except HTTPException:
+        stem = "main"  # a project title with no usable file name
+    size = len(b.content.encode("utf-8"))
+    if size > MAX_TXT:
+        raise HTTPException(400, "Content too large (max 200 KB)")
+    did, path = "", ""
     with db.tx() as con:
+        if con.execute("SELECT COUNT(*) FROM projects WHERE owner=?", (user,)).fetchone()[0] >= ROWS_MAX:
+            raise HTTPException(400, "Too many projects")
         pid = projects.create(con, user, b.title.strip())
+        if want_main:
+            if con.execute("SELECT COUNT(*) FROM docs WHERE owner=?", (user,)).fetchone()[0] >= config.load().MAX_DOCS_PER_USER:
+                raise HTTPException(400, "Too many docs")
+            quota.check_quota(user, size, con)
+            did, now = db.new_id("d_"), db.now_iso()
+            con.execute("INSERT INTO docs(id,owner,title,content,folder,project_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                        (did, user, stem, b.content, "", pid, now, now))
+            con.execute("UPDATE projects SET main_doc=? WHERE id=?", (did, pid))
+            path = tree.doc_path("", stem)
     projects.notify(pid)
-    return {"id": pid}
+    return {"id": pid, "doc_id": did, "main_path": path}
 
 
 @router.post("/api/projects/{project_id}/rename")
@@ -280,6 +320,19 @@ async def transfer_entry(project_id: str, b: TransferEntry, req: Request, user: 
     return result
 
 
+class TransferCheck(TransferEntry):
+    kind: Literal['document', 'file', 'folder']  # type: ignore[assignment]
+
+
+@router.post('/api/projects/{project_id}/transfer-preview')
+def transfer_preview(project_id: str, b: TransferCheck, req: Request, user: str = Depends(deps.me)) -> dict:
+    """Return {conflicts, brings, broken} for a planned transfer (folder: name = folder path)."""
+    from backend.services.project_transfer import preview
+
+    deps.limited(req, 'files_list')
+    return preview(project_id, b.target_project_id, b.kind, b.doc_id, b.name, b.target_name, b.move, user, b.target_folder)
+
+
 class ConvertEntry(BaseModel):
     doc_id: str = Field(default='', max_length=100)  # this document becomes <folder>/<Title>.typ
     path: str = Field(default='', max_length=240)  # or this .typ file becomes a document
@@ -287,15 +340,16 @@ class ConvertEntry(BaseModel):
 
 @router.post('/api/projects/{project_id}/convert')
 async def convert_entry(project_id: str, b: ConvertEntry, req: Request, user: str = Depends(deps.me)) -> dict:
-    """A document becomes a .typ project file or a .typ file a document; the old entry goes to the trash.
-    `broken` lists the texts that still quote a converted file (documents cannot be included)."""
+    """A document becomes a .typ module at the same path (the document goes to the trash), or a module is
+    promoted to a document at the same path. `broken` stays empty: documents can be included."""
     deps.limited(req, 'move')
     if bool(b.doc_id) == bool(b.path):
         raise HTTPException(400, 'Convert either a document or a file')
     if b.doc_id:
         deps.check_doc_id(b.doc_id)
         return await project_files.doc_to_file(project_id, b.doc_id, user)
-    return await asyncio.to_thread(project_files.file_to_doc, project_id, b.path, user)
+    got = await project_files.promote(project_id, b.path, user)
+    return {"id": got["doc_id"], "title": tree.split_doc_path(got["path"])[1], "broken": []}
 
 
 @router.post('/api/projects/{project_id}/import-zip')
@@ -308,16 +362,21 @@ def import_project_source(project_id: str, f: UploadFile, req: Request, folder: 
     return import_project_zip(user, data, listed(documents), folder=folder, project_id=project_id)
 
 
+def zip_name(title: str) -> str:
+    """Return the download name of a project ZIP: the project title made safe for a file name."""
+    stem = re.sub(r'[^\w .()-]+', '_', title or '').strip(' ._')[:80]
+    return (stem or 'project') + '.zip'
+
+
 @router.get('/api/projects/{project_id}/export-zip')
 def export_project_zip(project_id: str, req: Request, user: str = Depends(deps.me)):
-    """The whole tree: documents as <folder>/<Title>.typ next to every project file the user may see."""
+    """The whole tree: documents at <folder>/<Title>.typ next to every project file the user may see, empty folders as entries."""
     import io
-    import posixpath
     import zipfile
+    from urllib.parse import quote
 
     from fastapi.responses import Response
 
-    from backend import render
     from backend.constants import EXPORT_MAX
 
     deps.limited(req, 'export_doc', user)
@@ -342,14 +401,20 @@ def export_project_zip(project_id: str, req: Request, user: str = Depends(deps.m
                 raise HTTPException(413, 'Project export too large (max 100 MB)')
             archive.writestr(name, content)
 
-        for doc in project['documents']:
-            write(posixpath.join(doc['folder'], render._export_stem(doc['title']) + '.typ'), texts[doc['id']].encode())
-        for f in project['files']:
-            write(f['path'], project_files.read(project_id, f['path']))
+        for e in project['entries']:
+            write(e['path'], texts[e['doc_id']].encode() if e.get('doc_id') else project_files.read(project_id, e['path']))
+        dirs = {posixpath.dirname(n) for n in seen}
+        lows = [f.casefold() for f in project['folders']]
+        for folder, low in zip(project['folders'], lows, strict=True):
+            if not any(d == low or d.startswith(low + '/') for d in dirs) and not any(o.startswith(low + '/') for o in lows):
+                archive.writestr(folder + '/', b'')
         if project['role'] != 'guest':  # the history holds every file, guests may only see some
             from backend.services import project_git
             for name, content in project_git.export_files(project_id).items():
                 write(name, content)
         if skipped:
             archive.writestr('SKIPPED.txt', 'Files left out (same name as another file):\n' + '\n'.join(skipped) + '\n')
-    return Response(output.getvalue(), media_type='application/zip', headers={'Content-Disposition': f'attachment; filename="project-{project_id}.zip"', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+    name = zip_name(project['title'])
+    plain = re.sub(r'[^A-Za-z0-9 ._()-]', '_', name)
+    disposition = f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}"
+    return Response(output.getvalue(), media_type='application/zip', headers={'Content-Disposition': disposition, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
