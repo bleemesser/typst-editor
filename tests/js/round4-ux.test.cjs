@@ -143,11 +143,12 @@ test('paintOwn and paintShared keep the draft group attached after every project
     window: { changeSession: null },
     paintOwn: () => calls.push('own'), paintShared: () => calls.push('shared'),
     paintSessionSidebar: () => calls.push('sidebar'), paintSuggestionControls() {},
+    paintPendingProposals: () => calls.push('pending'), refreshPendingProposals() {},
     addEventListener() {},
   })
   vm.runInContext(hooks, c)
   c.paintOwn(); c.paintShared()
-  assert.deepEqual(calls, ['own', 'sidebar', 'shared', 'sidebar'])
+  assert.deepEqual(calls, ['own', 'sidebar', 'pending', 'shared', 'sidebar', 'pending'])
 })
 
 // #3: hover-claim lights up every fragment of a thread/suggestion/patch, clears everywhere else
@@ -191,68 +192,6 @@ test('claimSet claims all fragments sharing the id and clears on plain text or m
 })
 
 // #8a: shared standalone docs get the duplicate button for editors too (guest_copy)
-test('docRow duplicate button gating covers shared editors without a project', () => {
-  const shapes = []
-  const c = context({
-    el: (tag, cls, text) => node(cls, text), icoBtn: (cls, icon) => node(cls, icon),
-    kb() {}, sidebarDrag() {}, ICO_DUP: 'dup', ICO_TRASH: 'trash', t: key => key,
-    searchOn: () => false, searchMatch: () => false, searchContent: () => 0,
-    searchTextEl: (cls, text) => node(cls, text), searchHitBadge: () => {}, searchFindQ: () => '', findWith: () => {},
-    docId: '', activeFile: '', api: () => { throw Error('no network in test') }, openDoc() {}, toast() {}, ask: async () => null, sidebar() {},
-  })
-  vm.runInContext(docs.slice(docs.indexOf('function docRow(x, shared, bare)'), docs.indexOf('\nfunction ', docs.indexOf('function docRow(x, shared, bare)'))), c)
-  const has = (x, shared, bare, marker) => { const row = c.docRow(x, shared, bare); shapes.push(marker + '=' + row.children.map(ch => ch.className).join('|')) }
-  has({ id: 'd1', title: 'A', project_id: '', role: 'owner' }, false, false, 'own')
-  has({ id: 'd2', title: 'B', project_id: '', role: 'editor' }, true, false, 'sharedEditorNoProject')
-  has({ id: 'd3', title: 'C', project_id: '', role: 'reviewer' }, true, false, 'sharedReviewerNoProject')
-  has({ id: 'd4', title: 'D', project_id: 'p1', role: 'editor' }, true, false, 'sharedEditorProject')
-  assert.equal(shapes[0], 'own=t|mini|mini') // own: dup + trash
-  assert.equal(shapes[1], 'sharedEditorNoProject=t|mini') // NEW: dup without trash
-  assert.equal(shapes[2], 'sharedReviewerNoProject=t') // reviewer: no dup, no trash
-  assert.equal(shapes[3], 'sharedEditorProject=t|mini|mini')
-})
-
-// #8b: reviewers keep the media manager (browse + copy only), trash hides it entirely
-test('renderMediaChips hides upload and delete for reviewers but keeps copy chips', () => {
-  const bar = { style: {}, children: [], replaceChildren() { bar.children = [] }, appendChild(c) { bar.children.push(c); return c } }
-  let copied = null
-  const c = context({
-    $: name => bar, docRole: 'reviewer', openedTrashed: false, mediaOpen: true, paintTabs() {},
-    el: (tag, cls, text) => node(cls, text), icoBtn: (cls, icon) => node(cls, icon),
-    TEXT_EXT: /\.(typ|bib|csv|tsv|json|yaml|yml|toml|xml|txt|csl)$/i, ICO_DUP: 'dup', ICO_X: 'x',
-    deleteFile: () => { throw Error('reviewer must not delete') },
-    copyFileToPersonal: async (project, name) => { copied = name }, docResReadonly: false, docProject: 'p',
-    mediaInsert: () => '', cm: { state: { facet: () => true, selection: { main: { from: 0, to: 0 } } }, dispatch() {}, focus() {} },
-    toast() {},
-  })
-  vm.runInContext(files.slice(files.indexOf('function renderMediaChips(files)'), files.indexOf("$('mediaBtn').onclick")), c)
-  c.renderMediaChips([{ path: 'pic.png', size: 2000 }])
-  assert.equal(bar.style.display, '')
-  const chip = bar.children[0]
-  assert.equal(chip.children.some(x => x.onclick && (x.onclick === null)), false)
-  assert.equal(bar.children.length, 1) // no upload button
-  assert.equal(chip.children.length, 2) // name + size, no delete X
-  assert.equal(chip.children[0].onclick, null) // insert is blocked for reviewers
-  assert.equal(chip.children[1].className, 'sz')
-  c.renderMediaChips([{ path: 'module.typ', size: 20 }])
-  const textChip = bar.children[0]
-  assert.equal(textChip.children.length, 3) // name + size + copy
-  textChip.children[2].onclick()
-  assert.equal(copied, 'module.typ') // any reader may copy a file into the personal modules
-  // owner keeps the full set
-  bar.replaceChildren(); c.docRole = 'owner'
-  c.renderMediaChips([{ path: 'a.typ', size: 10 }])
-  assert.equal(bar.children.length, 2) // upload button + one chip
-  const ochip = bar.children[1]
-  assert.equal(ochip.children.length, 4) // name (clickable) + size + delete X + copy
-  assert.notEqual(ochip.children[0].onclick, null)
-  // trash hides the whole manager again
-  bar.replaceChildren(); c.openedTrashed = true
-  c.renderMediaChips([{ path: 'a.typ', size: 10 }])
-  assert.equal(bar.style.display, 'none')
-  assert.equal(bar.children.length, 0)
-})
-
 // #6 opener: open the project document first, then start (or fall back to picker)
 test('openTopPackage routes to the document, loads the proposal and avoids double sessions', async () => {
   const calls = [], started = [], toasts = [], picked = []

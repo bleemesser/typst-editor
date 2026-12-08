@@ -3,6 +3,12 @@ const { test } = require('node:test')
 const { readFileSync } = require('node:fs')
 const { resolve } = require('node:path')
 const vm = require('node:vm')
+const baseContext = vm.createContext
+vm.createContext = o => { // the shared tab host helper of 80-files-images.js, as the page defines it
+  const c = baseContext(o)
+  if (!('tabHost' in o)) vm.runInContext("function tabHost() { return (typeof docId !== 'undefined' && docId) || (typeof docProject !== 'undefined' && docProject && !tplName ? '@' + docProject : '') }", c)
+  return c
+}
 
 const root = resolve(__dirname, '../..')
 function part(file, start, end) {
@@ -18,12 +24,12 @@ function deferred() {
 }
 function context(extra = {}) {
   const elements = new Map()
-  const c = vm.createContext({
+  const c = vm.createContext({ tplName: '', 
     window: {},
     docId: 'document-a', docRole: 'owner', activeFile: 'chapter.typ', openN: 1,
     tplName: '', tplDirty: false, tabDirty: true, tabSaveFlight: null,
     tabVersions: new Map(), fileCache: new Map(), text: 'Draft', navigator: { onLine: true },
-    tabCanEdit: () => true, tabName: k => k, tabReq: key => key, lastFiles: [], TextEncoder,
+    tabCanEdit: () => true, tabEditable: () => true, tabName: k => k, tabReq: key => key, lastFiles: [], TextEncoder,
     putFile: (url, body) => c.api('PUT', url, body),
     fileLive: null, mainThreads: null, canFileLive: () => false, liveTab: () => false, closeFileLive() {}, pushPresence() {}, renderPeers() {},
     toast: () => {}, t: (key, args) => key + (args?.msg || ''), wc: () => '',
@@ -112,7 +118,7 @@ test('a file opened before the file list knows it saves against the version it w
     cm: { dispatch: () => {} }, editableComp: { reconfigure: () => {} }, editMode: () => {},
     paintTabs: () => {}, paintOwn: () => {}, paintShared: () => {}, lastShared: [], gutter: () => {}, closePop: () => {}, paintOutline: () => {},
     tabRestoreState: () => {}, scrollApplyEditor: () => {}, paintErr: () => {}, queueRender: () => {}, reanchor: () => {}, refreshHl: () => {},
-    offerFileStash: async () => {}, tabSig: '', RangeSet: { of: () => {} }, setHl: { of: () => {} },
+    offerFileStash: async () => {}, tabSig: '', RangeSet: { of: () => {} }, setHl: { of: () => {} }, docProject: 'p', docMain: () => '/Doc.typ', dispatchEvent: () => true, CustomEvent: class {},
   })
   vm.runInContext(part('web/js/80-files-images.js', 'async function switchTab(', 'function offerFileStash('), c)
   await c.switchTab('fresh.typ')
@@ -191,7 +197,7 @@ test('an awaited resource list waits for the load that superseded it', async () 
   const rows = [deferred(), deferred()]
   const lists = [[{ name: 'sources.bib' }], [{ name: 'sources.bib' }, { name: 'numbers.csv' }]]
   let next = -1
-  const c = vm.createContext({
+  const c = vm.createContext({ tplName: '', 
     user: 'alice', docId: '', docProject: '', activeFile: '', tabDirty: false,
     myTpl: [], tplLoadN: 0, tplLoadP: null, painted: 0,
     api: () => rows[++next].promise,
@@ -215,9 +221,13 @@ test('an awaited resource list waits for the load that superseded it', async () 
 
 test('same-length source edits produce different compiler shadow signatures', () => {
   const c = context()
-  vm.runInContext(part('web/js/50-preview.js', 'const PV_HASH_MAX', 'const pvJobs') + '\nthis.signature = pvFileSig', c)
+  vm.runInContext(part('web/js/50-preview.js', 'const PV_TEXT_MAX', 'const pvJobs') + '\nthis.signature = pvFileSig', c)
+  const big = Buffer.alloc(300000, 'x'), same = Buffer.from('same')
   assert.notEqual(c.signature('part.typ', { version: 'v1', bytes: Buffer.from('Body') }),
                   c.signature('part.typ', { version: 'v1', bytes: Buffer.from('#ody') }))
+  assert.notEqual(c.signature('big.bib', { version: 'v1', bytes: big }),
+                  c.signature('big.bib', { version: 'v1', bytes: Buffer.from(big) }))
+  assert.equal(c.signature('a.typ', { version: 'v1', bytes: same }), c.signature('a.typ', { version: 'v1', bytes: same }))
 })
 
 test('nested sidebar buttons keep their native keyboard action', () => {
@@ -255,25 +265,6 @@ test('the Typst formatter is unavailable for bibliography and CSV buffers', () =
   c.tplName = 'layout.typ'; assert.equal(c.canFormat(), true)
 })
 
-test('late fallback diagnostics cannot paint a different document', async () => {
-  const pending = deferred()
-  let painted = false
-  const c = context({ activeFile: '', renderN: 1, pvObs: null, window: { pdfjsLib: {} },
-    typstReady: () => true, cmpDiags: [], errDiags: () => pending.promise,
-    paintErr: () => { painted = true }, shadowAll: async () => { throw new Error('compile unavailable') },
-  })
-  c.pvStale = (id, doc, tpl) => id !== c.renderN || doc !== c.docId || tpl !== c.tplName
-  vm.runInContext(part('web/js/50-preview.js', 'async function renderDirect(', 'let lastErrToast'), c)
-  const rendering = c.renderDirect(1, {})
-  await Promise.resolve()
-  c.docId = 'document-b'
-  pending.resolve([{ severity: 'error', message: 'Old error' }])
-  await rendering
-  assert.equal(painted, false)
-  assert.equal(c.cmpDiags.length, 0)
-})
-
-
 test('offline module edits stay dirty without sending requests or showing errors', async () => {
   let requests = 0
   const c = context({ tplName: 'layout.typ', tplDirty: true, tplSaving: null, tplT: null,
@@ -288,7 +279,7 @@ test('offline module edits stay dirty without sending requests or showing errors
 test('rights downgrade blocks dirty tab saves without discarding the draft', async () => {
   for (const role of ['editor', 'reviewer']) {
     let posts = 0
-    const c = context({ docRole: role, tabCanEdit: () => false, api: () => { posts++ } })
+    const c = context({ docRole: role, tabCanEdit: () => false, tabEditable: () => false, api: () => { posts++ } })
     vm.runInContext(saveSource, c)
     assert.equal(await c.flushTab(), false)
     assert.equal(posts, 0)
@@ -311,15 +302,15 @@ test('file tabs save to their project path with the version they were loaded at'
 test('a superseded project file list is dropped, the newest one sets the list and the edit right', async () => {
   const lists = [deferred(), deferred()]
   let calls = 0
-  const c = context({ docProject: 'project-a', filesDirty: true, filesAt: 0, FILES_TTL: 15000, lastMedia: '', docResReadonly: true,
-    api: () => lists[calls++].promise, renderMediaChips: () => {}, queueTabs: () => {}, console })
+  const c = context({ docProject: 'project-a', filesDirty: true, filesAt: 0, FILES_TTL: 15000, filesSig: '', docResReadonly: true,
+    api: (_m, url) => url.endsWith('/resources') ? Promise.resolve(null) : lists[calls++].promise, filesChanged: () => {}, queueTabs: () => {}, console })
   vm.runInContext(part('web/js/50-preview.js', 'async function loadProjectFiles(', 'async function pvFilesOnce('), c)
   const old = c.loadProjectFiles(true), fresh = c.loadProjectFiles(true)
   lists[1].resolve({ files: [{ path: 'b.png', version: 'v2' }], readonly: false })
   assert.equal(await fresh, true)
   lists[0].resolve({ files: [{ path: 'a.png', version: 'v1' }], readonly: true })
   assert.equal(await old, false)
-  assert.deepEqual(c.lastFiles.map(f => f.path), ['b.png'])
+  assert.deepEqual(Array.from(c.lastFiles, f => f.path), ['b.png'])
   assert.equal(c.docResReadonly, false)
   assert.equal(c.filesDirty, false)
 })
@@ -329,9 +320,9 @@ test('sidebar role changes disable the main editor in place and preserve drafts 
   const ytext = { marker: 'original Yjs' }
   const c = context({ activeFile: '', docRole: 'editor', openedTrashed: false, ytext,
     cm: { dispatch: x => { editable = x.effects } }, editableComp: { reconfigure: x => x }, editMode: x => x,
-    updCNewTip: () => {}, hidePops: () => {}, refreshHl: () => {}, queueTabs: () => {}, renderMediaChips: () => {}, lastFiles: [],
+    updCNewTip: () => {}, hidePops: () => {}, refreshHl: () => {}, queueTabs: () => {}, filesChanged: () => {}, lastFiles: [],
   })
-  c.tabCanEdit = () => c.docRole !== 'reviewer'
+  c.tabCanEdit = c.tabEditable = () => c.docRole !== 'reviewer'
   vm.runInContext(part('web/js/60-docs.js', 'function refreshDocRole(', 'function updNavFade('), c)
   c.refreshDocRole({ own: [], shared: [{ id: c.docId, role: 'reviewer' }] })
   assert.equal(editable, false)
@@ -350,7 +341,7 @@ test('readonly navigation keeps latest draft locally only with consent and worki
   for (const choice of ['leave', 'stay', 'storage-fails']) {
     const saved = new Map()
     let posts = 0, prompts = 0
-    const c = context({ tabCanEdit: () => false, api: () => { posts++ },
+    const c = context({ tabCanEdit: () => false, tabEditable: () => false, api: () => { posts++ },
       askPick: async () => { prompts++; c.text = 'Latest draft'; return choice === 'stay' ? 1 : 0 },
       localStorage: { setItem: (k, v) => { if (choice === 'storage-fails') throw Error('full'); saved.set(k, v) }, getItem: k => saved.get(k) },
     })

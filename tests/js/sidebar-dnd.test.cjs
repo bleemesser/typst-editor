@@ -81,16 +81,16 @@ test('private module rows carry their collection folder into drag data', () => {
   c.resRow({ name: 'module.typ', folder: 'nested' })
   assert.deepEqual(plain(made[0]), { personal: true, entry: { kind: 'resource', name: 'module.typ', folder: 'nested' } })
 })
-test('drops onto a second-level folder keep the destination for copy and move', async () => {
+test('a drop on another project asks to copy into the drop folder; Ctrl in the same project copies there', async () => {
   const calls = []
-  const c = context({ projectEditable: () => true, projects: [{ id: 'source' }], transferProjectEntry: async (...args) => calls.push(args) })
+  const c = context({ projectEditable: () => true, projects: [{ id: 'source' }], crossProjectDrop: async (...args) => calls.push(args) })
   vm.runInContext(projectCode.slice(projectCode.indexOf('function projectDropTarget'), projectCode.indexOf('async function renamePersonalResource')), c)
   const target = { id: 'target' }, host = row()
   c.projectDropTarget(host, target, 'a/b')
   await host.ondrop(drop({ project: 'source', entry: { kind: 'resource', name: 'src/mod.typ' } }))
-  assert.equal(calls[0][3], target)
-  assert.equal(calls[0][4], true)
-  assert.equal(calls[0][5], 'a/b')  // cross-project move keeps the folder row as target
+  assert.deepEqual(plain(calls[0][0]), [{ p: { id: 'source' }, entry: { kind: 'resource', name: 'src/mod.typ' } }])
+  assert.equal(calls[0][1], target)
+  assert.equal(calls[0][2], 'a/b')  // between projects: the copy dialog, into the drop folder
 
   const copyCalls = []
   c.transferProjectEntry = async (...args) => copyCalls.push(args)
@@ -147,5 +147,5 @@ test('a dragged selection only drops onto the trash or a project folder', async 
   assert.equal(dropped, undefined) // a selected folder never lands inside itself
   const other = row(), target = { id: 'c' }; c.projectDropTarget(other, target, 'g')
   await other.ondrop(drop({ project: 'a', entry: items[0].entry, items }))
-  assert.deepEqual(plain(dropped), [items, { id: 'c' }, 'g', true])
+  assert.deepEqual(plain(dropped), [items, { id: 'c' }, 'g', true, true]) // cross-project items ask before they copy
 })

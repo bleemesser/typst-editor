@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const vm = require('node:vm')
 
 const source = fs.readFileSync('web/js/96-login-actions.js', 'utf8')
-const start = source.indexOf('const avUrl')
+const start = source.indexOf('const AV_TTL')
 const helpers = source.slice(start, source.indexOf('let regMode', start))
 
 function setup({ user, avatarV, withImage, statuses, offline }) {
@@ -33,7 +33,7 @@ test('a person with a profile picture shows the picture without initials on top'
   assert.equal(dot.textContent, 'BO') // initials until the image is confirmed
   await flush()
   assert.equal(dot.textContent, '')
-  assert.match(dot.style.background, /url\("\/api\/avatar\/bob\?v=1"\)/)
+  assert.match(dot.style.background, /url\("\/api\/avatar\/bob\?v=t\d+"\)/)
 })
 
 test('a person without a profile picture keeps the initials and is not re-probed after the 404', async () => {
@@ -78,7 +78,7 @@ test('a probe that fell on its face (network down) is retried by a later render'
   await flush()
   assert.equal(requested.length, 2) // failed answer was not cached
   assert.equal(dot.textContent, '')
-  assert.match(dot.style.background, /url\("\/api\/avatar\/bob\?v=1"\)/)
+  assert.match(dot.style.background, /url\("\/api\/avatar\/bob\?v=t\d+"\)/)
 })
 
 test('a server hiccup (5xx, 429) is retried too, a follow-up 404 is not', async () => {
@@ -121,5 +121,5 @@ test('offline tabs ask nothing, yet recover with the next render back online', a
   await flush()
   assert.equal(requested.length, 1)
   assert.equal(dot.textContent, '')
-  assert.match(dot.style.background, /url\("\/api\/avatar\/bob\?v=1"\)/)
+  assert.match(dot.style.background, /url\("\/api\/avatar\/bob\?v=t\d+"\)/)
 })

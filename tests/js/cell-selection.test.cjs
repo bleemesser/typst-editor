@@ -3,13 +3,15 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
 const source = fs.readFileSync('web/js/features/csv.js', 'utf8')
+const changesSrc = fs.readFileSync('web/js/features/changes.js', 'utf8'), syncSrc = fs.readFileSync('web/js/40-editor-sync.js', 'utf8')
+const diffHelpers = [changesSrc.slice(0, changesSrc.indexOf('// url:')), syncSrc.slice(syncSrc.indexOf('function diffSpan'), syncSrc.indexOf('const diffMap')), fs.readFileSync('web/js/features/text-diff.js', 'utf8')].join('\n')
 const plain = value => JSON.parse(JSON.stringify(value))
 function gridContext() {
   const handlers = new Map(), saved = []
   const grid = { hidden: true, classList: { toggle() {} }, addEventListener(type, run) { handlers.set(type, run) }, querySelectorAll: () => [], focus() {}, setPointerCapture() {}, contains: () => true }
   const c = vm.createContext({ window: {}, el: () => grid, $: () => ({ append() {} }), docId: '', tplName: '', activeFile: '', tabName: () => 'main.typ',
-    ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} }, cm: { contentDOM: {}, state: { doc: { length: 0 } }, dispatch: value => saved.push(value) }, document: {} })
-  vm.runInContext(source, c)
+    ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} }, cm: { contentDOM: {}, state: { doc: { length: 0, toString: () => '' } }, dispatch: value => saved.push(value) }, document: {} })
+  vm.runInContext(diffHelpers, c); vm.runInContext(source, c)
   vm.runInContext("csvEditable = true; csvIdentity = 'sheet'; csvRows = [['a','b','c'],['d','e','f'],['g','h','i']]; csvAnchor=[0,0]; csvSelection=[1,1]; csvSelected=true", c)
   return { c, handlers, saved, grid, rows: () => plain(vm.runInContext('csvRows', c)) }
 }

@@ -79,9 +79,12 @@ test('a renamed open file tab reopens under its new path', async () => {
   await c.renameProjectEntry({ id: 'p' }, 'old.typ')
   assert.deepEqual(switches, ['', 'new.typ'])
 })
-test('legacy document fallback and library permissions exclude guests and readers', () => {
+test('entries split into documents and files, and library permissions exclude guests and readers', () => {
   const c = setup({ lastOwn: [{ id: 'd', project_id: 'p' }] })
-  assert.equal(c.projectEntries({ id: 'p' }).documents.length, 1)
+  const split = c.projectEntries({ id: 'p', entries: [{ path: 'a/Doc.typ', doc_id: 'd', main: true }, { path: 'x.png' }] })
+  assert.deepEqual(JSON.parse(JSON.stringify(split.documents)), [{ id: 'd', title: 'Doc', folder: 'a', main: true }])
+  assert.deepEqual(Array.from(split.files, f => f.path), ['x.png'])
+  assert.equal(c.projectEntries({ id: 'p' }).documents.length, 0) // no legacy documents/files fallback
   for (const role of ['guest', 'reviewer']) assert.equal(c.projectEditable({ role }), false)
   assert.equal(c.projectEditable({ role: 'editor' }), true)
   assert.equal(c.projectEditable({ role: 'editor', can_edit_library: false }), false)
@@ -135,13 +138,6 @@ test('project share uses project membership and omits document invites', async (
   assert.match(share, /const shareUrl = project \? `\/api\/projects\/\$\{project\}\/members`/)
   assert.ok(share.indexOf('if (project) return') < share.indexOf("t('share.inviteTitle')"))
 })
-test('project actions use standard icons and never expose drawer membership', () => {
-  const paint = source.slice(source.indexOf('function paintProjects'), source.indexOf('async function newProjectDoc'))
-  assert.match(paint, /ICO_PLUS/); assert.match(paint, /ICO_EDIT/); assert.match(paint, /ICO_TRASH/); assert.doesNotMatch(paint, /ICO_MORE/); assert.match(paint, /projectMenu\(p, '', add\)/)
-  assert.doesNotMatch(paint, /projectMembers|projects\.members/)
-  assert.match(source, /b\.title = label; b\.setAttribute\('aria-label', label\)/)
-})
-
 test('project share preserves document-only guests without granting project membership', async () => {
   const share = readFileSync('web/js/88-share-offline.js', 'utf8')
   const load = share.slice(share.indexOf('async function loadShares()'), share.indexOf('function roleSel('))
@@ -226,8 +222,8 @@ test('sidebar callers share one request and schedule one follow-up', async () =>
 test('project tabs list only what was opened: documents and project files', () => {
   const files = readFileSync('web/js/80-files-images.js', 'utf8')
   const fn = files.slice(files.indexOf('function projectTabEntry('), files.indexOf('const tabErrs'))
-  const c = setup({ window: {}, projects: [{ id: 'p', documents: [{ id: 'd' }, { id: 'other' }],
-    files: [{ path: 'image.png' }, { path: 'data/data.csv' }, { path: 'closed.png' }] }],
+  const c = setup({ window: {}, projects: [{ id: 'p', entries: [{ path: 'Main.typ', doc_id: 'd' }, { path: 'Other.typ', doc_id: 'other' },
+    { path: 'image.png' }, { path: 'data/data.csv' }, { path: 'closed.png' }] }],
     lastFiles: [{ path: 'image.png' }, { path: 'closed.png' }], tabName: k => k })
   vm.runInContext(fn, c)
   vm.runInContext("openTabs = ['d:d', 'd:other', 'f:image.png', 'f:data/data.csv', 'r:unused.typ', 'f:gone.png', 'f:d/image.png']", c)
@@ -259,7 +255,7 @@ test('history remains project-wide for modules and read-only project members', (
 
 test('preview keeps compiling the document beside text and binary file tabs, but not for a personal module', async () => {
   const preview = readFileSync('web/js/50-preview.js', 'utf8')
-  const fn = preview.slice(preview.indexOf('async function render()'), preview.indexOf('async function renderDirect'))
+  const fn = preview.slice(preview.indexOf('async function render()'), preview.indexOf('const PV_NOTE_MS'))
   let started = 0
   const c = setup({ window: {}, tplName: '', activeFile: 'lib/module.typ', renderN: 0, $: () => ({}), pvBar: () => { started++; throw new Error('stop') } })
   vm.runInContext(fn, c)
@@ -288,19 +284,6 @@ test('file download menu follows the active extension and omits document exports
   assert.equal(c.exportItems().length, 5)
 })
 
-test('rail shortcuts open a collapsed section and never close an open one', () => {
-  const ui = readFileSync('web/js/ui-layer.js', 'utf8')
-  const fn = ui.slice(ui.indexOf('  function section(hid)'), ui.indexOf('  var RAIL ='))
-  let expanded = false, clicks = 0, scrolls = 0
-  const heading = { getAttribute: () => String(expanded), click: () => assert.fail('header is not the toggle'),
-    querySelector: () => ({ click: () => { expanded = true; clicks++ } }), scrollIntoView: () => scrolls++ }
-  const c = vm.createContext({ expand: () => {}, $: () => heading, setTimeout: fn => fn() })
-  vm.runInContext(fn, c)
-  c.section('trashH'); c.section('trashH')
-  assert.equal(expanded, true); assert.equal(clicks, 1); assert.equal(scrolls, 2)
-})
-
-
 test('repeated CSV sidebar clicks share one pending open', async () => {
   let finish, switches = 0
   const c = setup({ window: { changeSession: {} },
@@ -316,36 +299,12 @@ test('repeated CSV sidebar clicks share one pending open', async () => {
 
 
 test('empty trash sends one bulk request for twelve entries and never opens a document', async () => {
-  const nodes = new Map(), writes = []
-  const node = () => ({ style: {}, children: [], dataset: {}, setAttribute: () => {}, appendChild(n) { this.children.push(n) },
-    append(...ns) { this.children.push(...ns) }, replaceChildren() { this.children = [] } })
-  const c = vm.createContext({ $: id => { if (!nodes.has(id)) nodes.set(id, node()); return nodes.get(id) },
-    el: node, icoBtn: node, t: key => key, kb: () => {}, sidebarDropTarget: () => {}, sidebarDrag: () => {},
-    secShut: new Set(), docId: 'active', activeFile: '', ICO_UNDO: '', ICO_X: '', ICO_MORE: '',
-    searchOn: () => false, searchFilters: {}, searchFold: new Set(), searchEmpty: node,
-    searchMatch: () => false, searchContent: () => 0, searchTextEl: (cls, text) => node(cls, text),
-    searchHitBadge: () => {}, searchFindQ: () => '', findWith: () => {},
-    ask: async () => true, sidebar: async () => {}, reanchorSideMenu: () => {}, closeView: () => assert.fail('active document must stay open'),
-    openDoc: () => assert.fail('deletion must not open a document'), toast: message => assert.fail(message),
+  const writes = []
+  const c = vm.createContext({ t: key => key, docId: 'active', ask: async () => true, sidebar: async () => {},
+    closeView: () => assert.fail('active document must stay open'), openDoc: () => assert.fail('deletion must not open a document'),
     api: async (method, url) => { writes.push([method, url]); return { documents: [] } } })
   const docs = readFileSync('web/js/60-docs.js', 'utf8')
-  vm.runInContext(docs.slice(docs.indexOf('function paintTrash('), docs.indexOf("$('q').oninput")), c)
-  c.paintTrash(Array.from({ length: 12 }, (_, i) => ({ id: 'trash' + i, title: 'Old ' + i })))
-  await nodes.get('trashH').children[1].sideMenuItems()[0].run()
+  vm.runInContext(docs.slice(docs.indexOf('async function emptyTrash('), docs.indexOf('function searchResultsList(')), c)
+  await c.emptyTrash(Array.from({ length: 12 }, (_, i) => ({ id: 'trash' + i, title: 'Old ' + i })))
   assert.deepEqual(writes, [['DELETE', '/api/trash']])
-})
-
-
-test('expanding a project from welcome opens its first document without replacing an open editor', async () => {
-  const fn = source.slice(source.indexOf('    const toggle = async () =>'), source.indexOf('    title.onclick = toggle'))
-  const opened = []
-  const c = vm.createContext({ key: 'project:p', shut: new Set(['project:p']), entries: { documents: [{ id: 'first' }, { id: 'second' }] },
-    searching: false, searchFold: new Set(), docId: '', tplName: '', saveShut: () => {}, paintOwn: () => {}, paintShared: () => {},
-    lastShared: [], openDoc: async id => opened.push(id) })
-  vm.runInContext(fn + '; globalThis.toggleProject = toggle', c)
-  await c.toggleProject()
-  assert.deepEqual(opened, ['first'])
-  c.docId = 'already-open'; c.shut.add('project:p')
-  await c.toggleProject()
-  assert.deepEqual(opened, ['first'])
 })

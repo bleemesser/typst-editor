@@ -105,7 +105,7 @@ test('leaving an added document tab restores source without requesting a nonexis
   let text
   Object.assign(c, { closePop() {}, sessionStashTimer: 0, clearTimeout: () => {}, packageDraft: async () => {}, sessionStashKey: () => 'draft',
     localStorage: { removeItem: () => {} }, fileCache: new Map(), shadow: 'Source document', setT: value => { text = value },
-    cm: { dispatch: () => {} }, editableComp: { reconfigure: () => {} }, editMode: () => {}, tabCanEdit: () => true,
+    cm: { dispatch: () => {} }, editableComp: { reconfigure: () => {} }, editMode: () => {}, tabCanEdit: () => true, tabEditable: () => true,
     paintTabs: () => {}, paintFileExtras: () => {}, paintOutline: () => {}, reanchor: () => {}, gutter: () => {}, refreshHl: () => {}, queueRender: () => {},
     paintSuggestionControls: () => {}, sidebar: async () => {}, loadComments: async () => {}, sessionOriginalSwitchTab: async () => { throw Error('nonexistent file requested') } })
   vm.runInContext(packages.slice(packages.indexOf('async function endChangeSession'), packages.indexOf('async function choosePackage')), c)
@@ -226,7 +226,7 @@ test('ending acceptance preserves main and module views instead of restoring old
     Object.assign(c, { closePop() {}, activeFile: key, isTplKey: value => value.startsWith('@'), sessionStashTimer: 0,
       clearTimeout() {}, packageDraft: async () => {}, sessionStashKey: () => 'draft',
       localStorage: { removeItem() {} }, fileCache: new Map(), shadow: 'Accepted source',
-      setT: (...args) => { restored = args }, cm: { dispatch() {} }, editableComp: { reconfigure() {} }, editMode() {}, tabCanEdit: () => true,
+      setT: (...args) => { restored = args }, cm: { dispatch() {} }, editableComp: { reconfigure() {} }, editMode() {}, tabCanEdit: () => true, tabEditable: () => true,
       paintTabs() {}, paintFileExtras() {}, paintOutline() {}, reanchor() {}, gutter() {}, refreshHl() {}, queueRender() {}, paintSuggestionControls() {},
       sidebar: async () => {}, loadComments: async () => {}, sessionOriginalSwitchTab: async (...args) => { switched = args; return true } })
     vm.runInContext(packages.slice(packages.indexOf('async function endChangeSession'), packages.indexOf('async function choosePackage')), c)

@@ -3,8 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
 const read = name => fs.readFileSync('web/js/' + name, 'utf8')
-const syncSource = read('89-sync-source.js'), settings = syncSource + read('90-settings.js')
-const preview = read('50-preview.js')
+const settings = read('89-sync-source.js') + read('90-settings.js')
 const editorSync = read('40-editor-sync.js')
 const slice = (src, a, b) => {
   const i = src.indexOf(a), j = src.indexOf(b, i)
@@ -34,13 +33,8 @@ function edCtx({ text, items, owned, active = '', secAt = {} }) {
     function pvSecAtY() { return secAt }
     function pvSecAtLine() { return null }
     function pvSections() { return [] }
-    function syncText(s) { return String(s).toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, ' ').trim() }
-    function smMap() { return { own: items.map(it => owned[it.s] != null) } }
-    function smTokenAt(M, pi, ii) { return ii >= 0 ? { ti: ii, k: 0 } : null }
-    function smWordAt(M, ti) { return { key: activeFile, at: owned[items[ti].s] } }
+    for (const it of items) if (owned[it.s] != null) it.src = { key: activeFile, at: owned[it.s] }
   `, c)
-  vm.runInContext(syncSource.slice(syncSource.indexOf('function pvItemDist')), c)
-  vm.runInContext(slice(settings, 'function pvBlockLines', 'function pvBlockNeedle'), c)
   vm.runInContext(slice(settings, 'function syncEdTab', "try { $('preview').addEventListener('wheel'"), c)
   return c
 }
@@ -64,22 +58,6 @@ test('an open chapter tab follows its own text and leaves main-document text alo
   assert.deepEqual(c2.log, []) // no section of this file at the reading point: no ratio jump inside the chapter
 })
 
-test('a generated marker keeps the gap it stands in, so a back-link lands beside its call', () => {
-  const c = vm.createContext({})
-  vm.runInContext(slice(settings, 'function pvCaptionCut', 'const SRC_MATH'), c)
-  vm.runInContext(slice(settings, 'function syncText', 'function syncPlain'), c)
-  const row = [item('First claim', 141, 181, 94), item('1', 236, 181, 7, 22), item('and second claim', 248, 181, 155), item('2', 403, 181, 7, 22), item('here. Third claim', 415, 181, 154), item('3', 569, 181, 7, 22), item('ends.', 581, 181, 46)]
-  const out = c.pvClickNeedles(row, row[5], 0)
-  const nd = out.find(n => !/3/.test(n.s)) // the row without the clicked marker
-  assert.ok(nd, JSON.stringify(out))
-  assert.equal(nd.s.slice(0, nd.off), 'First claim 1 and second claim 2 here. Third claim') // the third marker follows "Third claim", not the row start
-  const v = vm.createContext({})
-  vm.runInContext(slice(settings, 'const SRC_MATH', 'function srcObjs'), v)
-  const L = v.srcViewScan('Short#footnote[Note body.] here').lines[0]
-  assert.equal(L.s, 'Short here')
-  assert.equal(L.map[5], 5) // the gap of the marker sits on the #footnote call
-})
-
 test('the 1:1 Yjs path repairs a start text that differed from Y', () => {
   const state = { y: 'abc', wrote: null }
   const c = vm.createContext({
@@ -97,9 +75,3 @@ test('the 1:1 Yjs path repairs a start text that differed from Y', () => {
   assert.equal(c.shadow, 'xQbc')
 })
 
-test('a late fallback render never takes the page state back from a newer one', () => {
-  const direct = slice(preview, 'async function renderDirect', 'let lastErrToast')
-  const claim = direct.indexOf('pvMetaClaim(id)'), shown = direct.indexOf('shownN = id')
-  assert.ok(claim > 0 && claim < shown, 'renderDirect must claim the page state before it shows its pages')
-  assert.ok(!/pvMetaGen = id/.test(direct), 'renderDirect must not overwrite pvMetaGen unconditionally')
-})

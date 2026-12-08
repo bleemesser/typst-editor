@@ -2,6 +2,12 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
+const baseContext = vm.createContext
+vm.createContext = o => { // the shared tab host helper of 80-files-images.js, as the page defines it
+  const c = baseContext(o)
+  if (!('tabHost' in o)) vm.runInContext("function tabHost() { return (typeof docId !== 'undefined' && docId) || (typeof docProject !== 'undefined' && docProject && !tplName ? '@' + docProject : '') }", c)
+  return c
+}
 
 const read = f => fs.readFileSync(f, 'utf8')
 const between = (src, a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i); return src.slice(i, j < 0 ? src.length : j) }
@@ -12,7 +18,7 @@ const fn = (src, head) => { const i = src.indexOf(head); assert.ok(i >= 0, head)
 
 test('closing a live tab never force-saves its Yjs snapshot over the room', () => {
   const calls = [], handlers = {}
-  const c = vm.createContext({ handlers, fetch: (url, o) => calls.push([url, o]), addEventListener: (ev, fn) => { handlers[ev] = fn },
+  const c = vm.createContext({ tplName: '',  handlers, fetch: (url, o) => calls.push([url, o]), addEventListener: (ev, fn) => { handlers[ev] = fn },
     prov: { wsconnected: true }, synced: true, ydoc: {}, ytext: { toString: () => 'live text' }, docId: 'd1', docRole: 'owner', openedTrashed: false,
     tplName: '', tplDirty: false, tabDirty: false, activeFile: '', fileLive: null, localStorage: { removeItem() {} }, lsSet() {},
     $: () => ({ textContent: 'Saving…' }), t: k => k })
@@ -23,7 +29,7 @@ test('closing a live tab never force-saves its Yjs snapshot over the room', () =
 
 test('an explicit save never escalates a 409 to force on its own; the retry stays bound to its document', async () => {
   const posts = [], toasts = []
-  const c = vm.createContext({ window: {}, docId: 'd1', tplName: '', activeFile: '', synced: true, docRole: 'owner', ytext: { toString: () => 'x' },
+  const c = vm.createContext({ tplName: '',  window: {}, docId: 'd1', tplName: '', activeFile: '', synced: true, docRole: 'owner', ytext: { toString: () => 'x' },
     prov: { wsconnected: true }, navigator: { onLine: true }, saveT: 0, tplT: 0, clearTimeout() {}, wsLive: () => true, t: k => k,
     $: () => ({}), toast: (msg, fn) => toasts.push(fn),
     api: async (m, u, body) => { posts.push(body); const e = new Error('conflict'); e.status = 409; throw e } })
@@ -38,11 +44,11 @@ test('an explicit save never escalates a 409 to force on its own; the retry stay
 
 const preview = read('web/js/50-preview.js')
 const pvCtx = (files, fetch) => {
-  const c = vm.createContext({ docId: 'doc', docProject: 'p', openN: 1, docMain: () => '/__doc__.typ', fileUrl: p => p, renderMediaChips() {}, queueTabs() {},
-    updateProjectFontMeta() {}, lastMedia: '', docResReadonly: false, tabSig: '', console: { warn() {} }, filesDirty: false, filesAt: Date.now(), FILES_TTL: 15000,
+  const c = vm.createContext({ tplName: '',  docId: 'doc', docProject: 'p', openN: 1, docMain: () => '/__doc__.typ', fileUrl: p => p, filesChanged() {}, queueTabs() {},
+    updateProjectFontMeta() {}, filesSig: '', docResReadonly: false, tabSig: '', console: { warn() {} }, filesDirty: false, filesAt: Date.now(), FILES_TTL: 15000,
     lastFiles: files, fileCache: new Map(), activeFile: '', tabDirty: false, fetch, api: async () => ({ files }), pvFileSig: n => n, pvBibSig: '', bibKeys: [],
     TextDecoder, Uint8Array, liveTab: () => false, t: (_k, a) => a.name, setTimeout: f => f() })
-  vm.runInContext(between(preview, 'async function pvFiles()', 'async function shadowAll('), c)
+  vm.runInContext(between(preview, 'async function pvFiles()', 'const pvStale ='), c)
   return c
 }
 
@@ -72,7 +78,7 @@ test('a late 404 from a reopened document does not evict a file from the current
 })
 
 test('a finished upload only inserts where it was started', () => {
-  const c = vm.createContext({ docId: 'A', openN: 1, activeFile: '', window: {} })
+  const c = vm.createContext({ tplName: '',  docId: 'A', openN: 1, activeFile: '', window: {} })
   const same = vm.runInContext(files.split('\n').find(l => l.startsWith('const uploadHere')) + '\nuploadHere', c)()
   assert.equal(same(), true)
   c.activeFile = 'm.typ'; assert.equal(same(), false)
@@ -83,7 +89,7 @@ test('a finished upload only inserts where it was started', () => {
 const inbox = read('web/js/features/inbox.js')
 const inboxCtx = extra => {
   const posts = []
-  const c = vm.createContext({ posts, window: {}, docId: 'cur', docProject: 'p0', activeFile: '', hidePops() {}, loadInbox() {}, toast() {}, t: k => k,
+  const c = vm.createContext({ tplName: '',  posts, window: {}, docId: 'cur', docProject: 'p0', activeFile: '', hidePops() {}, loadInbox() {}, toast() {}, t: k => k,
     lastOwn: [{ id: 'd1', project_id: 'p1' }], lastShared: [], api: async (m, u) => { if (m === 'POST') posts.push(u); return { base: 's', snapshots: [] } },
     openChanges: async () => {}, ...extra })
   vm.runInContext(fn(inbox, 'async function inboxLeaveSession(') + fn(inbox, 'async function goInbox(') + fn(inbox, 'async function openProjectChanges('), c)
@@ -106,7 +112,7 @@ const zz = read('web/js/features/zz-change-packages.js')
 
 test('a proposal fetched for project A never starts a session in project B', async () => {
   const calls = []
-  const c = vm.createContext({ docProject: 'B', openedTrashed: false, window: {}, sessionStarting: false, synced: true, api: async u => calls.push(u) })
+  const c = vm.createContext({ tplName: '',  docProject: 'B', openedTrashed: false, window: {}, sessionStarting: false, synced: true, api: async u => calls.push(u) })
   vm.runInContext(fn(zz, 'async function startChangeSession('), c)
   assert.equal(await c.startChangeSession({ id: 'p1', files: [] }, 'A'), undefined)
   assert.deepEqual(calls, [])
@@ -114,7 +120,7 @@ test('a proposal fetched for project A never starts a session in project B', asy
 
 test('proposal navigation follows click order, not the order the preflights answer', async () => {
   const opened = [], pending = {}
-  const c = vm.createContext({ window: { changeSession: { project: 'p' } }, opened,
+  const c = vm.createContext({ tplName: '',  window: { changeSession: { project: 'p' } }, opened,
     openDoc: async id => opened.push(id), sessionActivate: async () => {}, endChangeSession: async () => true,
     api: (m, u) => new Promise(r => { pending[u.split('/').pop()] = () => r({ project_id: 'p' }) }) })
   vm.runInContext(between(zz, 'const sessionOriginalOpenDoc', 'const sessionOriginalOpenTpl'), c)
@@ -132,7 +138,7 @@ test('the document stash restore only writes into the document editor', () => {
 
 test('a module stash never lands in a proposal that shows the same path', () => {
   const toasts = [], saves = []
-  const c = vm.createContext({ activeFile: 'a.typ', docId: 'd', window: { changeSession: {} }, tabDirty: false, Date, getT: () => 'server',
+  const c = vm.createContext({ tplName: '',  activeFile: 'a.typ', docId: 'd', window: { changeSession: {} }, tabDirty: false, Date, getT: () => 'server',
     localStorage: { getItem: () => JSON.stringify({ t: Date.now(), c: 'server plus' }), removeItem() {} }, toast: (m, fn) => toasts.push(fn), t: k => k,
     fileStashKey: (d, k) => d + k, setT() { saves.push('setT') }, queueFileSave() { saves.push('save') }, queueRender() {} })
   vm.runInContext(fn(files, 'function offerFileStash('), c)
@@ -144,7 +150,7 @@ test('a module stash never lands in a proposal that shows the same path', () => 
 test('a save conflict that answers after another document opened offers nothing for it', async () => {
   const toasts = [], save = { textContent: '' }
   let reject
-  const c = vm.createContext({ window: {}, docId: 'A', tplName: '', activeFile: '', synced: true, docRole: 'owner', ytext: { toString: () => 'x' },
+  const c = vm.createContext({ tplName: '',  window: {}, docId: 'A', tplName: '', activeFile: '', synced: true, docRole: 'owner', ytext: { toString: () => 'x' },
     prov: { wsconnected: true }, navigator: { onLine: true }, saveT: 0, tplT: 0, clearTimeout() {}, wsLive: () => true, t: k => k,
     $: () => save, toast: (msg, fn) => toasts.push(fn),
     api: () => new Promise((_, r) => { reject = r }) })
@@ -168,7 +174,7 @@ test('a proposal notification stays unread when its proposal did not open', asyn
 
 test('closing a connected tab stashes text the socket has not sent yet', () => {
   const stash = {}, handlers = {}
-  const c = vm.createContext({ handlers, fetch() {}, addEventListener: (ev, fn) => { handlers[ev] = fn },
+  const c = vm.createContext({ tplName: '',  handlers, fetch() {}, addEventListener: (ev, fn) => { handlers[ev] = fn },
     prov: { wsconnected: true, ws: { bufferedAmount: 12 } }, synced: true, ydoc: {}, ytext: { toString: () => 'last words' }, docId: 'd1', docRole: 'owner', openedTrashed: false,
     tplName: '', tplDirty: false, tabDirty: false, activeFile: '', fileLive: null, localStorage: { removeItem() {} }, lsSet: (k, v) => { stash[k] = JSON.parse(v).c },
     $: () => ({ textContent: 'docs.saved' }), t: k => k })
@@ -181,7 +187,7 @@ const live = read('web/js/features/file-live.js')
 const liveCtx = extra => {
   const stash = {}, handlers = {}, save = { textContent: '' }
   const prov = { wsconnected: true, on: (ev, fn) => { handlers[ev] = fn }, awareness: { on() {} }, destroy() {} }
-  const c = vm.createContext({ stash, handlers, save, TEXT_EXT: /\.typ$/, docProject: 'p', docId: 'd', activeFile: 'a.typ', window: {}, fileLive: null, mainThreads: null,
+  const c = vm.createContext({ tplName: '',  stash, handlers, save, TEXT_EXT: /\.typ$/, docProject: 'p', docId: 'd', activeFile: 'a.typ', window: {}, fileLive: null, mainThreads: null,
     location: { protocol: 'http:', host: 'h' }, setTimeout: () => 0, clearTimeout() {}, t: k => k, $: () => save, text: 'abc',
     Y: { Doc: class { getText() { return { observe() {}, toString: () => c.text } } destroy() {} } }, WebsocketProvider: function () { return prov },
     yPush() {}, getT: () => c.text, renderPeers() {}, closePop() {}, loadComments: async () => {}, lsSet: (k, v) => { stash[k] = JSON.parse(v).c },
@@ -218,7 +224,7 @@ test('a live module that resyncs after offline typing is clean again and not sta
 
 test('restoring a module stash is a normal editor edit (the live room gets it), never a REST save around the room', () => {
   const dispatched = [], toasts = []
-  const c = vm.createContext({ activeFile: 'a.typ', docId: 'd', window: {}, tabDirty: false, text: 'server', Date,
+  const c = vm.createContext({ tplName: '',  activeFile: 'a.typ', docId: 'd', window: {}, tabDirty: false, text: 'server', Date,
     localStorage: { getItem: () => JSON.stringify({ t: Date.now(), c: 'server plus' }), removeItem() {} },
     getT: () => c.text, liveTab: () => true, toast: (m, fn) => toasts.push(fn), t: k => k, fileStashKey: (d, k) => d + k,
     cm: { dispatch: tr => dispatched.push(tr) }, queueFileSave: () => { throw new Error('no REST save for a live tab') } })
@@ -236,7 +242,7 @@ const sync = read('web/js/40-editor-sync.js')
 
 test('a peer edit to the main room in proposal mode moves the document comments, not the module ones', () => {
   const seen = []
-  const c = vm.createContext({ window: { changeSession: {} }, shadow: 'abc', ytext: { toString: () => 'xabc' }, synced: true,
+  const c = vm.createContext({ tplName: '',  window: { changeSession: {} }, shadow: 'abc', ytext: { toString: () => 'xabc' }, synced: true,
     threads: [{ id: 'module' }], mainThreads: [{ id: 'main' }], queueContentRefresh() {}, sessionRemote() {}, refreshHl() {}, queueRender() {},
     mapThreads: () => seen.push(c.threads[0].id) })
   vm.runInContext(sync.split('function setYText')[0] + fn(sync, 'function pullRemote(') + fn(live, 'function withMainThreads('), c)
@@ -250,7 +256,7 @@ test('a tab switch keeps the old room until it commits, and a click back on the 
   const order = []
   let release
   const room = { path: 'b.typ', ytext: { toString: () => 'B live' }, shadow: '' }
-  const c = vm.createContext({ window: {}, docId: 'd', openN: 1, tabSeq: 0, activeFile: 'a.typ', tabDirty: false, fileT: 0, lastFiles: [{ path: 'b.typ' }],
+  const c = vm.createContext({ tplName: '',  window: {}, docId: 'd', openN: 1, tabSeq: 0, activeFile: 'a.typ', tabDirty: false, fileT: 0, lastFiles: [{ path: 'b.typ' }],
     TEXT_EXT: /\.typ$/, fileLive: { path: 'a.typ' }, clearTimeout() {}, flushTab: async () => true, tabSaveState() {}, saveDocScroll() {},
     loadProjectFiles: async () => {}, canFileLive: () => true, openFileLive: () => new Promise(r => { release = () => r(room) }),
     closeFileLive: () => order.push('close'), dropFileLive: r => order.push('drop ' + r.path), setT() { order.push('setT') } })

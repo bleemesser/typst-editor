@@ -4,6 +4,7 @@ const { readFileSync } = require('node:fs')
 const vm = require('node:vm')
 const projects = readFileSync('web/js/features/projects.js', 'utf8')
 const files = readFileSync('web/js/80-files-images.js', 'utf8')
+const uploads = readFileSync('web/js/features/upload-dialog.js', 'utf8')
 const tabsCode = files.slice(files.indexOf('const OPEN_TABS_KEY'), files.indexOf('const tabErrs'))
 
 function projectCtx(extra = {}) {
@@ -13,7 +14,7 @@ function projectCtx(extra = {}) {
   return c
 }
 
-test('sidebar tree: one tree of documents and files, implied and empty folders, two levels, deeper legacy paths folded', () => {
+test('sidebar tree: one tree of documents and files, implied and empty folders, any depth', () => {
   const c = projectCtx()
   const p = { id: 'p', folders: ['empty/inner'] }
   const entries = {
@@ -29,9 +30,9 @@ test('sidebar tree: one tree of documents and files, implied and empty folders, 
   assert.equal(tree.dirOf({ kind: 'file', name: 'img/raw/x.png' }), 'img/raw')
   assert.deepEqual(Array.from(tree.items('lib')).map(i => i.label), ['style.typ'])
   assert.deepEqual(Array.from(tree.folders('a')), ['a/b'])
-  // older three-level paths stay readable but are shown in the second level
-  assert.deepEqual(Array.from(tree.items('a/b')).map(i => i.label), ['deep.typ', 'c/legacy.typ'])
-  assert.deepEqual(Array.from(tree.folders('a/b')), [])
+  assert.deepEqual(Array.from(tree.items('a/b')).map(i => i.label), ['deep.typ'])
+  assert.deepEqual(Array.from(tree.folders('a/b')), ['a/b/c'])
+  assert.deepEqual(Array.from(tree.items('a/b/c')).map(i => i.label), ['legacy.typ'])
 })
 
 test('moving into a folder renames the path; documents use the folder endpoint', async () => {
@@ -74,8 +75,7 @@ test('folders drag as one entry and move into the first level with the rename en
   assert.equal(JSON.stringify(calls[1]), JSON.stringify(['POST', '/api/projects/p/folders/rename', { path: 'src', target: 'a/src', fix_refs: true }]))
   assert.equal(calls[2][0], 'after')
   calls.length = 0
-  // a folder in a second-level folder would become three levels deep
-  await c.folderTransferTo({ id: 'p' }, 'src', { id: 'p' }, 'a/b', true)
+  await c.folderTransferTo({ id: 'p' }, 'src', { id: 'p' }, Array(16).fill('x').join('/'), true) // the server caps folders at 16 levels
   assert.equal(calls.length, 0)
   assert.match(toasted, /folderDepth/)
 })
@@ -84,26 +84,27 @@ test('new files and uploads land in the chosen folder', async () => {
   const puts = [], opened = []
   const c = projectCtx({ chooseFileType: async () => '.typ', ask: async () => 'style', fileStart: () => '', uploadName: n => n,
     fileUrl: (path, project) => project + ':' + path, putFile: async (url, body) => { puts.push([url, body]); return { path: url.split(':')[1] } },
-    loadProjectFiles: async () => true, queueRender: () => {} })
+    loadProjectFiles: async () => true, queueRender: () => {}, tabHost: () => 'd', TEXT_EXT: /\.(typ|bib|csv)$/i, textCap: () => 1e6, filesDirty: false })
+  vm.runInContext(uploads, c)
   c.openProjectEntry = async (p, doc, name) => opened.push([doc, name])
-  c.projects = [{ id: 'p', role: 'owner', documents: [{ id: 'd' }] }]
+  c.projects = [{ id: 'p', role: 'owner', entries: [{ path: 'Main.typ', doc_id: 'd' }] }]
   await c.newProjectResource('p', 'lib/inner')
   await c.newProjectResource('p')
   assert.deepEqual(puts.map(x => x[0]), ['p:lib/inner/style.typ', 'p:style.typ'])
   assert.deepEqual(opened, [['d', 'lib/inner/style.typ'], ['d', 'style.typ']])
   puts.length = 0
   await c.uploadProjectFiles(c.projects[0], [{ name: 'logo.png' }], 'img')
-  assert.deepEqual(puts.map(x => x[0]), ['p:img/logo.png']) // binary or text: a project file below the drop folder
+  assert.deepEqual(puts.map(x => x[0]), ['p:img/logo.png?conflict=fail']) // binary or text: a project file below the drop folder, never over an existing one
 })
 
-test('a new folder respects the two-level limit', async () => {
+test('a new folder respects the depth cap', async () => {
   const calls = []; let toasted
-  const c = projectCtx({ ask: async () => 'third', api: async (...a) => { calls.push(a); return {} }, toast: m => { toasted = m } })
-  await c.newProjectFolder({ id: 'p' }, 'a/b')
+  const c = projectCtx({ ask: async () => 'last', api: async (...a) => { calls.push(a); return {} }, toast: m => { toasted = m } })
+  await c.newProjectFolder({ id: 'p' }, Array(16).fill('x').join('/'))
   assert.equal(calls.length, 0)
   assert.match(toasted, /folderDepth/)
-  await c.newProjectFolder({ id: 'p' }, 'a')
-  assert.equal(calls[0][2].path, 'a/third')
+  await c.newProjectFolder({ id: 'p' }, 'a/b/c')
+  assert.equal(calls[0][2].path, 'a/b/c/last')
 })
 
 test('path dialogs select only the file name, not the folder path', () => {
@@ -114,14 +115,14 @@ test('path dialogs select only the file name, not the folder path', () => {
   assert.equal(c.nameStemStart('global.typ'), 0)
 })
 
-test('copy/move target pickers keep both levels for files and one for folders', async () => {
+test('copy/move target pickers list every folder below the depth cap', async () => {
   let options
   const c = projectCtx({ pickPop: async (head, opts) => { options = opts; return -1 } })
   const p = { id: 'p', folders: ['a', 'a/b'], documents: [], files: [] }
   assert.equal(await c.pickTargetFolder(p, 'copy', '', 0), null)
   assert.deepEqual(Array.from(options, o => o[0]), ['menu.projectRoot', '/a', '/a/b'])
-  assert.equal(await c.pickTargetFolder(p, 'move', '', 1), null)
-  assert.deepEqual(Array.from(options, o => o[0]), ['menu.projectRoot', '/a'])
+  assert.equal(await c.pickTargetFolder(p, 'move', 'a/b', 1), null)
+  assert.deepEqual(Array.from(options, o => o[0]), ['menu.projectRoot', '/a']) // never into the moved folder itself
 })
 
 test('copying a file keeps a second-level target folder', async () => {
@@ -151,68 +152,53 @@ test('silent cross-project transfers keep folder paths, same-project root drops 
   assert.equal(calls[2][2].target_folder, 'a/b')
 })
 
-test('copy and move menu entries follow role and change-session limits', () => {
-  const c = projectCtx({ window: {} })
-  const actions = [
-    { dataset: { menuKey: 'rename', menuLabel: 'rename' }, title: 'rename', disabled: false },
-    { dataset: { menuKey: 'trash', menuLabel: 'trash' }, title: 'trash', disabled: false },
-  ]
-  const labels = (p, entry = { kind: 'file', name: 'm.typ' }) => Array.from(c.entryMenuItems(p, entry, actions), item => item.label)
-  assert.deepEqual(labels({ id: 'p', role: 'owner' }), ['rename', 'projects.convertToDocument', 'menu.duplicateShort', 'menu.copyTo', 'menu.moveTo', 'trash'])
-  assert.deepEqual(labels({ id: 'p', role: 'reviewer' }), ['rename', 'menu.copyTo', 'trash'])
+function menuCtx(extra = {}) {
+  const c = projectCtx({ window: {}, sideSel: new Map(), sideSelKey: (p, e) => [p, e.kind, e.name].join(':'), PICK_IMAGE: /\.(png|jpe?g|gif|svg|webp)$/i,
+    TEXT_EXT: /\.(typ|bib|csv)$/i, tabHost: () => 'd', projects: [{ id: 'p', role: 'owner' }, { id: 'q', role: 'owner', title: 'Other' }], ...extra })
+  vm.runInContext(readFileSync('web/js/features/ref-warn.js', 'utf8'), c)
+  return c
+}
+const labelsOf = items => Array.from(items, item => item.label).filter(Boolean)
+
+test('file menu entries follow role and change-session limits', () => {
+  const c = menuCtx()
+  const owner = { id: 'p', role: 'owner', entries: [{ path: 'Main.typ', doc_id: 'd', main: true }, { path: 'm.typ' }] }
+  assert.deepEqual(labelsOf(c.fileMenuList(owner, { path: 'm.typ' })), ['menu.renameShort', 'files.uploadVersion', 'files.download', 'files.copyPath',
+    'files.setMain', 'files.previewOwn', 'menu.duplicateShort', 'menu.copyTo', 'menu.moveTo', 'menu.actionTrash'])
+  assert.deepEqual(labelsOf(c.fileMenuList({ ...owner, role: 'reviewer' }, { path: 'm.typ' })), ['files.download', 'files.copyPath', 'menu.copyTo'])
   c.window.changeSession = {}
-  assert.deepEqual(labels({ id: 'p', role: 'owner' }), ['rename', 'trash'])
+  assert.deepEqual(labelsOf(c.fileMenuList(owner, { path: 'm.typ' })), ['menu.renameShort', 'files.download', 'files.copyPath', 'menu.actionTrash'])
 })
 
-test('conversion offers only document -> .typ file and .typ file -> document', async () => {
-  const calls = []
-  const c = projectCtx({ window: {}, api: async (method, url, body) => { calls.push([url, body]); return url.endsWith('preview') ? { references: [] } : { path: 'a/Doc.typ' } },
-    projects: [], openDoc: async () => {}, closeView: () => {} })
-  const p = { id: 'p', role: 'owner', documents: [{ id: 'd', title: 'Doc', folder: 'a' }], files: [] }
-  assert.equal(c.convertMenuItem(p, { kind: 'file', name: 'img/logo.png' }), null)
-  assert.equal(c.convertMenuItem(p, { kind: 'file', name: 'notes.bib' }), null)
-  assert.equal(c.convertMenuItem(p, { kind: 'file', name: 'a/part.typ' }).label, 'projects.convertToDocument')
-  const toFile = c.convertMenuItem(p, { kind: 'document', doc_id: 'd', name: 'Doc', folder: 'a' })
-  assert.equal(toFile.label, 'projects.convertToFile')
-  await toFile.run()
-  await c.convertMenuItem(p, { kind: 'file', name: 'a/part.typ' }).run()
-  assert.equal(JSON.stringify(calls), JSON.stringify([
-    ['/api/projects/p/convert', { doc_id: 'd' }],
-    ['/api/projects/p/files-move-preview', { path: 'a/part.typ', target: 'a/part.typ' }],
-    ['/api/projects/p/convert', { path: 'a/part.typ' }],
-  ]))
+test('main and own-preview entries: .typ files only, never on the main document', () => {
+  const c = menuCtx()
+  const p = { id: 'p', role: 'owner', main_path: 'Main.typ', entries: [{ path: 'Main.typ', doc_id: 'd', main: true }, { path: 'Ch.typ', doc_id: 'e' }, { path: 'logo.png' }] }
+  const main = labelsOf(c.fileMenuList(p, p.entries[0])), ch = labelsOf(c.fileMenuList(p, p.entries[1])), png = labelsOf(c.fileMenuList(p, p.entries[2]))
+  assert.ok(!main.includes('files.setMain') && !main.includes('files.stopPreview'))
+  assert.ok(ch.includes('files.setMain') && ch.includes('files.stopPreview') && !ch.includes('files.uploadVersion'))
+  assert.ok(png.includes('files.insertImage') && !png.includes('files.setMain') && !png.includes('files.previewOwn'))
 })
 
-test('folder menus and actions stay out of change and suggestion sessions', async () => {
+test('folder menus stay out of change and suggestion sessions', async () => {
   let toasted = '', asked = 0, called = 0
-  const c = projectCtx({ window: { changeSession: {} }, toast: m => { toasted = m }, ask: async () => { asked++; return true }, api: async () => { called++; return {} } })
-  const p = { id: 'p', role: 'owner', folders: ['a'], documents: [], files: [] }
-  const actions = [
-    { dataset: { menuKey: 'rename' }, title: 'rename' },
-    { dataset: { menuKey: 'trash' }, title: 'trash' },
-  ]
-  const labels = Array.from(c.folderMenuItems(p, 'a', actions), item => item.label)
-  assert.deepEqual(labels, []) // every folder action writes; sessions stage entries only
+  const c = menuCtx({ window: { changeSession: {} }, toast: m => { toasted = m }, ask: async () => { asked++; return true }, api: async () => { called++; return {} } })
+  const p = { id: 'p', role: 'owner', folders: ['a'], entries: [] }
+  assert.deepEqual(labelsOf(c.folderMenuList(p, 'a')), ['files.copyPath']) // every folder action writes; sessions stage entries only
   await c.deleteFolder(p, 'a')
   await c.renameFolder(p, 'a')
   assert.match(toasted, /sourceBlocked/)
   assert.equal(asked, 0)
   assert.equal(called, 0)
   c.window.changeSession = null
-  c.window.suggestionDraft = {}
-  assert.deepEqual(Array.from(c.folderMenuItems(p, 'a', actions), item => item.label), [])
-  await c.renameFolder(p, 'a')
-  assert.equal(asked, 0)
+  assert.deepEqual(labelsOf(c.folderMenuList(p, 'a')).slice(0, 3), ['files.newFile', 'projects.newFolder', 'files.uploadFiles'])
 })
 
 test('folder tree preflight catches nested entries that would exceed the depth cap', () => {
   const c = projectCtx()
-  const deep = { folders: ['src/inner'], documents: [{ folder: 'src' }], files: [{ path: 'src/lib/x.typ' }, { path: 'src/pic.png' }] }
-  assert.equal(c.folderTreeFits(deep, 'src', 'a/src'), false) // src/inner would become three levels
-  assert.equal(c.folderTreeFits(deep, 'src', 'a/b/src'), false)
-  const leaf = { folders: [], documents: [{ folder: 'src' }], files: [{ path: 'src/x.typ' }, { path: 'src/pic.png' }] }
-  assert.equal(c.folderTreeFits(leaf, 'src', 'a/src'), true)
-  assert.equal(c.folderTreeFits(leaf, 'src', 'a/b/src'), false)
+  const deep = Array(15).fill('d').join('/')
+  const tree = { folders: ['src/inner'], documents: [{ folder: 'src' }], files: [{ path: 'src/lib/x.typ' }, { path: 'src/pic.png' }] }
+  assert.equal(c.folderTreeFits(tree, 'src', deep + '/src'), false) // src/inner would be 17 levels
+  assert.equal(c.folderTreeFits(tree, 'src', 'a/src'), true)
   assert.equal(c.folderTreeFits({ folders: [], documents: [], files: [] }, 'src', 'a/src'), true)
 })
 

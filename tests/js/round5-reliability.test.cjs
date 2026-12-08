@@ -46,6 +46,7 @@ test('synced event re-runs the whole comment pass once the WS text arrives', () 
     pp, prov: pp, synced: false, threads: [{ a: null, b: null }], window: {},
     updConn: () => calls.push('updConn'), scrollApplyEditor: () => calls.push('scrollApplyEditor'), reanchor: () => calls.push('reanchor'),
     loadComments: async () => { calls.push('loadComments') },
+    cm: { dispatch: () => {} }, editableComp: { reconfigure: x => x }, editMode: x => x, tabEditable: () => true, activeFile: '',
   })
   vm.runInContext(line, c)
   handlers.synced(false) // vendor emits synced [false] on disconnect: gates stay closed
@@ -149,7 +150,7 @@ test('draft edits remap stale popover targets after clamping to the old document
   const draft = { base: text, baseState: base, changes: base.changes([]), commentRanges: new Map([['t', { from: 60, to: 5 }]]) }
   const c = vm.createContext({ mainThreads: null,
     window: { suggestionDraft: draft }, getT: () => 'abXYcdefghij',
-    closePop() {}, queueRender() {}, paintOutline() {}, queueMicrotask() {},
+    closePop() {}, queueRender() {}, paintOutline() {}, queueMicrotask() {}, setTimeout() {}, clearTimeout() {}, sugStashT: 0,
   })
   vm.runInContext(sync.slice(sync.indexOf('function diffSpan'), sync.indexOf('const diffMap')), c)
   vm.runInContext(sug.slice(sug.indexOf('function normalizeSuggestionChanges'), sug.indexOf('function draftRanges')), c)
@@ -297,63 +298,19 @@ test('sessionReplaceFile swaps an existing file inside the package, add-over-nam
   assert.equal(await c.sessionReplaceFile('pic.png', { name: 'n', size: 1, arrayBuffer: async () => data.buffer }), '')
 })
 
-test('media manager gains a replace chip for binary files only while a change session is open', () => {
-  const mk = (cls, text) => ({ className: cls || '', textContent: text == null ? '' : String(text), children: [], append(x) { this.children.push(x) }, appendChild(x) { return this.append(x) }, setAttribute() {}, title: '', onclick: null, click() { this.clicked = true } })
-  const bar = { style: {}, children: [], replaceChildren() { bar.children = [] }, appendChild(x) { bar.children.push(x) } }
-  const input = mk('input', '')
-  const c = vm.createContext({ mainThreads: null,
-    $: id => (id === 'media' ? bar : input), t: k => k, docRole: 'owner', openedTrashed: false, mediaOpen: true, paintTabs() {},
-    window: { changeSession: { original: false } }, pendingReplace: '',
-    TEXT_EXT: /\.(typ|bib|csv|tsv|json|yaml|yml|toml|xml|txt|csl)$/i, ICO_DUP: 'dup', ICO_X: 'x',
-    el: (tag, cls, text) => mk(cls, text), icoBtn: (cls, icon) => mk(cls, icon),
-    deleteFile: () => { throw Error('delete not expected here') }, copyFileToPersonal: async () => {}, docResReadonly: false, docProject: 'p', mediaInsert: () => 'x',
-    cm: { state: { facet: () => true, selection: { main: { from: 0, to: 0 } } }, dispatch() {}, focus() {} }, toast() {},
-  })
-  vm.runInContext(files.slice(files.indexOf('function renderMediaChips(files)'), files.indexOf("$('mediaBtn').onclick")), c)
-  c.renderMediaChips([{ path: 'pic.png', size: 2000 }])
-  const chip = bar.children[1] // children[0] is the upload button, the chip follows
-  assert.equal(bar.children.length, 2)
-  assert.equal(chip.children.length, 4) // name + size + delete X + replace
-  chip.children[3].onclick()
-  assert.equal(c.pendingReplace, 'pic.png')
-  assert.equal(input.clicked, true) // opens the picker directly
-  c.renderMediaChips([{ path: 'a.typ', size: 10 }])
-  assert.equal(bar.children[1].children.length, 4) // text file: name + size + X + copy, no replace (tab editing covers it)
+test('upload new version stages a swap inside a change session and writes the same path otherwise', async () => {
+  const swaps = [], puts = []
+  const c = vm.createContext({ window: { changeSession: { original: false } }, docProject: 'q', t: k => k, toast() {}, queueRender() {}, flushTab: async () => true,
+    sessionReplaceFile: async (n, f) => { swaps.push([n, f.name]); return n }, fileUrl: (path, p) => p + ':' + path, refreshAfter: async () => {},
+    putFile: async (url, body) => { puts.push([url, body.name]); return { path: 'pic.png' } }, ask: async () => true })
+  vm.runInContext(fs.readFileSync('web/js/features/upload-dialog.js', 'utf8'), c)
+  c.pickFiles = async () => [{ name: 'new.png' }]
+  await c.uploadNewVersion({ id: 'p' }, 'pic.png')
+  assert.deepEqual(swaps, [['pic.png', 'new.png']])
+  assert.deepEqual(puts, [])
   c.window.changeSession = null
-  c.renderMediaChips([{ path: 'pic.png', size: 2000 }])
-  assert.equal(bar.children[1].children.length, 3) // outside a session: name + size + X only
-})
-
-test('imgPick performs the one-shot swap in a session and the plain upload otherwise', async () => {
-  const input = { files: [], listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn }, onchange: null, value: '' }
-  let swaps, picked
-  const c = vm.createContext({ mainThreads: null,
-    $: () => input, docId: 'd', imgIns: false, TEXT_UP: /\.(typ|bib|csv|tsv|json|yaml|yml|toml|xml|txt|csl)$/i,
-    window: { changeSession: { original: false } }, pendingReplace: '',
-    toast() {}, queueRender() {}, switchTab: async () => {}, insImage: () => { throw Error('no insert during swap') },
-    imgPick: () => {}, uploadHere: () => () => true, sessionReplaceFile: async (n, f) => { swaps.push([n, f.name]); return n },
-    upFile: async f => { picked.push(['up', f.name]); return 'x' },
-    upText: async f => { picked.push(['txt', f.name]); return 'x' },
-  })
-  swaps = c.swaps = []; picked = c.picked = []
-  vm.runInContext(files.slice(files.indexOf("$('imgPick').addEventListener('cancel',"), files.indexOf("cm.contentDOM.addEventListener('paste'")), c)
-  assert.equal(typeof input.onchange, 'function')
-  const file = { name: 'new.png' }
-  c.pendingReplace = 'pic.png'
-  input.files = [file]
-  await input.onchange()
-  assert.deepEqual(swaps, [['pic.png', 'new.png']])
-  assert.deepEqual(picked, []) // the plain upload never ran
-  assert.equal(c.pendingReplace, '') // one-shot always consumed
-  c.window.changeSession = null // outside a session a stale flag falls through to the plain path
-  c.pendingReplace = 'stale.png'
-  input.files = [{ name: 'a.typ' }]
-  await input.onchange()
-  assert.deepEqual(picked, [['txt', 'a.typ']])
-  assert.deepEqual(swaps, [['pic.png', 'new.png']])
-  c.pendingReplace = 'g.png'
-  input.listeners.cancel()
-  assert.equal(c.pendingReplace, '') // picker dismissed: the swap target must not leak into the next upload
+  await c.uploadNewVersion({ id: 'p' }, 'pic.png')
+  assert.deepEqual(puts, [['p:pic.png?conflict=replace&force=true', 'new.png']]) // same path: references keep working
 })
 
 test('the round-5 hooks exist where the report prescribes them', () => {

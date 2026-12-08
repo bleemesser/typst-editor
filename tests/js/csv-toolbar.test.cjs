@@ -3,6 +3,8 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
 const csv = fs.readFileSync('web/js/features/csv.js', 'utf8')
+const changesSrc = fs.readFileSync('web/js/features/changes.js', 'utf8'), syncSrc = fs.readFileSync('web/js/40-editor-sync.js', 'utf8')
+const diffHelpers = [changesSrc.slice(0, changesSrc.indexOf('// url:')), syncSrc.slice(syncSrc.indexOf('function diffSpan'), syncSrc.indexOf('const diffMap')), fs.readFileSync('web/js/features/text-diff.js', 'utf8')].join('\n')
 const toolbar = fs.readFileSync('web/js/98-format-toolbar.js', 'utf8')
 const plain = value => JSON.parse(JSON.stringify(value))
 function csvContext() {
@@ -11,8 +13,8 @@ function csvContext() {
   const c = vm.createContext({ window: {}, el: () => grid, $: () => ({ append() {} }), docId: '', tplName: '', activeFile: '', tabName: () => 'main.typ',
     t: key => key, toast: message => toasts.push(message),
     ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} }, document: {},
-    cm: { contentDOM: {}, state: { doc: { length: 0 } }, dispatch() {} } })
-  vm.runInContext(csv, c)
+    cm: { contentDOM: {}, state: { doc: { length: 0, toString: () => '' } }, dispatch() {} } })
+  vm.runInContext(diffHelpers, c); vm.runInContext(csv, c)
   vm.runInContext("csvEditable = true; csvIdentity = 'sheet'; csvRows = [['a','b','c'],['d','e','f'],['g','h','i']]", c)
   return { c, handlers, toasts, rows: () => plain(vm.runInContext('csvRows', c)) }
 }
