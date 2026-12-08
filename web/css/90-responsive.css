@@ -9,10 +9,9 @@
   #menuMore { display: inline-flex; }
   header { grid-template-columns: auto minmax(0, 1fr) auto; }
   #docHead { align-items: flex-start; max-width: 100%; }
-  #exportBtn span, #shareBtn span, #histBtn span { display: none; }
+  #exportBtn span, #shareBtn span, #histBtn span, #suggestionToggle .toolLbl { display: none; }
 }
 @media (max-width: 720px) {
-  .sbRail { display: none !important; }
   #menubar { display: none; }
   #menuMore { display: inline-flex; }
   header { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; padding-left: calc(6px + env(safe-area-inset-left)); padding-right: calc(6px + env(safe-area-inset-right)); }
@@ -29,12 +28,9 @@
   header button, #tools button, #pvTools button, #userBox button { min-height: 40px; min-width: 40px; }
   #tools .colBtn { width: 40px; height: 40px; }
   aside .mini { min-width: 40px; min-height: 40px; }
-  aside .doc, aside .fhd, aside h3 { height: auto; min-height: 40px; }
-  body:not(.noside) aside { position: fixed; left: 0; top: 0; bottom: 0; z-index: var(--z-drawer); width: min(300px, 86vw) !important; min-width: 0; background: var(--panel); border-radius: 0 var(--r-lg) var(--r-lg) 0; box-shadow: 0 12px 48px rgba(0, 0, 0, .35); padding-top: calc(var(--bar) + 12px + env(safe-area-inset-top)); }
+  aside .doc, aside .fhd, aside #own .trow, .sres { height: auto; min-height: 40px; }
+  body:not(.noside) aside { position: fixed; left: 0; top: 0; bottom: 0; z-index: var(--z-drawer); width: min(352px, 90vw) !important; min-width: 0; background: var(--panel); border-radius: 0 var(--r-lg) var(--r-lg) 0; box-shadow: 0 12px 48px rgba(0, 0, 0, .35); }
   body.noside aside { width: 0 !important; padding: 0; border-right: 0; pointer-events: none; }
-  body.noside .sbPanel { display: flex; }
-  .sbHead .mark, .sbHead .name { display: none; }
-  .sbHead { justify-content: flex-end; margin: 0 0 8px; }
   #cBadge, #eBadge { min-height: 24px; min-width: 0; height: 24px; }
   body.noside #scrim { display: none; }
   #find { flex-wrap: nowrap; overflow-x: auto; }
@@ -43,7 +39,7 @@
   #setPop button, #sharePop button, #histPop button, #symPop button, #pop button { min-height: 40px; }
   #histPop .histSet, #histPop .srow .histMore { width: 40px; height: 40px; }
   #menu button, #submenu button { min-height: 40px; }
-  #exportBtn span, #shareBtn span, #histBtn span { display: none; }
+  #exportBtn span, #shareBtn span, #histBtn span, #suggestionToggle .toolLbl { display: none; }
   #exportBtn, #shareBtn, #histBtn { padding: 0; }
   #tabs .tn { max-width: 118px; } /* small screens: labels ellipsize instead of pushing tabs off */
   #tabs button.tab { padding-left: 10px; padding-right: 10px; }

@@ -55,3 +55,30 @@ body.welcome #mid, body.welcome #statusBar, body.welcome #docHead, body.welcome 
   .wRowSub { display: none; }
   .wGo { display: none; }
 }
+
+/* Projects table: sortable columns, the whole row opens the project */
+.wProjects { padding: 6px 6px 8px; }
+.wProjects .wCardHeadRow { gap: 12px; padding-right: 4px; }
+.wFind { width: min(240px, 50%); height: 30px; min-height: 30px; padding: 0 10px; font-size: 12.5px; background: var(--hover); border-color: transparent; }
+.wFind:focus { background: var(--field); border-color: var(--acc); }
+.wTable { display: flex; flex-direction: column; }
+.wTr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 140px) 64px 120px; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 0 10px; border: 0; border-radius: var(--r-sm); background: none; text-align: left; font-size: 13px; }
+.wTh { min-height: 30px; padding-top: 2px; }
+.wTh .wTc { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0; border: 0; background: none; font-size: 11.5px; font-weight: 600; color: var(--faint); letter-spacing: .02em; }
+.wTh .wTc:hover, .wTh .wTc[aria-sort="ascending"], .wTh .wTc[aria-sort="descending"] { color: var(--text); }
+.wSortIco { display: inline-flex; opacity: .7; }
+.wTh .wTc[aria-sort="none"] .wSortIco { opacity: 0; }
+.wTh .wTc:hover .wSortIco { opacity: .7; }
+.wProj:hover { background: var(--hover); }
+.wProj .wc-name { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.wProj .wc-name .wIco { display: inline-flex; flex: none; color: var(--sub); }
+.wProj .wc-owner, .wProj .wc-files, .wProj .wc-modified { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12.5px; color: var(--sub); font-variant-numeric: tabular-nums; }
+.wc-files { text-align: right; justify-content: flex-end; }
+.wTh .wc-files { justify-self: end; }
+.wBtn.wSmall { min-height: 26px; padding: 0 10px; font-size: 12px; flex: none; }
+@media (max-width: 900px) {
+  .wTr { grid-template-columns: minmax(0, 1fr) 100px; }
+  .wTr .wc-owner, .wTr .wc-files { display: none; }
+}
+.wLine { display: flex; align-items: center; gap: 8px; padding-right: 6px; }
+.wLine .wRow { flex: 1; min-width: 0; }

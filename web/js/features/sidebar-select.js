@@ -105,8 +105,10 @@ async function sideSelTransfer(items, move) {
   const picked = await pickProjectAndFolder(targets, t(move ? 'menu.moveTo' : 'menu.copyTo'), items.some(item => item.entry.kind === 'folder') ? 1 : 0, anchor)
   if (picked) await sideSelDrop(items, picked.target, picked.folder, move)
 }
-async function sideSelDrop(items, target, folder, move) { // read-only sources are copied, never moved
+async function sideSelDrop(items, target, folder, move, crossAsk = false) { // read-only sources are copied, never moved
   if (!await flushTab() || !await flushTpl()) return
+  const cross = crossAsk ? items.filter(({ p }) => p.id !== target.id) : []
+  if (cross.length) { await crossProjectDrop(cross, target, folder); items = items.filter(item => !cross.includes(item)) } // between projects: copy first, a move only by choice
   for (const { p, entry } of items) {
     const moving = move && projectEditable(p), same = p.id === target.id
     try {
@@ -120,15 +122,11 @@ async function sideSelDrop(items, target, folder, move) { // read-only sources a
 }
 async function sideSelTrash(items) {
   items = items.filter(item => projectEditable(item.p))
-  if (items.length === 1) { // one entry keeps its own confirmation
-    const [{ p, entry }] = items
-    if (entry.kind === 'folder') return deleteFolder(p, entry.name)
-    return entry.kind === 'document' ? moveDocToTrash({ id: entry.doc_id, title: entry.name }) : deleteProjectEntry(p, entry.name)
-  }
+  if (items.length === 1) return trashEntries(items[0].p, [items[0].entry]) // one entry keeps its own undo
   if (!items.length) return
   if (window.changeSession || window.suggestionDraft) { toast(t('packages.sourceBlocked')); return }
   if (!await flushTab() || !await flushTpl()) return
-  if (!await ask(t('menu.selTrashConfirm', { n: items.length }), { noInput: true, danger: true, ok: t('docs.moveTrash') })) return
+  if (!await confirmTrashItems(items)) return
   const gone = new Set()
   for (const { p, entry } of items) {
     try {
@@ -162,26 +160,27 @@ document.addEventListener('click', e => { // capture: a modified click selects i
 }, true)
 document.addEventListener('contextmenu', e => {
   const row = e.target.closest('aside [data-sel-key]')
-  if (!row || e.target.closest('input') || !window.showMenuAt) return
+  if (!row || e.defaultPrevented || e.target.closest('input') || !window.showMenuAt) return
   if (!sideSel.has(row.dataset.selKey)) sideSelPlain(row.dataset.selKey)
-  const more = row.querySelector('[data-side-menu]')
-  const items = sideSelHolds(row) ? sideSelMenuItems() : more?.sideMenuItems?.() || []
+  const more = row.querySelector('[data-side-menu]'), own = row.sideEntry, p = own && projects.find(x => x.id === own.project)
+  const items = sideSelHolds(row) ? sideSelMenuItems() : more?.sideMenuItems?.() ||
+    (p ? own.entry.kind === 'folder' ? folderMenuList(p, own.entry.name) : fileMenuList(p, own.entry) : [])
   if (!items.length) return
   e.preventDefault()
-  window.showMenuAt(more || row, items)
+  window.showMenuAt(more || menuAnchor(e), items)
 })
 document.addEventListener('keydown', e => { // arrows walk the sidebar rows; Shift extends, Ctrl+Space toggles, Ctrl+A takes all
   if (e.defaultPrevented || e.isComposing || e.altKey) return
-  const node = e.target, row = node.closest('aside .doc, aside .fhd')
+  const node = e.target, row = node.closest('aside .doc, aside .fhd, aside [data-sel-key]')
   if (!row || (node !== row && node.parentElement !== row) || node.matches('button,input')) return
   const mod = e.ctrlKey || e.metaKey, key = row.dataset.selKey
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-    const list = [...document.querySelectorAll('aside .doc[tabindex], aside .fhd > b[tabindex]')].filter(n => n.getClientRects().length)
+    const list = [...document.querySelectorAll('aside .doc[tabindex], aside .fhd > b[tabindex], aside [data-sel-key][tabindex]')].filter(n => n.getClientRects().length)
     const next = list[list.indexOf(node) + (e.key === 'ArrowDown' ? 1 : -1)]
     e.preventDefault()
     if (!next) return
     next.focus(); next.scrollIntoView({ block: 'nearest' })
-    const to = next.closest('aside .doc, aside .fhd')
+    const to = next.closest('aside .doc, aside .fhd, aside [data-sel-key]')
     if (e.shiftKey && to.dataset.selKey) sideSelRange(to, mod, row)
     else if (!mod) sideSelPlain(to.dataset.selKey)
   } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'a') {

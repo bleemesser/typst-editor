@@ -85,6 +85,8 @@ const TRASH_KINDS = new Set(['personal', 'file'])
 function trashEntryUrl(entry) { return (TRASH_KINDS.has(entry.kind) ? '/api/trash/' : '/api/docs/') + entry.id }
 async function trashSidebarEntry(data) {
   if (data.items) return sideSelTrash(sideSelResolve(data.items))
+  const project = projects.find(p => p.id === data.project)
+  if (project && !data.personal) return trashEntries(project, [data.entry])
   if (data.entry.kind === 'document') return trashSidebarDocument(data.entry.doc_id)
   if (data.personal) {
     if (!await flushTpl()) return
@@ -93,7 +95,6 @@ async function trashSidebarEntry(data) {
     await loadTpl(); await sidebar()
   } else {
     if (!await flushTab() || !await flushTpl()) return
-    const project = projects.find(p => p.id === data.project)
     await deleteProjectEntry(project, data.entry.name)
   }
 }

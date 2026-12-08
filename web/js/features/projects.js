@@ -4,9 +4,13 @@ function canStageProjectDelete(project) {
   const s = window.changeSession
   return !!s && s.project === project && !s.original && !s.busy && (!s.package || s.package.open && (s.package.author === user || ['owner', 'editor'].includes(docRole)))
 }
-function projectEntries(p) {
-  const documents = p.documents || [...lastOwn, ...lastShared].filter(d => d.project_id === p.id)
-  return { documents, files: p.files || [] }
+function projectEntries(p) { // {documents, files} from the entry list (documents: {id, title, folder, role, main})
+  const list = Array.isArray(p?.entries) ? p.entries : []
+  const base = path => folderBase(path).replace(/\.typ$/i, '')
+  return {
+    documents: list.filter(e => e.doc_id).map(e => ({ id: e.doc_id, title: base(e.path), folder: folderParent(e.path), role: e.role, main: !!e.main })),
+    files: list.filter(e => !e.doc_id),
+  }
 }
 function projectAction(host, icon, label, run) {
   const b = icoBtn('mini', icon); b.title = label; b.setAttribute('aria-label', label)
@@ -180,29 +184,25 @@ function openProjectEntry(p, document, name) {
   return flight
 }
 async function openProjectEntryOnce(p, document, name) { // a file opens next to a document of its project (the preview compiles that document)
-  if (!document) {
-    toast(t('projects.needsDocument'))
-    document = await newProjectDoc(p.id)
-    if (!document) return
-  }
+  if (!document) { if (docId || docProject !== p.id || activeFile !== name) await openFileOnly(p, name); return }
   if (docId !== document || openingDoc) await openDoc(document)
   if (docId !== document || docProject !== p.id) return
   if (name && activeFile !== name) await switchTab(name)
 }
 const fileHost = (p, entries = projectEntries(p)) => docProject === p.id && entries.documents.some(d => d.id === docId) ? docId : entries.documents[0]?.id // document a file tab opens next to
-const FOLDER_LEVELS = 2 // folder levels inside a project (a/b/file); deeper legacy paths fold into the last level
-function splitEntryPath(name) { // 'a/b/x.typ' -> { dir: 'a/b', base: 'x.typ' }, clamped to FOLDER_LEVELS
-  const parts = String(name).split('/').filter(Boolean), dirs = parts.slice(0, -1).slice(0, FOLDER_LEVELS)
-  return { dir: dirs.join('/'), base: parts.slice(dirs.length).join('/') }
+const FOLDER_LEVELS = 16 // the server's folder depth cap
+function splitEntryPath(name) { // 'a/b/x.typ' -> { dir: 'a/b', base: 'x.typ' }
+  const parts = String(name).split('/').filter(Boolean)
+  return { dir: parts.slice(0, -1).join('/'), base: parts[parts.length - 1] || '' }
 }
 const folderParents = path => { const parts = path.split('/'); return parts.map((_, i) => parts.slice(0, i + 1).join('/')) }
 function projectTree(p, entries) { // folders (explicit + implied by paths) and the entries inside each one
   const items = [
-    ...entries.documents.map(d => ({ kind: 'document', dir: String(d.folder || '').split('/').filter(Boolean).slice(0, FOLDER_LEVELS).join('/'), label: d.title, d })),
+    ...entries.documents.map(d => ({ kind: 'document', dir: String(d.folder || '').split('/').filter(Boolean).join('/'), label: d.title, d })),
     ...entries.files.map(f => ({ kind: 'file', name: f.path, ...(x => ({ dir: x.dir, label: x.base }))(splitEntryPath(f.path)) })),
   ]
   const known = new Set()
-  for (const f of (p.folders || [])) folderParents(f.split('/').slice(0, FOLDER_LEVELS).join('/')).forEach(x => known.add(x))
+  for (const f of (p.folders || [])) folderParents(f).forEach(x => known.add(x))
   for (const it of items) if (it.dir) folderParents(it.dir).forEach(x => known.add(x))
   const sorted = [...known].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
   return {
@@ -214,180 +214,6 @@ function projectTree(p, entries) { // folders (explicit + implied by paths) and 
       return items.find(i => i.kind === entry.kind && (entry.kind === 'document' ? i.d.id === entry.doc_id : i.name === entry.name))?.dir || ''
     },
   }
-}
-let lastReveal = ''
-function revealActiveFolder(p, tree) { // opening a file shows its folder: unfold once per change of the active file
-  if (docProject !== p.id) return
-  const entry = activeFile ? { kind: 'file', name: activeFile } : { kind: 'document', doc_id: docId }
-  const key = p.id + '\u0001' + docId + '\u0001' + activeFile
-  if (key === lastReveal) return
-  lastReveal = key
-  const dir = tree.dirOf(entry)
-  if (dir) { for (const f of folderParents(dir)) shut.delete('folder:' + p.id + ':' + f); saveShut() }
-}
-function paintProjects(box, shared) {
-  const searching = searchOn()
-  if (searching && !searchFilters[shared ? 'shared' : 'projects']) return
-  projects.filter(p => (p.role !== 'owner') === shared).forEach(p => {
-    const entries = projectEntries(p), tree = projectTree(p, entries)
-    const titleHit = searching && searchMatch(p.title)
-    const entryKey = item => item.kind === 'document' ? 'd:' + item.d.id : 'f:' + p.id + '/' + item.name
-    const folderHit = path => searchMatch(path)
-    const inFolderHit = dir => !!dir && folderParents(dir).some(folderHit)
-    const itemHit = item => titleHit || inFolderHit(item.dir) ||
-      searchMatch(item.kind === 'document' ? item.d.title : item.name) || searchContent(entryKey(item)) > 0
-    const items = searching && !titleHit ? new Set(tree.allItems.filter(itemHit)) : null
-    const folders = new Set()
-    if (searching && !titleHit) {
-      for (const item of items) folderParents(item.dir).filter(Boolean).forEach(f => folders.add(f))
-      for (const f of tree.all) if (folderHit(f)) folderParents(f).filter(Boolean).forEach(x => folders.add(x))
-      if (!items.size && !folders.size) return // this project has no matching entry or folder
-    }
-    const group = el('div', 'project-group')
-    group.dataset.projectId = p.id // anchor for session draft placement (paintSessionSidebar)
-    box.appendChild(group)
-    const h = el('div', 'fhd project'), key = 'project:' + p.id
-    const title = document.createElement('b')
-    title.appendChild(searchFrag(p.title))
-    title.title = p.title; title.setAttribute('role', 'button')
-    const expanded = searching ? !searchFold.has(key) : !shut.has(key) // search folds per query without touching the saved state
-    title.setAttribute('aria-expanded', String(expanded))
-    const toggle = async () => {
-      if (searching) {
-        searchFold.has(key) ? searchFold.delete(key) : searchFold.add(key)
-        paintOwn(); paintShared(lastShared)
-        return
-      }
-      const opening = shut.has(key)
-      opening ? shut.delete(key) : shut.add(key); saveShut(); paintOwn(); paintShared(lastShared)
-      if (opening && !docId && !tplName && entries.documents[0]) await openDoc(entries.documents[0].id)
-    }
-    title.onclick = toggle; kb(title, toggle); h.appendChild(title)
-    if (projectEditable(p)) {
-      const add = projectAction(h, ICO_PLUS, t('docs.newPick'), () => projectMenu(p, '', add))
-      add.setAttribute('aria-haspopup', 'menu'); add.setAttribute('aria-expanded', 'false')
-    }
-    const wl = watchLevels[p.id] || WATCH_DEFAULT
-    const bell = projectAction(h, watchIcon(wl), t('inbox.watchBtn', { level: watchLabel(wl) }), () => openWatchBox(p, bell))
-    bell.setAttribute('aria-haspopup', 'menu'); bell.setAttribute('aria-expanded', 'false'); bell.dataset.watchBtn = ''; bell.dataset.menuLabel = t('inbox.watchMenu')
-    if (p.role === 'owner') {
-      const rename = projectAction(h, ICO_EDIT, t('projects.rename'), () => renameProject(p, h))
-      rename.dataset.menuLabel = t('menu.renameShort'); rename.dataset.menuHint = 'menu.renameHint'
-      const trash = projectAction(h, ICO_TRASH, t('projects.moveProjectTrash'), () => deleteProject(p))
-      trash.dataset.menuDanger = ''; trash.dataset.menuLabel = t('menu.actionTrash'); trash.dataset.menuHint = 'menu.trashHint'
-    }
-    compactSidebarActions(h, projectEditable(p) ? 2 : 1, actions => actions.map(button => menuButtonItem(button, 'project')))
-    projectDropTarget(h, p) // header = project root; only this row lights up, not the whole group
-    group.appendChild(h)
-    if (!expanded) return // collapsed: the header alone, folders stay folded
-    group.classList.toggle('with-folders', tree.all.length > 0)
-    const folderRows = new Map() // a drop anywhere inside a folder lights up its header, not the whole group
-    const dropVisual = folder => (folder && folderRows.get(folder)) || h
-    const entryRow = (item, level, folder) => {
-      const { name } = item, hitKey = 'f:' + p.id + '/' + name
-      const fileMeta = entries.files.find(f => f.path === name)
-      const zlink = fileMeta?.zotero || null
-      const row = el('div', 'doc sub' + (docProject === p.id && activeFile === name ? ' cur' : '')); row.appendChild(searchTextEl('t', searching ? name : item.label)); row.title = zlink ? `${name} — ${window.zoteroLinkTitle?.(zlink) || ''}` : name
-      if (zlink) {
-        const spinning = !!window.isZoteroSyncing?.(p.id, name)
-        const badge = el('button', 'zoteroBadge' + (zlink.last_error ? ' warn' : '') + (spinning ? ' spinning' : '')), canSync = projectEditable(p) && !window.changeSession
-        badge.type = 'button'; badge.dataset.zoteroSync = p.id + ':' + name; badge.innerHTML = svgI(TOOL_ICONS.sync); badge.disabled = !canSync
-        badge.title = (canSync ? t('zotero.syncNow') + ' · ' : '') + (window.zoteroLinkTitle?.(zlink) || ''); badge.setAttribute('aria-label', badge.title)
-        badge.onclick = async e => { e.stopPropagation(); badge.classList.add('spinning'); try { await window.syncZoteroFile?.(p.id, name) } finally { badge.classList.remove('spinning') } }
-        row.appendChild(badge)
-      }
-      row.style.setProperty('--lv', level)
-      row.dataset.packageKey = ['file', '', name].join(':')
-      const open = () => {
-        const q = searchFindQ(hitKey)
-        return openProjectEntry(p, fileHost(p, entries), name).then(() => {
-          if (q && docProject === p.id && activeFile === name) findWith(q)
-        })
-      }
-      row.onclick = open; kb(row, open)
-      const entry = { kind: 'file', name }
-      if (projectEditable(p)) {
-        const rename = projectAction(row, ICO_EDIT, t('files.renameHead'), () => renameProjectEntry(p, name, row))
-        rename.dataset.menuKey = 'rename'; rename.dataset.menuLabel = t('menu.renameShort'); rename.dataset.menuHint = 'menu.renameHint'
-      }
-      projectDrag(row, p, entry); sidebarSelectable(row, p, entry)
-      projectDropTarget(row, p, folder, dropVisual(folder)) // dropping on a file targets the folder it lives in
-      if (projectEditable(p) || canStageProjectDelete(p.id)) {
-        const trash = projectAction(row, ICO_TRASH, t('docs.moveTrash'), () => deleteProjectEntry(p, name))
-        trash.dataset.menuDanger = ''; trash.dataset.menuKey = 'trash'; trash.dataset.menuLabel = t('menu.actionTrash'); trash.dataset.menuHint = 'menu.trashHint'
-      }
-      compactSidebarActions(row, 0, actions => entryMenuItems(p, entry, actions))
-      searchHitBadge(row, hitKey)
-      group.appendChild(row)
-    }
-    const documentRow = (d, level, folder) => {
-      const row = docRow({ ...d, project_id: p.id, role: d.role || p.role }, shared, true)
-      row.dataset.packageKey = ['document', d.id, ''].join(':')
-      row.classList.add('sub'); row.classList.toggle('cur', d.id === docId && !activeFile); row.style.setProperty('--lv', level)
-      const first = row.querySelector('button.mini')
-      if (projectEditable(p)) {
-        const rename = projectAction(row, ICO_EDIT, t('docs.renameDoc'), () => renameProjectDocument(d, row))
-        rename.dataset.menuKey = 'rename'; rename.dataset.menuLabel = t('menu.renameShort'); rename.dataset.menuHint = 'menu.renameHint'
-        row.insertBefore(rename, first)
-      }
-      const trash = row.querySelector('button[data-menu-danger]')
-      if (trash) { trash.dataset.menuKey = 'trash'; trash.dataset.menuLabel = t('menu.actionTrash'); trash.dataset.menuHint = 'menu.trashHint' }
-      compactSidebarActions(row, 0, actions => entryMenuItems(p, { kind: 'document', doc_id: d.id, name: d.title, folder: d.folder || '' }, actions))
-      projectDropTarget(row, p, folder, dropVisual(folder)) // dropping on a document targets the folder it lives in
-      const entry = { kind: 'document', doc_id: d.id, name: d.title, folder: d.folder || '' }
-      projectDrag(row, p, entry); sidebarSelectable(row, p, entry); group.appendChild(row)
-    }
-    const folderRow = (path, level) => {
-      const fkey = 'folder:' + p.id + ':' + path, base = path.split('/').pop()
-      const row = el('div', 'fhd folder'), label = document.createElement('b')
-      label.appendChild(searchFrag(searching ? path : base))
-      row.style.setProperty('--lv', level); row.dataset.folderPath = path
-      folderRows.set(path, row)
-      label.title = path; label.setAttribute('role', 'button')
-      const open = searching ? !searchFold.has(fkey) : !shut.has(fkey) // search: fold per query, saved state untouched
-      label.setAttribute('aria-expanded', String(open))
-      const toggle = () => {
-        if (searching) searchFold.has(fkey) ? searchFold.delete(fkey) : searchFold.add(fkey)
-        else { shut.has(fkey) ? shut.delete(fkey) : shut.add(fkey); saveShut() }
-        paintOwn(); paintShared(lastShared)
-      }
-      label.onclick = toggle; kb(label, toggle); row.appendChild(label)
-      if (projectEditable(p)) {
-        const add = projectAction(row, ICO_PLUS, t('docs.newPick'), () => projectMenu(p, path, add))
-        add.setAttribute('aria-haspopup', 'menu'); add.setAttribute('aria-expanded', 'false')
-        const rename = projectAction(row, ICO_EDIT, t('projects.renameFolder'), () => renameFolder(p, path, row))
-        rename.dataset.menuKey = 'rename'; rename.dataset.menuLabel = t('menu.renameShort'); rename.dataset.menuHint = 'menu.renameHint'
-        const trash = projectAction(row, ICO_TRASH, t('projects.deleteFolder'), () => deleteFolder(p, path))
-        trash.dataset.menuDanger = ''; trash.dataset.menuKey = 'trash'; trash.dataset.menuLabel = t('menu.actionTrash'); trash.dataset.menuHint = 'menu.trashHint'
-      }
-      compactSidebarActions(row, 1, actions => folderMenuItems(p, path, actions))
-      projectDrag(row, p, { kind: 'folder', name: path }) // folders move/copy like entries; the drop target rejects descendants
-      sidebarSelectable(row, p, { kind: 'folder', name: path })
-      projectDropTarget(row, p, path)
-      group.appendChild(row)
-      return open
-    }
-    const paintDir = (dir, level) => {
-      for (const f of tree.folders(dir)) {
-        if (searching && !titleHit && !folders.has(f)) continue
-        if (!folderRow(f, level)) continue
-        paintDir(f, level + 1)
-        if (!searching && !tree.folders(f).length && !tree.items(f).length) {
-          const empty = el('div', 'folderEmpty', t('docs.folderEmpty'))
-          empty.style.setProperty('--lv', level + 1)
-          projectDropTarget(empty, p, f, dropVisual(f)) // the empty hint is a drop area for that folder
-          group.appendChild(empty)
-        }
-      }
-      for (const item of tree.items(dir)) {
-        if (searching && !titleHit && !items.has(item)) continue
-        item.kind === 'document' ? documentRow(item.d, level, dir) : entryRow(item, level, dir)
-      }
-    }
-    if (!searching) revealActiveFolder(p, tree)
-    paintDir('', 0)
-  })
-  if (box.querySelector('.sel')) paintSideSel() // a selected run only joins once all its rows are painted (no mark before boot ends)
 }
 async function newProjectDoc(id, folder = '') {
   const choice = await askNewDoc()
@@ -472,28 +298,7 @@ function copyFileToPersonal(project, path) { // a project text file (with what i
   return pullLibrary({ source_scope: 'project', source_project_id: project, source: path }, { scope: 'personal' })
 }
 
-async function uploadProjectFiles(p, files, folder = '') {
-  if (!projectEditable(p)) return
-  const at = n => (folder ? folder + '/' : '') + uploadName(n) // dropped on a folder: it lands there
-  try {
-    for (const file of files) {
-      if (/\.zip$/i.test(file.name)) {
-        const documents = await zipDocuments(file, p.title)
-        if (documents == null) continue
-        const body = new FormData(); body.append('f', file); body.append('folder', folder); body.append('documents', JSON.stringify(documents))
-        const response = await fetch(`/api/projects/${p.id}/import-zip`, { method: 'POST', body })
-        if (!response.ok) throw new Error(expMsg(await response.text()))
-      } else if (/\.typ$/i.test(file.name)) {
-        const choice = await pickPop(file.name, [[t('docs.pickDoc'), ''], [t('projects.newResource'), t('projects.newResourceHint')]], $('upDoc'))
-        if (choice === 0) await api('POST', `/api/projects/${p.id}/docs`, { title: file.name.replace(/\.typ$/i, ''), content: await file.text(), folder })
-        else if (choice === 1) await putFile(fileUrl(at(file.name), p.id), file)
-      } else await putFile(fileUrl(at(file.name), p.id), file)
-    }
-  } finally {
-    shut.delete('project:' + p.id); saveShut(); await sidebar()
-    if (docProject === p.id && docId) { await loadProjectFiles(true); queueRender() }
-  }
-}
+function uploadProjectFiles(p, files, folder = '') { return uploadWithConflicts(p, files, folder) }
 async function uploadToProject(files) {
   const choices = projects.filter(projectEditable).slice().sort((a, b) => Number(b.id === docProject) - Number(a.id === docProject))
   const i = await pickPop(t('files.uploadTarget'), [...choices.map(p => [p.title, '']), [t('projects.new'), '']], $('upDoc'))
@@ -508,31 +313,6 @@ async function uploadToProject(files) {
   if (project) await uploadProjectFiles(project, files)
 }
 
-function projectMenu(p, folder = '', anchor) { // the + on a project/folder opens the same compact menu style as the sidebar actions
-  if (!window.showMenuAt) return
-  const run = fn => () => Promise.resolve().then(fn).catch(e => toast(e.message))
-  const items = [
-    { label: t('docs.newDocTitle'), title: t('docs.pickDocSub'), run: run(() => newProjectDoc(p.id, folder)) },
-    { label: t('projects.newResource'), title: t('projects.newResourceHint'), submenu: () => fileTypeMenuItems(ext => run(() => newProjectResource(p.id, folder, ext))()) },
-  ]
-  if ((folder ? folder.split('/').length : 0) < FOLDER_LEVELS) { // no deeper level below this one
-    items.push({ label: t('projects.newFolder'), title: t('projects.newFolderHint'), run: run(() => newProjectFolder(p, folder)) })
-  }
-  items.push(
-    { label: t('docs.pickUp'), title: t('docs.pickUpSub'), run: () => {
-      const picker = document.createElement('input'); picker.type = 'file'; picker.multiple = true
-      picker.onchange = () => uploadProjectFiles(p, [...picker.files], folder).catch(e => toast(e.message))
-      picker.click()
-    } },
-    { label: t('projects.fromPersonal'), title: t('projects.fromPersonalHint'), keepOpen: true, run: run(async () => {
-      await loadTpl()
-      const j = await pickPop(t('projects.fromPersonal'), myTpl.map(r => [r.name, '']), anchor, { empty: t('templates.noTpls') })
-      if (j != null && myTpl[j]) return pullLibrary({ source_scope: 'personal', source: myTpl[j].name }, { scope: 'project', project_id: p.id }, folder)
-    }) },
-  )
-  if (!window.changeSession) items.push({ label: t('zotero.importMenu'), title: t('zotero.importMenuHint'), run: run(() => window.openZoteroImport?.(p, folder)) })
-  window.showMenuAt(anchor, items, 'left')
-}
 async function newProjectFolder(p, parent = '') {
   if (shut.has('project:' + p.id) || (parent && shut.has('folder:' + p.id + ':' + parent))) {
     shut.delete('project:' + p.id)
@@ -586,7 +366,7 @@ async function renameFolder(p, path, host) {
   if (window.changeSession || window.suggestionDraft) { toast(t('packages.sourceBlocked')); return }
   if (!await flushTab() || !await flushTpl()) return
   host = sidebarLiveHost(host, null) || host
-  const label = host?.querySelector('b')
+  const label = host?.querySelector('[data-label], b')
   const parent = folderParent(path), base = folderBase(path) // path stays out of the input; typing a path can still move the folder
   const next = label ? await sidebarInlineRename(host, label, base, { label: t('projects.renameFolder'), maxLen: 120 }) : await ask(t('projects.renameFolder'), { value: base })
   const typed = (next || '').trim().replace(/^\/+|\/+$/g, '')
@@ -618,18 +398,30 @@ async function deleteProject(p) {
 }
 async function renameProjectDocument(d, host) {
   host = sidebarLiveHost(host, ['document', d.id, ''].join(':'))
-  const label = host?.querySelector('.t')
-  const title = label ? await sidebarInlineRename(host, label, d.title, { label: t('docs.renameDoc') }) : await ask(t('docs.renameDoc'), { value: d.title })
-  if (!title?.trim()) return
-  await api('POST', `/api/docs/${d.id}/rename`, { title: title.trim() })
-  if (docId === d.id) { $('title').textContent = title.trim(); docTitle = title.trim(); tabSig = ''; paintTabs() }
-  await sidebar()
+  const label = host?.querySelector('[data-label], .t')
+  const shown = d.title.replace(/\.typ$/i, '') + '.typ'
+  const typed = label ? await sidebarInlineRename(host, label, shown, { label: t('docs.renameDoc'), stem: true }) : await ask(t('docs.renameDoc'), { value: shown, stem: true })
+  const title = (typed || '').trim().replace(/\.typ$/i, '')
+  if (!title || title === d.title) return
+  const p = projects.find(x => projectEntries(x).documents.some(y => y.id === d.id))
+  const row = p && projectEntries(p).documents.find(y => y.id === d.id)
+  let next = title
+  if (p && row) { // a path move: includes in other texts follow the new name
+    const from = docEntryFile(row.folder, row.title), to = docEntryFile(row.folder, title)
+    const preview = await api('POST', `/api/projects/${p.id}/files-move-preview`, { path: from, target: to })
+    const choice = await confirmMove(false, t('docs.renameDoc'), from, preview.path, preview.changes || [])
+    if (!choice) return
+    const result = await api('POST', `/api/projects/${p.id}/files-move`, { path: from, target: preview.path, version: preview.version, fix_refs: choice !== 'alt' })
+    next = folderBase(result.path || preview.path).replace(/\.typ$/i, '')
+  } else next = (await api('POST', `/api/docs/${d.id}/rename`, { title })).title || title
+  if (docId === d.id) { $('title').textContent = next; docTitle = next; tabSig = ''; paintTabs(); queueRender() }
+  await refreshAfter(p?.id)
 }
 async function renameProjectEntry(p, name, host) {
   if (!p) { toast(t('projects.contextGone')); return }
   host = sidebarLiveHost(host, ['file', '', name].join(':'))
   if (!await flushTab() || !await flushTpl()) return
-  const label = host?.querySelector('.t')
+  const label = host?.querySelector('[data-label], .t')
   const dir = folderParent(name), base = folderBase(name) // the row shows only the name; the folder path stays hidden while renaming
   const next = label ? await sidebarInlineRename(host, label, base, { label: t('docs.renameDoc'), maxLen: 240, stem: true }) : await ask(t('projects.renameWarning'), { value: base, maxLen: 240, stem: true })
   const typed = next?.trim().replace(/^\/+|\/+$/g, '')
@@ -874,27 +666,6 @@ async function transferEntryTo(p, entry, target, folder, move, opts = {}) {
     }
   }
 }
-function entryMenuItems(p, entry, actions) {
-  const what = entry.kind
-  const rename = actions.find(b => b.dataset.menuKey === 'rename')
-  const trash = actions.find(b => b.dataset.menuKey === 'trash')
-  const session = !!window.changeSession
-  const writable = projectEditable(p) && !session
-  const zlink = entry.kind === 'file' ? (p.files || []).find(f => f.path === entry.name)?.zotero : null
-  return [
-    writable && zlink && { label: t('zotero.title'), submenu: () => window.zoteroMenuItems?.(p.id, entry.name) || [] },
-    rename && menuButtonItem(rename, what),
-    writable && convertMenuItem(p, entry),
-    writable && sidebarMenuItem('duplicate', () => transferEntryTo(p, entry, p, entryFolder(entry), false, { askName: false, duplicate: true }), { what }),
-    !session && sidebarMenuItem('copy', null, { what, submenu: () => entryDestinationItems(p, entry, false, writable) }),
-    writable && sidebarMenuItem('move', null, { what, submenu: () => entryDestinationItems(p, entry, true) }),
-    trash && menuButtonItem(trash, what),
-  ].filter(Boolean)
-}
-function convertMenuItem(p, entry) { // the only conversions: document -> .typ file, .typ file -> document
-  if (entry.kind === 'document') return { label: t('projects.convertToFile'), title: t('projects.convertToFileHint'), run: () => convertEntry(p, entry) }
-  return /\.typ$/i.test(entry.name) ? { label: t('projects.convertToDocument'), title: t('projects.convertDocumentHint'), run: () => convertEntry(p, entry) } : null
-}
 async function convertEntry(p, entry) {
   try {
     const document = entry.kind === 'document'
@@ -911,77 +682,11 @@ async function convertEntry(p, entry) {
     else if (shown) closeView()
   } catch (e) { toast(e.message) }
 }
-function entryDestinationItems(p, entry, move, within = true) {
-  const what = entry.kind
-  const items = []
-  if (within) items.push(sidebarMenuItem('copy', () => transferEntryWithin(p, entry, move), { what, label: t('menu.copyHere'), title: t('menu.copyHereHint'), keepOpen: true }))
-  items.push(sidebarMenuItem('copy', () => transferEntryOther(p, entry, move), { what, label: t('menu.copyOther'), title: t('menu.copyOtherHint'), keepOpen: true }))
-  if (!move && entry.kind === 'file' && TEXT_EXT.test(entry.name)) {
-    items.push(sidebarMenuItem('copy', () => copyFileToPersonal(p.id, entry.name), { what, label: t('menu.copyGlobal'), title: t('menu.copyGlobalHint') }))
-  }
-  return items
-}
-async function transferEntryWithin(p, entry, move) {
-  const folder = await pickTargetFolder(p, t('menu.copyHere'), '', 0, entryAnchor(p, entry))
-  if (folder == null) return
-  if (move) return moveEntryToFolder(p, entry, folder) // same project: the references dialog, like a drag
-  // Documents may share a title across folders, but not within one; a copy into the same folder needs a new title.
-  return transferEntryTo(p, entry, p, folder, move, { askName: false, duplicate: !move && entry.kind === 'document' && (entry.folder || '') === folder })
-}
-async function transferEntryOther(p, entry, move) {
-  const targets = projects.filter(x => x.id !== p.id && projectEditable(x))
-  if (!targets.length) { if (window.closeMenu) window.closeMenu(false); toast(t('projects.noOtherProject')); return }
-  const picked = await pickProjectAndFolder(targets, t('menu.copyOther'), 0, entryAnchor(p, entry))
-  if (!picked) return
-  return transferEntryTo(p, entry, picked.target, picked.folder, move)
-}
-async function projectEntryMenu(p, entry, anchor) {
-  const what = entry.kind
-  const items = [
-    sidebarMenuItem('copy', null, { what, submenu: () => entryDestinationItems(p, entry, false) }),
-    sidebarMenuItem('move', null, { what, submenu: () => entryDestinationItems(p, entry, true) }),
-  ]
-  if (anchor && window.showMenuAt) { window.showMenuAt(anchor, items, 'left'); return }
-  const i = await pickPop(entry.name, [[t('menu.copyTo'), t('menu.copyToHint', { what: menuWhat(what) })], [t('menu.moveTo'), t('menu.moveToHint', { what: menuWhat(what) })]], entryAnchor(p, entry))
-  if (i == null || i < 0) return
-  const destinations = entryDestinationItems(p, entry, i === 1)
-  const j = await pickPop(i === 1 ? t('menu.moveTo') : t('menu.copyTo'), destinations.map(d => [d.label, d.title]), entryAnchor(p, entry))
-  if (j == null || j < 0 || !destinations[j]) return
-  return destinations[j].run()
-}
 async function duplicateFolder(p, path) {
   const fresh = await api('GET', `/api/projects/${p.id}`)
   const parent = folderParent(path)
   const name = await targetFolderName(fresh, parent, folderBase(path), true)
   if (name) await copyFolderTree(p, path, fresh, parent, name, false)
-}
-async function transferFolderWithin(p, path, move) {
-  const fresh = await api('GET', `/api/projects/${p.id}`)
-  const parent = await pickTargetFolder(fresh, t('menu.copyHere'), path, 1, entryAnchor(p, { kind: 'folder', name: path }))
-  if (parent == null) return
-  if (move) {
-    let target = joinFolder(parent, folderBase(path))
-    if (target === path) return
-    if (folderIsUsed(fresh, target)) {
-      const name = await targetFolderName(fresh, parent, folderBase(path), false)
-      if (!name) return
-      target = joinFolder(parent, name)
-    }
-    if (!folderTreeFits(folderContents(fresh, path), path, target)) { toast(t('projects.folderDepth', { n: FOLDER_LEVELS })); return }
-    await api('POST', `/api/projects/${p.id}/folders/rename`, { path, target })
-    await afterFolderRename(p, path, target)
-    return
-  }
-  const name = await targetFolderName(fresh, parent, folderBase(path), true)
-  if (name) await copyFolderTree(p, path, fresh, parent, name, false)
-}
-async function transferFolderOther(p, path, move) {
-  const targets = projects.filter(x => x.id !== p.id && projectEditable(x))
-  if (!targets.length) { if (window.closeMenu) window.closeMenu(false); toast(t('projects.noOtherProject')); return }
-  const picked = await pickProjectAndFolder(targets, t('menu.copyOther'), 1, entryAnchor(p, { kind: 'folder', name: path }))
-  if (!picked) return
-  const name = await targetFolderName(picked.target, picked.folder, folderBase(path), !move)
-  if (name) await copyFolderTree(p, path, picked.target, picked.folder, name, move)
 }
 async function copyFolderTree(source, path, target, parent, name, move) {
   const src = await api('GET', `/api/projects/${source.id}`)
@@ -1050,25 +755,6 @@ async function copyFolderTree(source, path, target, parent, name, move) {
   if (docId) { await loadProjectFiles(true); tabSig = ''; queueRender() }
   return targetPath
 }
-function folderMenuItems(p, path, actions) {
-  const rename = actions.find(b => b.dataset.menuKey === 'rename')
-  const trash = actions.find(b => b.dataset.menuKey === 'trash')
-  const session = !!window.changeSession || !!window.suggestionDraft
-  const writable = projectEditable(p) && !session
-  return [
-    rename && !session && menuButtonItem(rename, 'folder'),
-    writable && sidebarMenuItem('duplicate', () => duplicateFolder(p, path), { what: 'folder' }),
-    !session && sidebarMenuItem('copy', null, { what: 'folder', submenu: () => folderDestinationItems(p, path, false, writable) }),
-    writable && sidebarMenuItem('move', null, { what: 'folder', submenu: () => folderDestinationItems(p, path, true) }),
-    trash && !session && menuButtonItem(trash, 'folder'),
-  ].filter(Boolean)
-}
-function folderDestinationItems(p, path, move, within = true) {
-  const items = []
-  if (within) items.push(sidebarMenuItem('copy', () => transferFolderWithin(p, path, move), { what: 'folder', label: t('menu.copyHere'), title: t('menu.copyHereHint'), keepOpen: true }))
-  items.push(sidebarMenuItem('copy', () => transferFolderOther(p, path, move), { what: 'folder', label: t('menu.copyOther'), title: t('menu.copyOtherHint'), keepOpen: true }))
-  return items
-}
 async function transferProjectEntry(p, entry, move, selectedTarget, direct = false, folder = '') {
   let target = selectedTarget
   if (!target) {
@@ -1092,32 +778,34 @@ function projectDropTarget(row, target, folder = '', visual = row) {
     if (data.project === target.id && entryFolder(data.entry) === folder) return true // already here: no target, no drop
     return data.entry.kind === 'folder' && insideFolder(folder, data.entry.name) // never into itself or a descendant
   }
+  const lit = () => typeof visual === 'function' ? visual() : visual
   row.ondragover = e => {
     if (!e.dataTransfer.types.includes('Files') && !e.dataTransfer.types.includes('application/x-typst-project-entry')) return
     const data = sidebarDragData
     if (invalidDrop(data)) { markDropTarget(null); return }
-    e.preventDefault(); e.stopPropagation(); markDropTarget(visual)
-    e.dataTransfer.dropEffect = e.dataTransfer.types.includes('Files') || sidebarDragData?.personal || e.ctrlKey || e.metaKey ? 'copy' : 'move'
+    e.preventDefault(); e.stopPropagation(); markDropTarget(lit())
+    e.dataTransfer.dropEffect = e.dataTransfer.types.includes('Files') || sidebarDragData?.personal || e.ctrlKey || e.metaKey || (sidebarDragData?.project && sidebarDragData.project !== target.id) ? 'copy' : 'move'
   }
   row.ondragenter = row.ondragover // highlight on entry; a stationary cursor may not produce another dragover
   row.ondrop = async e => {
     if (!e.dataTransfer.files.length && !e.dataTransfer.types.includes('application/x-typst-project-entry')) return
-    e.preventDefault(); e.stopPropagation(); visual.classList.remove('drop-target')
+    e.preventDefault(); e.stopPropagation(); lit().classList.remove('drop-target')
     try {
       if (e.dataTransfer.files.length) { await uploadProjectFiles(target, [...e.dataTransfer.files], folder); return }
       const data = JSON.parse(e.dataTransfer.getData('application/x-typst-project-entry'))
       if (invalidDrop(data)) return
       if (data.trashed) { await restoreSidebarDocument(data, target); return }
-      if (data.items) { await sideSelDrop(sideSelResolve(data.items), target, folder, !e.ctrlKey && !e.metaKey); return }
+      if (data.items) { await sideSelDrop(sideSelResolve(data.items), target, folder, !e.ctrlKey && !e.metaKey, true); return }
       if (data.personal) { await pullLibrary({ source_scope: 'personal', source: data.entry.name, folder: data.entry.folder || '' }, { scope: 'project', project_id: target.id }, folder); return }
       const source = projects.find(p => p.id === data.project)
       if (!source) return
+      if (source.id !== target.id) { await crossProjectDrop([{ p: source, entry: data.entry }], target, folder); return }
       if (data.entry.kind === 'folder') {
         await folderTransferTo(source, data.entry.name, target, folder, projectEditable(source) && !e.ctrlKey && !e.metaKey)
         return
       }
-      if (source.id === target.id && projectEditable(source) && !e.ctrlKey && !e.metaKey) await moveEntryToFolder(source, data.entry, folder)
-      else await transferProjectEntry(source, data.entry, projectEditable(source) && !e.ctrlKey && !e.metaKey, target, true, folder)
+      if (projectEditable(source) && !e.ctrlKey && !e.metaKey) await moveEntryToFolder(source, data.entry, folder)
+      else await transferProjectEntry(source, data.entry, false, target, true, folder)
     } catch (error) { toast(error.message) }
   }
 }
@@ -1143,3 +831,267 @@ async function duplicatePersonalResource(name) {
   await api('POST', '/api/templates/' + encodeURIComponent(name) + '/duplicate', {})
   await loadTpl(); await sidebar()
 }
+
+// Tree API for the shell: menus, drag and drop, toolbar actions and rename on rows that the shell paints.
+function legacyEntry(p, entry) { // shell entry {path, doc_id?} -> {kind, name, doc_id, folder}
+  if (!entry) return null
+  if (entry.kind && 'name' in entry) return entry
+  if (entry.kind === 'folder') return { kind: 'folder', name: entry.path }
+  if (entry.doc_id) {
+    const d = projectEntries(p).documents.find(x => x.id === entry.doc_id), path = entry.path || ''
+    return { kind: 'document', doc_id: entry.doc_id, name: d ? d.title : folderBase(path).replace(/\.typ$/i, ''), folder: d ? d.folder || '' : folderParent(path) }
+  }
+  return { kind: 'file', name: entry.path }
+}
+const legacyPath = e => e.kind === 'document' ? docEntryFile(e.folder, e.name) : e.name
+function mainPathOf(p) { return p.main_path || (p.main_doc ? legacyPath(legacyEntry(p, { doc_id: p.main_doc })) : '') }
+function menuTidy(items) { // no leading, trailing or doubled separators
+  const out = []
+  for (const it of items.filter(Boolean)) if (!it.sep || (out.length && !out[out.length - 1].sep)) out.push(it)
+  while (out.length && out[out.length - 1].sep) out.pop()
+  return out
+}
+const menuRun = fn => () => Promise.resolve().then(fn).catch(e => toast(e.message))
+async function refreshAfter(pid) { if (typeof refreshProject === 'function') await refreshProject(pid || navPid()); else await sidebarFresh() }
+function menuAnchor(anchor) { // an element, or a point (contextmenu event) turned into a tiny fixed anchor
+  if (!anchor || anchor.getBoundingClientRect) return anchor
+  let a = $('menuPoint')
+  if (!a) { a = el('span', 'menuPoint'); a.id = 'menuPoint'; document.body.append(a) }
+  a.style.left = (anchor.clientX ?? anchor.x ?? 0) + 'px'; a.style.top = (anchor.clientY ?? anchor.y ?? 0) + 'px'
+  return a
+}
+function treeRowFor(p, entry) {
+  const e = legacyEntry(p, entry), esc = v => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(v) : v)
+  const path = e.kind === 'folder' ? e.name : legacyPath(e)
+  return document.querySelector(`[data-kind="${e.kind === 'folder' ? 'folder' : 'file'}"][data-path="${esc(path)}"]`) ||
+    (e.kind === 'document' && document.querySelector(`aside [data-doc-id="${esc(e.doc_id)}"]`)) || legacyRow(entryAnchor(p, e))
+}
+function legacyRow(node) { return node && node.closest ? node.closest('.doc, .fhd') : null }
+async function openPath(p, path) {
+  if (typeof openEntry === 'function') { await refreshAfter(p.id); const fresh = projects.find(x => x.id === p.id) || p; return openEntry(fresh, navEntry(fresh, path) || { path }, {}) }
+  const project = projects.find(x => x.id === p.id) || p
+  return openProjectEntry(project, fileHost(project), path)
+}
+function downloadEntry(p, e) {
+  if (e.kind === 'document') {
+    const live = docId === e.doc_id && ytext ? ytext.toString() : null
+    return (live != null ? Promise.resolve({ content: live }) : api('GET', `/api/docs/${e.doc_id}`))
+      .then(d => dlBlob(new Blob([d.content || ''], { type: 'text/plain;charset=utf-8' }), e.name.replace(/\.typ$/i, '') + '.typ'))
+  }
+  const a = document.createElement('a'); a.href = fileUrl(e.name, p.id); a.download = folderBase(e.name); a.click()
+}
+async function setMainPath(p, path) {
+  let r
+  try { r = await api('PUT', `/api/projects/${p.id}/main`, { path }) }
+  catch (e) { if (refMissing(e)) { toast(t('files.mainUnavailable')); return } throw e }
+  toast(path ? t('files.mainSet', { name: folderBase(path) }) : t('files.mainCleared'))
+  await refreshAfter(p.id)
+  if (!docId && docProject === p.id && r?.main_doc) { const file = activeFile; await openDoc(r.main_doc); if (file && file !== r.main_path && docProject === p.id) await switchTab(file) }
+}
+async function promoteEntry(p, path) {
+  if (docProject === p.id && activeFile === path && !await flushTab()) return
+  let id
+  try { id = (await api('POST', `/api/projects/${p.id}/files-promote`, { path })).doc_id }
+  catch (e) { if (!refMissing(e)) throw e; return convertEntry(p, { kind: 'file', name: path }) }
+  if (docProject === p.id && activeFile === path) await switchTab('', true)
+  await refreshAfter(p.id)
+  if (id) await openDoc(id)
+}
+async function demoteEntry(p, e) {
+  const d = await api('GET', `/api/docs/${e.doc_id}`)
+  const shared = (d.shares || []).filter(s => s.role !== 'owner').length
+  if (shared && !await ask(t('files.stopPreviewShared', { n: shared }), { noInput: true, danger: true, ok: t('files.stopPreview') })) return
+  return convertEntry(p, e)
+}
+function moveTargetItems(p, items) { // this project's folders first, then the other projects (references checked there)
+  const folderOf = e => entryFolder(e)
+  const blocked = f => items.some(e => e.kind === 'folder' && insideFolder(f, e.name))
+  const here = ['', ...projectFolderPaths(p)].filter(f => !blocked(f) && !items.every(e => folderOf(e) === f))
+  const within = folder => items.length === 1 && items[0].kind !== 'folder' ? moveEntryToFolder(p, items[0], folder)
+    : sideSelDrop(items.map(entry => ({ p, entry })), p, folder, true)
+  const others = projects.filter(x => x.id !== p.id && projectEditable(x))
+  return menuTidy([
+    ...here.map(f => ({ label: f ? '/' + f : t('menu.projectRoot'), run: menuRun(() => within(f)) })),
+    others.length && { sep: true },
+    others.length && { head: t('files.otherProject') },
+    ...others.map(x => ({ label: x.title, run: menuRun(() => crossProjectTransfer(items.map(entry => ({ p, entry })), x, '', true)) })),
+  ])
+}
+function copyTargetItems(p, items) { // other projects keep the path; a copy inside this project is Duplicate
+  const others = projects.filter(x => x.id !== p.id && projectEditable(x))
+  const snippet = items.length === 1 && items[0].kind === 'file' && TEXT_EXT.test(items[0].name)
+  return menuTidy([
+    ...others.map(x => ({ label: x.title, run: menuRun(() => crossProjectTransfer(items.map(entry => ({ p, entry })), x, '', false)) })),
+    !others.length && { label: t('projects.noOtherProject'), disabled: true },
+    snippet && { sep: true },
+    snippet && { label: t('menu.copyGlobal'), title: t('menu.copyGlobalHint'), run: menuRun(() => copyFileToPersonal(p.id, items[0].name)) },
+  ])
+}
+function fileMenuList(p, entry) {
+  const e = legacyEntry(p, entry)
+  const key = sideSelKey(p.id, e)
+  if (sideSel.size > 1 && sideSel.has(key)) return sideSelMenuItems()
+  const session = !!window.changeSession || !!window.suggestionDraft
+  const writable = projectEditable(p) && !session
+  const doc = e.kind === 'document', path = legacyPath(e), typ = /\.typ$/i.test(path)
+  const main = !!entry.main || mainPathOf(p) === path
+  const zlink = !doc && (entry.zotero || projectEntries(p).files.find(f => f.path === path)?.zotero)
+  const what = doc ? 'document' : 'file'
+  return menuTidy([
+    PICK_IMAGE.test(path) && docProject === p.id && tabHost() && { label: t('files.insertImage'), run: menuRun(() => insertImageRef(path)) },
+    (projectEditable(p) || canStageProjectDelete(p.id)) && { label: t('menu.renameShort'), kbd: 'F2', title: t('menu.renameHint', { what: menuWhat(what) }), run: menuRun(() => inlineRename(p, entry, treeRowFor(p, entry))) }, // in a package the rename is staged
+    (writable || window.changeSession?.project === p.id && !window.changeSession.original) && !doc && { label: t('files.uploadVersion'), title: t('files.uploadVersionHint'), run: menuRun(() => uploadNewVersion(p, path)) },
+    { label: t('files.download'), run: menuRun(() => downloadEntry(p, e)) },
+    { label: t('files.copyPath'), title: path, run: () => copyTxt(path) },
+    { sep: true },
+    writable && typ && !main && { label: t('files.setMain'), title: t('files.setMainHint'), run: menuRun(() => setMainPath(p, path)) },
+    writable && typ && !doc && { label: t('files.previewOwn'), title: t('files.previewOwnHint'), run: menuRun(() => promoteEntry(p, path)) },
+    writable && doc && !main && { label: t('files.stopPreview'), title: t('files.stopPreviewHint'), run: menuRun(() => demoteEntry(p, e)) },
+    writable && zlink && { label: t('zotero.title'), submenu: () => window.zoteroMenuItems?.(p.id, path) || [] },
+    { sep: true },
+    writable && sidebarMenuItem('duplicate', menuRun(() => transferEntryTo(p, e, p, entryFolder(e), false, { askName: false, duplicate: true })), { what }),
+    !session && sidebarMenuItem('copy', null, { what, submenu: () => copyTargetItems(p, [e]) }),
+    writable && sidebarMenuItem('move', null, { what, submenu: () => moveTargetItems(p, [e]) }),
+    { sep: true },
+    (projectEditable(p) || canStageProjectDelete(p.id)) && sidebarMenuItem('trash', menuRun(() => trashEntries(p, [e])), { what }),
+  ])
+}
+function folderMenuList(p, path, create = true) {
+  const e = { kind: 'folder', name: path }
+  if (sideSel.size > 1 && sideSel.has(sideSelKey(p.id, e))) return sideSelMenuItems()
+  const session = !!window.changeSession || !!window.suggestionDraft
+  const writable = projectEditable(p) && !session
+  return menuTidy([
+    ...(writable && create ? emptyAreaMenuList(p, path).slice(0, 3) : []),
+    { sep: true },
+    writable && { label: t('menu.renameShort'), kbd: 'F2', title: t('menu.renameHint', { what: menuWhat('folder') }), run: menuRun(() => inlineRename(p, e, treeRowFor(p, e))) },
+    { label: t('files.copyPath'), title: path, run: () => copyTxt(path) },
+    writable && sidebarMenuItem('duplicate', menuRun(() => duplicateFolder(p, path)), { what: 'folder' }),
+    !session && sidebarMenuItem('copy', null, { what: 'folder', submenu: () => copyTargetItems(p, [e]) }),
+    writable && sidebarMenuItem('move', null, { what: 'folder', submenu: () => moveTargetItems(p, [e]) }),
+    { sep: true },
+    writable && sidebarMenuItem('trash', menuRun(() => trashEntries(p, [e])), { what: 'folder' }),
+  ])
+}
+function emptyAreaMenuList(p, folder = '') {
+  if (!projectEditable(p)) return []
+  const legacy = p.main_path === undefined && !p.entries // a server without the file model still creates documents apart
+  return menuTidy([
+    { label: t('files.newFile'), title: t('files.newFileHint'), run: menuRun(() => fileToolbar.newFile(p, folder)) },
+    { label: t('projects.newFolder'), title: t('projects.newFolderHint'), run: menuRun(() => fileToolbar.newFolder(p, folder)) },
+    { label: t('files.uploadFiles'), title: t('files.uploadFilesHint'), run: menuRun(() => fileToolbar.upload(p, folder)) },
+    legacy && { label: t('docs.newDocTitle'), title: t('docs.pickDocSub'), run: menuRun(() => newProjectDoc(p.id, folder)) },
+    { sep: true },
+    { label: t('projects.fromPersonal'), title: t('projects.fromPersonalHint'), keepOpen: true, run: menuRun(async () => {
+      await loadTpl()
+      const j = await pickPop(t('projects.fromPersonal'), myTpl.map(r => [r.name, '']), $('menuPoint') || document.activeElement, { empty: t('templates.noTpls') })
+      if (j != null && myTpl[j]) return pullLibrary({ source_scope: 'personal', source: myTpl[j].name }, { scope: 'project', project_id: p.id }, folder)
+    }) },
+    !window.changeSession && { label: t('zotero.importMenu'), title: t('zotero.importMenuHint'), run: menuRun(() => window.openZoteroImport?.(p, folder)) },
+  ])
+}
+async function downloadProjectZip(p) {
+  if (!await flushTab() || !await flushTpl()) return
+  const response = await fetch(`/api/projects/${p.id}/export-zip`)
+  if (!response.ok) throw new Error(expMsg(await response.text()))
+  const name = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get('content-disposition') || '')
+  dlBlob(await response.blob(), name ? decodeURIComponent(name[1]) : (p.title || 'project').replace(/[\\/:*?"<>|]+/g, '_') + '.zip')
+}
+async function projectSettings(p) { // the main document: the default file and the preview next to every other file
+  const fresh = await api('GET', `/api/projects/${p.id}`)
+  const pe = projectEntries(fresh), typs = [...pe.documents.map(d => docEntryFile(d.folder, d.title)), ...pe.files.map(f => f.path)]
+    .filter(x => /\.typ$/i.test(x)).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
+  const body = el('div', 'mBody projSettings'), label = el('label', 'mLabel', t('files.mainLabel')), sel = document.createElement('select')
+  sel.id = 'projMain'; label.htmlFor = sel.id
+  for (const path of ['', ...typs]) { const o = document.createElement('option'); o.value = path; o.textContent = path || t('files.mainNone'); sel.append(o) }
+  sel.value = mainPathOf(fresh)
+  body.append(label, sel, el('p', 'mNote', t('files.mainNote')))
+  if (!await ask(t('files.settingsHead', { project: p.title }), { noInput: true, body, ok: t('common.save') })) return
+  if (sel.value !== mainPathOf(fresh)) await setMainPath(p, sel.value)
+}
+function projectMenuList(p) { // project-level actions: download, share, settings, rename, trash
+  const owner = p.role === 'owner'
+  return menuTidy([
+    { label: t('menu.dlZip'), run: menuRun(() => downloadProjectZip(p)) },
+    owner && { label: t('files.shareProject'), run: menuRun(() => shareProject(p)) },
+    projectEditable(p) && { label: t('files.projectSettings'), run: menuRun(() => projectSettings(p)) },
+    { sep: true },
+    owner && { label: t('menu.renameShort'), run: menuRun(() => renameProject(p, null)) },
+    owner && { label: t('menu.actionTrash'), danger: true, run: menuRun(() => deleteProject(p)) },
+  ])
+}
+async function shareProject(p) { // project members live in the share popover of any open document of the project
+  if (docProject !== p.id || !docId) {
+    const target = mainPathOf(p) ? legacyEntry(p, { doc_id: p.main_doc, path: mainPathOf(p) }) : null
+    const id = p.main_doc || target?.doc_id || projectEntries(p).documents[0]?.id
+    if (!id) { toast(t('files.shareNeedsDoc')); return }
+    await openDoc(id)
+    if (docProject !== p.id) return
+  }
+  $('shareBtn').click()
+}
+async function newProjectFile(p, folder = '') {
+  const host = projectCreateTarget(p.id, folder)
+  const opts = { ph: t('files.newFileName'), label: t('files.newFileHead'), maxLen: 240, stem: true }
+  const raw = host ? await sidebarInlineCreate(host.group, 'untitled.typ', { ...opts, after: host.after, level: host.level })
+    : await ask(t('files.newFileHead'), { value: 'untitled.typ', ...opts })
+  const typed = (raw || '').trim().replace(/^\/+/, '')
+  if (!typed) return
+  const name = /\.[^./]+$/.test(typed) ? typed : typed + '.typ'
+  if (!TEXT_EXT.test(name)) { toast(t('files.nameBad')); return }
+  const path = joinFolder(folder, name)
+  let result
+  try { result = await putFile(fileUrl(path, p.id) + '?conflict=fail', fileStart(name.split('.').pop().toLowerCase())) }
+  catch (e) { toast(e.status === 409 ? t('common.nameExists') : e.message); return }
+  await refreshAfter(p.id)
+  await openPath(projects.find(x => x.id === p.id) || p, result?.path || path)
+}
+const fileToolbar = {
+  newFile: (p, folder = '') => newProjectFile(p, folder),
+  newFolder: (p, folder = '') => newProjectFolder(p, folder),
+  async upload(p, folder = '', files = null) {
+    const list = files ? [...files] : await pickFiles()
+    return list.length ? uploadWithConflicts(p, list, folder) : []
+  },
+}
+function fileMenu(p, entry, anchor) { if (window.showMenuAt) window.showMenuAt(menuAnchor(anchor), fileMenuList(p, entry), 'left') }
+function folderMenu(p, path, anchor) { if (window.showMenuAt) window.showMenuAt(menuAnchor(anchor), folderMenuList(p, path), 'left') }
+function emptyAreaMenu(p, folder, anchor) {
+  const items = emptyAreaMenuList(p, folder || '')
+  if (items.length && window.showMenuAt) window.showMenuAt(menuAnchor(anchor), items, 'left')
+}
+async function inlineRename(p, entry, host) {
+  const e = legacyEntry(p, entry)
+  host = host || treeRowFor(p, entry)
+  if (e.kind === 'folder') return renameFolder(p, e.name, host)
+  if (e.kind === 'document') return renameProjectDocument({ id: e.doc_id, title: e.name }, host)
+  return renameProjectEntry(p, e.name, host)
+}
+function treeDrag(row, p, entry) { // drag, selection, F2 rename and double-click (insert an image, else rename)
+  const e = legacyEntry(p, entry)
+  projectDrag(row, p, e); sidebarSelectable(row, p, e)
+  row.addEventListener('keydown', ev => {
+    if (ev.key !== 'F2' || ev.target.closest('input') || !projectEditable(p) || window.changeSession) return
+    ev.preventDefault(); inlineRename(p, entry, row).catch(err => toast(err.message))
+  })
+  if (e.kind === 'folder') return
+  row.addEventListener('dblclick', ev => {
+    if (ev.target.closest('button,input')) return
+    const path = legacyPath(e)
+    if (PICK_IMAGE.test(path) && docProject === p.id && lastTypTab) { insertImageRef(path).catch(err => toast(err.message)); return }
+    if (projectEditable(p) && !window.changeSession) inlineRename(p, entry, row).catch(err => toast(err.message))
+  })
+}
+function treeDropTarget(row, p, folder = '', visual = null) { // a drop on a file row lights up the folder it lands in
+  const esc = v => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(v) : v)
+  projectDropTarget(row, p, folder, visual || (() => row.dataset.kind === 'folder' || !folder ? row : document.querySelector(`[data-kind="folder"][data-path="${esc(folder)}"]`) || row))
+}
+if (typeof window !== 'undefined') Object.assign(window, { fileMenu, folderMenu, emptyAreaMenu, treeDrag, treeDropTarget, fileToolbar, inlineRename, openImagePicker: () => openImagePicker(), fileMenuList, folderMenuList, emptyAreaMenuList, projectMenuList, openFileOnly: (p, path) => openFileOnly(p, path), fileActions: { // the same actions by project id (scripts and browser tests)
+  project: id => projects.find(x => x.id === id),
+  upload: (id, folder, files) => fileToolbar.upload(projects.find(x => x.id === id), folder, files),
+  trash: (id, entries) => trashEntries(projects.find(x => x.id === id), entries),
+  copyDrop: (from, entries, to, folder = '') => crossProjectDrop(entries.map(entry => ({ p: projects.find(x => x.id === from), entry })), projects.find(x => x.id === to), folder),
+  setMain: (id, path) => setMainPath(projects.find(x => x.id === id), path),
+  openFile: (id, path) => openFileOnly(projects.find(x => x.id === id), path),
+  menu: (id, entry) => (entry.kind === 'folder' ? folderMenuList(projects.find(x => x.id === id), entry.path) : fileMenuList(projects.find(x => x.id === id), entry)).map(x => x.label || (x.sep ? '-' : x.head)),
+} })

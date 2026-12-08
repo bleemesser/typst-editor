@@ -1,10 +1,18 @@
 // --- Project files: one tree per project, every document compiles against it; #image() at cursor ---
-let mediaOpen = false, lastMedia = '', lastFiles = [] // lastFiles: [{path, size, version}] of the open document's project
+let filesSig = '', lastFiles = [] // lastFiles: [{path, size, version, doc_id?}] of the open project, filesSig its signature
 let activeFile = '', fileT = 0, bibKeys = [] // '' = the document text (Yjs sync), else the project path of the open file
 let fileLive = null // live room of the open text file tab: { path, project, doc, ydoc, ytext, prov, shadow, synced, dirty } (features/file-live.js)
 let mainThreads = null // the document's comments while a live module tab shows its own: threads = comments of the text in the editor
-let docFolder = '' // the open document compiles as <folder>/__doc__.typ: its relative paths start in its folder
-const docMain = () => '/' + (docFolder ? docFolder + '/' : '') + '__doc__.typ'
+let docFolder = '' // the open document compiles as <folder>/<title>.typ: its relative paths start in its folder
+let docEntryAt = { doc: '', title: '', folder: '', path: '' } // the server's compile path for the open document (resources.entry)
+function docMain() { // compile path of the open document, __doc__.typ only while a legacy file holds its name
+  const at = docEntryAt
+  if (at.path && at.doc === docId && at.title === docTitle && at.folder === docFolder) return '/' + at.path
+  const dir = docFolder ? docFolder + '/' : '', stem = String(docTitle || '').replace(/[\\/]+/g, '_').replace(/\.typ$/i, '').trim()
+  const own = dir + (stem || '__doc__') + '.typ'
+  return '/' + (lastFiles.some(f => f.path === own && !f.doc_id) ? dir + '__doc__.typ' : own)
+}
+const tabHost = () => docId || (docProject && !tplName ? '@' + docProject : '') // file tabs live next to a document or alone in a project
 const fileUrl = (path, project = docProject) => `/api/projects/${project}/files/` + path.split('/').map(encodeURIComponent).join('/')
 function refTo(path, dir = activeFile ? activeFile.split('/').slice(0, -1).join('/') : docFolder) { // quoted reference from the text in the editor: relative inside its folder, else from the project root
   return !dir ? path : path.startsWith(dir + '/') ? path.slice(dir.length + 1) : '/' + path
@@ -34,53 +42,17 @@ function mediaInsert(name) { // manager chip: loader matches kind (csv is data, 
   if (loader) return `#let data = ${loader}("${name}"${ext === 'tsv' ? ', delimiter: "\\t"' : ''})`
   return `#image("${name}", width: 80%)`
 }
-function renderMediaChips(files) {
+function filesChanged(files) { // the file list changed: tabs follow (only on change, see loadProjectFiles)
   lastFiles = files
-  paintTabs() // tabs follow file list (only on change, see pvFilesOnce)
-  const bar = $('media'); bar.replaceChildren()
-  if (openedTrashed) { bar.style.display = 'none'; return } // trash: no manager at all
-  bar.style.display = mediaOpen ? '' : 'none'
-  if (!mediaOpen) return
-  const reviewer = docRole === 'reviewer' || docResReadonly // readers browse + copy to library, no upload/delete/insert
-  if (!reviewer) {
-    const add = el('button', null, t('files.upload'))
-    add.onclick = () => $('imgPick').click()
-    bar.appendChild(add)
-  }
-  files.forEach(f => {
-    const c = el('span', 'chip')
-    const n = el(reviewer ? 'span' : 'button', 'name', f.path)
-    if (!reviewer) { n.title = t('files.insertAt'); n.setAttribute('aria-label', t('files.insertName', { name: f.path })) }
-    if (!reviewer) n.onclick = () => {
-      if (!cm.state.facet(EditorView.editable)) { toast(t('projects.readonly')); return }
-      const m = cm.state.selection.main
-      const ins = mediaInsert(f.path)
-      cm.dispatch({ changes: { from: m.from, to: m.to, insert: ins }, selection: { anchor: m.from + ins.length } })
-      cm.focus()
-    }
-    c.appendChild(n)
-    c.appendChild(el('span', 'sz', t('files.sizeKb', { kb: Math.round(f.size / 1024) })))
-    if (!reviewer) {
-      const x = icoBtn(null, ICO_X); x.title = t('files.del'); x.setAttribute('aria-label', t('files.delName', { name: f.path }))
-      x.onclick = () => deleteFile(f.path)
-      c.appendChild(x)
-      if (window.changeSession && !window.changeSession.original && !TEXT_EXT.test(f.path)) { // swap an existing image's content inside the package (add would stumble over nameExists)
-        const r = icoBtn(null, ICO_DUP); r.title = t('files.replaceName', { name: f.path }); r.setAttribute('aria-label', r.title)
-        r.onclick = () => { pendingReplace = f.path; $('imgPick').click() }
-        c.appendChild(r)
-      }
-    }
-    if (TEXT_EXT.test(f.path)) { const copy = icoBtn(null, ICO_DUP); copy.title = t('projects.copy'); copy.setAttribute('aria-label', copy.title); copy.onclick = () => copyFileToPersonal(docProject, f.path).catch(e => toast(e.message)); c.appendChild(copy) }
-    bar.appendChild(c)
-  })
+  paintTabs()
 }
-$('mediaBtn').onclick = () => { mediaOpen = !mediaOpen; renderMediaChips(lastFiles) }
 // --- Tabs: the document text and the project files opened next to it ('' = the document text, else a project path) ---
 let tabName = k => k || '__doc__.typ'
 const tabKind = k => !k ? 'typ' : ((/\.([a-z]+)$/i.exec(k) || [])[1] || 'typ').toLowerCase()
 const tabPath = k => k ? '/' + tabName(k) : docMain() // compiler path of the tab's text (diagnostics carry it)
 const TEXT_EXT = /\.(typ|bib|csv|tsv|json|yaml|yml|toml|xml|txt|csl)$/i
 const tabCanEdit = k => (!k || k.startsWith('@doc/') || TEXT_EXT.test(k)) && !openedTrashed && docRole !== 'reviewer' && (!k || k.startsWith('@doc/') || !docResReadonly)
+const tabEditable = k => tabCanEdit(k) && (!!k || synced) // the document text waits for the first live sync: earlier input would merge at the wrong place
 const fileStashKey = (d, k) => 'typst-filestash-' + d + '-' + encodeURIComponent(k) // pagehide stash per file tab (keepalive may fail)
 let tabSeq = 0 // switch generation: a slow fetch must not write into a newer tab
 const tabVersions = new Map()
@@ -112,7 +84,7 @@ function tabRel(a) {
 function tabStoreRead() { try { const o = JSON.parse(localStorage.getItem(OPEN_TABS_KEY) || '{}'); return o && typeof o === 'object' ? o : {} } catch (e) { return {} } }
 function tabStoreSave() {
   try {
-    const all = tabStoreRead(); all[openTabsScope] = openTabs.slice(-60)
+    const all = tabStoreRead(); delete all[openTabsScope]; all[openTabsScope] = openTabs.slice(-60) // re-insert: the oldest scope by last use goes first
     const keys = Object.keys(all); if (keys.length > 40) delete all[keys[0]]
     localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(all))
   } catch (e) {}
@@ -188,15 +160,15 @@ function tabMenuItems(k, name) {
   const items = []
   const proposal = k.startsWith('@proposal-doc/')
   if (p && !proposal && !openedTrashed) {
-    const doc = !entry.name ? p.documents?.find(d => d.id === entry.document) : null
+    const doc = !entry.name ? projectEntries(p).documents.find(d => d.id === entry.document) : null
     if (doc) { // document tab: title actions, exactly like the sidebar row
       if (projectEditable(p)) items.push({ label: t('docs.renameDoc'), run: tabRun(() => renameProjectDocument(doc)) })
-      items.push({ label: t('projects.transfer'), run: tabRun(() => projectEntryMenu(p, { kind: 'document', doc_id: doc.id, name: doc.title })) })
+      items.push({ label: t('menu.copyTo'), submenu: () => copyTargetItems(p, [{ kind: 'document', doc_id: doc.id, name: doc.title, folder: doc.folder || '' }]) }, { label: t('menu.moveTo'), submenu: () => moveTargetItems(p, [{ kind: 'document', doc_id: doc.id, name: doc.title, folder: doc.folder || '' }]) })
       if (projectEditable(p) || canStageProjectDelete(p.id)) items.push({ label: t('docs.moveTrash'), danger: true, run: tabRun(() => moveDocToTrash(doc)) })
     } else if (entry.name) { // project file tab
       if (projectEditable(p)) items.push({ label: t('files.renameHead'), run: tabRun(() => renameProjectEntry(p, entry.name)) })
-      items.push({ label: t('projects.transfer'), run: tabRun(() => projectEntryMenu(p, { kind: 'file', name: entry.name })) })
-      if (projectEditable(p) || canStageProjectDelete(p.id)) items.push({ label: t('docs.moveTrash'), danger: true, run: tabRun(() => deleteProjectEntry(p, entry.name)) })
+      items.push({ label: t('menu.copyTo'), submenu: () => copyTargetItems(p, [{ kind: 'file', name: entry.name }]) }, { label: t('menu.moveTo'), submenu: () => moveTargetItems(p, [{ kind: 'file', name: entry.name }]) })
+      if (projectEditable(p) || canStageProjectDelete(p.id)) items.push({ label: t('docs.moveTrash'), danger: true, run: tabRun(() => trashEntries(p, [{ kind: 'file', name: entry.name }])) })
     }
   }
   if (items.length) items.push({ sep: true })
@@ -225,12 +197,12 @@ const tabReq = key => fileUrl(key) + (tabVersions.has(key) ? '?version=' + encod
 function paintTabs() {
   updateFileView() // the document text + text files + used templates as tabs, preview stays main
   const bar = $('tabs')
-  if (!docId || tplName || openedTrashed) { bar.style.display = 'none'; tabSig = ''; return }
+  if (!tabHost() || tplName || openedTrashed) { bar.style.display = 'none'; tabSig = ''; return }
   tabEnsureOpen()
   let items = tabItems()
   if (activeFile && !items.includes(activeFile)) { closeFileLive(); activeFile = ''; tabDirty = false; setT(shadow); gutter(); refreshHl(); paintOutline(); tabEnsureOpen(); items = tabItems() } // deleted/removed: back to main, editor must show main again (else file text leaks into main)
   const canEdit = docRole !== 'reviewer'
-  const labels = typeof projects !== 'undefined' ? projects.find(p => p.id === docProject)?.documents?.map(d => d.id + ':' + d.title).join('|') : ''
+  const labels = typeof projects !== 'undefined' ? (x => x ? projectEntries(x).documents.map(d => d.id + ':' + d.title).join('|') : '')(projects.find(p => p.id === docProject)) : ''
   const proposalState = [...(window.changeSession?.files.values() || [])].map(f => [f.kind, f.doc_id, f.path, f.action, f.target].join(':')).join('|')
   const sig = [docRole, activeFile, $('title').textContent, labels, proposalState, ...items.map(k => k + '\u0001' + tabErrs(k))].join('|')
   if (sig === tabSig && bar.firstChild) { bar.style.display = ''; paintSuggestionControls(); return }
@@ -241,7 +213,7 @@ function paintTabs() {
   bar.replaceChildren()
   for (const k of items) {
     const entry = projectTabEntry(k), main = !entry.name
-    const document = typeof projects !== 'undefined' && projects.find(p => p.id === docProject)?.documents?.find(d => d.id === entry.document)
+    const document = typeof projects !== 'undefined' && (x => x && projectEntries(x).documents.find(d => d.id === entry.document))(projects.find(p => p.id === docProject))
     const proposed = window.changeSession?.files.get(['document', entry.document, ''].join(':'))
     const title = (!window.changeSession?.original && proposed?.target) || document?.title || (typeof docTitle !== 'undefined' && docTitle) || $('title').textContent
     const on = k === activeFile, nm = main ? title.replace(/\.typ$/i, '') + '.typ' : entry.name
@@ -290,7 +262,7 @@ $('tabs').addEventListener('keydown', e => { // roving focus: arrows, Home/End m
   tabs.forEach((b, j) => { b.tabIndex = j === n ? 0 : -1 }); tabs[n].focus()
 })
 async function cycleTab(d) {
-  if (!docId || tplName || openedTrashed) return
+  if (!tabHost() || tplName || openedTrashed) return
   const items = tabItems(), i = items.indexOf(activeFile)
   const nk = items[(i + d + items.length) % items.length]
   if (await switchTab(nk)) focusTab(activeFile)
@@ -310,17 +282,17 @@ async function switchTab(name, nosave, preserveView = false) { // true = switche
     if (docId !== entry.document || docProject !== p) return false
     return switchTab(entry.name, nosave, preserveView)
   }
-  if (name === activeFile || !docId) { tabSeq++; return true } // a click back on the shown tab cancels a pending switch
-  const my = ++tabSeq, dk = docId, epoch = openN
+  if (name === activeFile || !tabHost() || !name && !docId) { tabSeq++; return true } // a click back on the shown tab cancels a pending switch
+  const my = ++tabSeq, dk = tabHost(), epoch = openN
   if (!nosave && !await flushTab(true)) return false // save failed: stay on the dirty tab, nothing discarded
-  if (my !== tabSeq || dk !== docId) return false // superseded meanwhile
+  if (my !== tabSeq || dk !== tabHost()) return false // superseded meanwhile
   clearTimeout(fileT) // old tab's pending timer must not fire into the new tab
   if (nosave) tabDirty = false // delete path: old text is gone by design
   tabSaveState(activeFile)
   if (!activeFile) saveDocScroll() // leaving the document text: keep its spot before the file buffer replaces it
   if (name && TEXT_EXT.test(name) || name && !lastFiles.some(f => f.path === name)) { try { await loadProjectFiles(true) } catch (e) {} } // fresh list: a new upload must not be dropped as 'deleted', a text tab starts from the current version
-  if (my !== tabSeq || dk !== docId) return false
-  if (!name) { closeFileLive(); activeFile = ''; setT(shadow); cm.dispatch({ effects: editableComp.reconfigure(editMode(tabCanEdit(''))) }); $('cNew').style.display = openedTrashed ? 'none' : ''; $('save').title = ''; paintTabs(); paintOwn(); paintShared(lastShared); gutter(); closePop(); paintOutline(); reanchor(); refreshHl(); tabRestoreState(''); scrollApplyEditor(); paintErr(); queueRender(); pushPresence(); renderPeers(); return true }
+  if (my !== tabSeq || dk !== tabHost()) return false
+  if (!name) { closeFileLive(); activeFile = ''; setT(shadow); cm.dispatch({ effects: editableComp.reconfigure(editMode(tabEditable(''))) }); $('cNew').style.display = openedTrashed ? 'none' : ''; $('save').title = ''; paintTabs(); paintOwn(); paintShared(lastShared); gutter(); closePop(); paintOutline(); reanchor(); refreshHl(); tabRestoreState(''); scrollApplyEditor(); paintErr(); queueRender(); pushPresence(); renderPeers(); pushTabActive(); return true }
   let text, room = null // the old tab keeps its room until this switch commits
   const file = lastFiles.find(f => f.path === name)
   if (!TEXT_EXT.test(name)) {
@@ -333,17 +305,17 @@ async function switchTab(name, nosave, preserveView = false) { // true = switche
     if (!room) {
       let version
       try { ({ text, version } = await fileRead(name)) }
-      catch (e) { if (my === tabSeq && dk === docId) toast(e.message); return false }
-      if (my !== tabSeq || dk !== docId) return false // late response: must not write into the newer tab
+      catch (e) { if (my === tabSeq && dk === tabHost()) toast(e.message); return false }
+      if (my !== tabSeq || dk !== tabHost()) return false // late response: must not write into the newer tab
       tabVersions.set(name, version) // from the read itself: a file list refresh racing the open may still miss a new file
     }
   }
-  if (my !== tabSeq || dk !== docId || epoch !== openN || tabDirty) { if (room) dropFileLive(room); return false }
+  if (my !== tabSeq || dk !== tabHost() || epoch !== openN || tabDirty) { if (room) dropFileLive(room); return false }
   closeFileLive(); fileLive = room
   if (room) text = room.shadow = room.ytext.toString() // peers may have typed since the sync
   activeFile = name; tabDirty = false; setT(text, preserveView)
   if (liveTab(name)) { tabLive(); if (fileCommentsOk()) enterFileComments() } // the compiler reads the live text from here on
-  cm.dispatch({ effects: editableComp.reconfigure(editMode(tabCanEdit(name))) })
+  cm.dispatch({ effects: editableComp.reconfigure(editMode(tabEditable(name))) })
   $('cNew').style.display = mainThreads !== null ? '' : 'none'
   $('save').textContent = tabCanEdit(name) ? t('docs.saved') : ''
   $('save').title = tabCanEdit(name) ? '' : t('shell.readOnly')
@@ -353,9 +325,33 @@ async function switchTab(name, nosave, preserveView = false) { // true = switche
   if (TEXT_EXT.test(name)) offerFileStash(dk, name) // pagehide stash differs from server: opt-in restore, never silent
   paintErr()
   queueRender()
-  pushPresence(); renderPeers()
+  pushPresence(); renderPeers(); pushTabActive()
   return true
 }
+async function openFileOnly(p, path) { // a project file with no document to preview it: editor and tabs only
+  if (window.suggestionDraft && !await leaveSuggestionDraft()) return false
+  const n = ++openN
+  if (!await flushTpl() || n !== openN || !await flushTab(true) || n !== openN) return false
+  autoCloseDrawer()
+  leaveDoc()
+  hidePops()
+  docId = ''; tplName = ''; docTitle = ''; docRole = p.role || ''; docProject = p.id; docFolder = ''
+  ydoc = new Y.Doc(); ytext = ydoc.getText('typst') // local only: the edit path needs a text, file tabs never write into it
+  synced = true; window.__docSynced = true; shadow = ''
+  $('title').classList.remove('is-empty'); $('role').textContent = ''; $('role').onclick = null; $('roBanner').style.display = 'none'
+  $('tools').style.display = ''
+  for (const b of ['shareBtn', 'histBtn', 'del', 'renBtn', 'cNew', 'imgBtn', 'tplBtn', 'symBtn', 'dlPdf', 'dlPng', 'dlSvg', 'wsDot', 'wsTxt']) $(b).style.display = 'none'
+  $('colWrap').hidden = true
+  $('dlTyp').style.display = ''; $('save').style.display = ''; $('save').textContent = ''
+  if (document.body.classList.contains('read')) setView('split')
+  setT(''); gutter(); paintOutline(); paintSuggestionControls()
+  if (!await loadProjectFiles(true) || n !== openN) return false
+  return switchTab(path)
+}
+function pushTabActive() { // te:active for the shell: what the editor shows now
+  dispatchEvent(new CustomEvent('te:active', { detail: { project: docProject, path: activeFile || docEntryPath(), docId } }))
+}
+function docEntryPath() { return docId ? docMain().slice(1) : '' }
 function offerFileStash(dk, name) { // unsent pagehide copy vs fresh server text: user decides (mirror of the the document text stash flow)
   let o = null
   try {
@@ -369,7 +365,7 @@ function offerFileStash(dk, name) { // unsent pagehide copy vs fresh server text
   }
   if (o.c === getT()) return
   toast(t('presentation.fileStashFound'), () => {
-    if (activeFile !== name || docId !== dk || window.changeSession || window.suggestionDraft) return
+    if (activeFile !== name || tabHost() !== dk || window.changeSession || window.suggestionDraft) return
     const cur = getT(), { a, b } = diffSpan(cur, o.c)
     cm.dispatch({ changes: { from: a, to: cur.length - b, insert: o.c.slice(a, o.c.length - b) } }) // a normal edit: a live room gets it through its Y.Doc, a plain file through the versioned save
     if (!liveTab(name)) tabDirty = true // a read-only tab keeps it as its local draft
@@ -378,15 +374,15 @@ function offerFileStash(dk, name) { // unsent pagehide copy vs fresh server text
 async function flushTab(allowStash = false) {
   if (window.changeSession) return true // silent save on tab switch; true = clean/saved, false = failed (caller must block the switch, edits stay)
   if (tabSaveFlight) { const ok = await tabSaveFlight; if (!ok) return false }
-  if (!activeFile || !docId || !tabDirty) return true
+  if (!activeFile || !tabHost() || !tabDirty) return true
   if (!tabCanEdit(activeFile)) {
     clearTimeout(fileT)
     $('save').textContent = t('projects.localDraft')
     $('save').title = t('projects.readonlyDraft')
     if (!allowStash) return false
-    const dk = docId, key = activeFile, epoch = openN
+    const dk = tabHost(), key = activeFile, epoch = openN
     if (await askPick(t('projects.readonlyDraft'), [[t('projects.keepDraftLeave'), ''], [t('projects.stay'), '']]) !== 0) return false
-    if (docId !== dk || activeFile !== key || openN !== epoch) return false
+    if (tabHost() !== dk || activeFile !== key || openN !== epoch) return false
     try {
       const stash = JSON.stringify({ t: Date.now(), c: getT(), version: tabVersions.get(key) })
       localStorage.setItem(fileStashKey(dk, key), stash)
@@ -396,11 +392,11 @@ async function flushTab(allowStash = false) {
     return true
   }
   clearTimeout(fileT)
-  const dk = docId, key = activeFile, text = getT(), epoch = openN
+  const dk = tabHost(), key = activeFile, text = getT(), epoch = openN
   tabSaveFlight = (async () => {
   try {
     const result = await putFile(tabReq(key), text)
-    if (docId !== dk) return true // doc switched meanwhile: cache is gone with it
+    if (tabHost() !== dk) return true // doc switched meanwhile: cache is gone with it
     const bytes = new TextEncoder().encode(text), row = lastFiles.find(f => f.path === key)
     tabVersions.set(key, result.version)
     if (row) { row.version = result.version; row.size = bytes.length }
@@ -413,7 +409,7 @@ async function flushTab(allowStash = false) {
     } else if (activeFile === key && tabDirty) { queueFileSave(); return false }
     return true
   } catch (e) {
-    if (docId === dk && activeFile === key) { // same tab: error stays visible, dirty stays set (no silent discard)
+    if (tabHost() === dk && activeFile === key) { // same tab: error stays visible, dirty stays set (no silent discard)
       $('save').textContent = navigator.onLine === false ? t('docs.offlineRetry') : t('docs.saveError', { msg: e.message })
       if (navigator.onLine !== false) {
         if (e.status === 409) toast(t('templates.saveConflict'), () => loadTabTheirs(dk, key), t('templates.loadTheirs'))
@@ -428,7 +424,7 @@ async function flushTab(allowStash = false) {
 async function loadTabTheirs(dk, key) { // 409 escape: take the server text into the editor (mirror of loadTheirs)
   try {
     const { text, version } = await fileRead(key)
-    if (docId !== dk || activeFile !== key) return
+    if (tabHost() !== dk || activeFile !== key) return
     tabVersions.set(key, version)
     tabDirty = false; setT(text)
     try { localStorage.removeItem(fileStashKey(dk, key)) } catch (e) {}
@@ -437,7 +433,9 @@ async function loadTabTheirs(dk, key) { // 409 escape: take the server text into
   } catch (e) { toast(e.message) }
 }
 function tabLive() { // compiler copy follows typing: the preview updates before the save lands
-  fileCache.set(activeFile, { version: fileCache.get(activeFile)?.version ?? '', bytes: new TextEncoder().encode(getT()) })
+  const text = getT(), c = fileCache.get(activeFile)
+  if (c && c.text === text) return
+  fileCache.set(activeFile, { version: c?.version ?? '', bytes: new TextEncoder().encode(text), text })
   queueRender(); queueTabs()
 }
 function queueFileSave() { // file/template tab: only that text + preview, no Yjs
@@ -445,9 +443,9 @@ function queueFileSave() { // file/template tab: only that text + preview, no Yj
   if (!tabCanEdit(activeFile)) return // shared read-only: no save timer
   tabDirty = true
   $('save').textContent = t('docs.saving')
-  const dk = docId, key = activeFile
+  const dk = tabHost(), key = activeFile
   fileT = setTimeout(async () => {
-    if (docId !== dk || activeFile !== key) return // switched meanwhile: the newer tab owns the editor
+    if (tabHost() !== dk || activeFile !== key) return // switched meanwhile: the newer tab owns the editor
     if (await flushTab()) queueRender()
   }, SAVE_MS)
 }
@@ -541,8 +539,6 @@ async function chooseFileType() {
 async function deleteFile(name) { // manager chip: same trash path as the sidebar row
   return deleteProjectEntry(projects.find(p => p.id === docProject) || { id: docProject }, name)
 }
-let imgIns = false // only via image button, not via manager upload
-let pendingReplace = '' // one-shot chip target - the next picked file replaces this file's content inside the change session
 function insImage(name) { // #image() at cursor
   if (!cm.state.facet(EditorView.editable)) { toast(t('projects.readonly')); return }
   const m = cm.state.selection.main, ins = `#image("${refTo(name)}", width: 80%)`
@@ -561,26 +557,50 @@ async function upText(f) { // text file next to the document
   if (f.size > textCap(f.name)) { toast(t('files.maxText')); return '' }
   return upFile(f)
 }
-$('imgBtn').onclick = () => { imgIns = true; $('imgPick').click() }
-$('imgPick').addEventListener('cancel', () => { pendingReplace = '' }) // picker dismissed: the one-shot swap must not leak into the next upload
+const ASSET_DIRS = ['images', 'figures', 'img', 'assets']
+function assetFolder() { // first asset folder at the project root, else the folder of the text in the editor
+  const p = typeof projects !== 'undefined' ? projects.find(x => x.id === docProject) : null
+  const roots = new Set([...(p?.folders || []), ...lastFiles.map(f => f.path)].map(x => String(x).split('/')).filter(x => x.length > 1).map(x => x[0]))
+  for (const want of ASSET_DIRS) {
+    const hit = [...roots].find(r => r.toLowerCase() === want)
+    if (hit) return hit
+  }
+  return activeFile ? activeFile.split('/').slice(0, -1).join('/') : docFolder
+}
+function assetStem() { // pasted images are named after the text they go into
+  const base = activeFile ? activeFile.split('/').pop().replace(/\.[^.]+$/, '') : String(docTitle || '').replace(/\.typ$/i, '')
+  return uploadName(base).trim() || 'image'
+}
+async function uploadAsset(f, ext) { // <folder>/<stem>-<n>.<ext>, the first free n; returns the project path ('' on error)
+  if (window.changeSession || window.suggestionDraft) return upFile(new File([f], assetStem() + '.' + ext, { type: f.type })) // packages stage the file
+  const folder = assetFolder(), stem = assetStem()
+  const taken = new Set(lastFiles.map(x => x.path.toLowerCase()))
+  for (let n = 1; n < 200; n++) {
+    const path = (folder ? folder + '/' : '') + `${stem}-${n}.${ext}`
+    if (taken.has(path.toLowerCase())) continue
+    try { return (await putFile(fileUrl(path) + '?conflict=fail', f)).path }
+    catch (e) {
+      if (e.status === 409) { taken.add(path.toLowerCase()); continue }
+      toast(t('files.uploadFail', { msg: e.message })); return ''
+    }
+  }
+  return ''
+}
+$('imgBtn').onclick = () => openImagePicker()
 $('imgPick').onchange = async () => {
   const f = $('imgPick').files[0]; $('imgPick').value = ''
   if (!f || !docId) return
-  const swap = pendingReplace, same = uploadHere(); pendingReplace = '' // one-shot: never leaks into the next pick
+  const same = uploadHere()
   try {
-    if (swap && window.changeSession) { // chip replace swaps the content inside the package
-      if (await sessionReplaceFile(swap, f)) { imgIns = false; queueRender(); return }
-    }
     if (TEXT_UP.test(f.name)) { const n = await upText(f); if (n && same()) switchTab(n) }
     else {
       const name = await upFile(f)
       if (name && FONT_EXT.test(name)) toast(t('files.fontUploaded', { name }))
-      else if (name && imgIns && same()) insImage(name)
     }
   } catch (e) { toast(e.message) }
-  imgIns = false; queueRender()
+  queueRender()
 }
-cm.contentDOM.addEventListener('paste', async e => { // paste screenshot/image: upload + #image() at cursor
+cm.contentDOM.addEventListener('paste', async e => { // paste screenshot/image: upload into the asset folder + #image() at cursor
   const imgs = [...((e.clipboardData && e.clipboardData.files) || [])].filter(f => /^image\//.test(f.type))
   if (!imgs.length || !docId || tplName || openedTrashed || docRole === 'reviewer') return
   e.preventDefault()
@@ -589,11 +609,9 @@ cm.contentDOM.addEventListener('paste', async e => { // paste screenshot/image: 
   for (const f of imgs) {
     if (!same()) break // navigated away: the remaining images would land in another document's folder or project
     const ext = ((f.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace(/\+.*$/, '')).toLowerCase()
-    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-    const named = new File([f], (f.name && f.name !== 'image.png' ? uploadName(f.name) : `paste-${stamp}-${Math.random().toString(36).slice(2, 6)}.${ext}`), { type: f.type })
-    try { const name = await upFile(named); if (name && same()) insImage(name) } catch (err) { toast(err.message) }
+    try { const name = await uploadAsset(f, ext); if (name && same()) insImage(name) } catch (err) { toast(err.message) }
   }
-  queueRender()
+  filesDirty = true; await loadProjectFiles(true); queueRender()
 })
 
 $('tabs').addEventListener('wheel', e => {
@@ -624,9 +642,33 @@ function updateFileView() {
   $('dlZip').style.display = docProject && !tplName ? '' : 'none'
   for (const id of ['dlPdf', 'dlPng', 'dlSvg']) $(id).style.display = file || !docId ? 'none' : ''
   if (docId && !openedTrashed) $('histBtn').style.display = ''
-  if (!tplName && docId) { // topbar shows the active file, doc title stays in docTitle
-    const want = activeFile ? tabName(activeFile) : docTitle
+  if (!tplName && tabHost()) { // topbar shows the active file, doc title stays in docTitle
+    const want = activeFile ? folderBase(tabName(activeFile)) : docTitle // the breadcrumb shows the folder
     if (want && $('title').textContent !== want) $('title').textContent = want
     $('renBtn').style.display = activeFile ? 'none' : (docRole === 'owner' && !openedTrashed ? '' : 'none')
   }
+  paintNoMain(!docId && !tplName && !!docProject)
 }
+function paintNoMain(on) { // a project file open without any document: the preview says why it is empty
+  const pv = $('preview'), shown = pv.querySelector(':scope > .pvNoMain')
+  if (!on) { if (shown) shown.remove(); return }
+  const p = typeof projects !== 'undefined' ? projects.find(x => x.id === docProject) : null
+  const main = p?.main_path || ''
+  const offer = !main && !!p && projectEditable(p) && /\.typ$/i.test(activeFile)
+  const key = docProject + '\u0001' + activeFile + '\u0001' + offer + '\u0001' + main
+  if (shown?.dataset.key === key) return
+  const box = el('div', 'pvNoMain'); box.dataset.key = key; box.setAttribute('role', 'status')
+  box.append(el('b', null, t(main ? 'files.noPreview' : 'files.noMain')), el('p', null, main ? t('files.noPreviewMain', { name: main }) : t(offer ? 'files.noMainTyp' : 'files.noMainHint')))
+  if (main) {
+    const go = el('button', 'primary', t('files.openMain', { name: folderBase(main) })); go.type = 'button'
+    go.onclick = () => { const file = activeFile; openDoc(p.main_doc).then(() => { if (file && docProject === p.id) return switchTab(file) }).catch(e => toast(e.message)) }
+    if (p.main_doc) box.append(go)
+  } else if (offer) {
+    const set = el('button', 'primary', t('files.setMain')); set.type = 'button'
+    const path = activeFile
+    set.onclick = () => setMainPath(p, path).catch(e => toast(e.message))
+    box.append(set)
+  }
+  pv.replaceChildren(box)
+}
+addEventListener('online', () => { if (tabHost() && activeFile && tabDirty && !liveTab(activeFile)) flushTab().then(ok => { if (ok) queueRender() }) }) // offline PUT failed: save once the connection is back

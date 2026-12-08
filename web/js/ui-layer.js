@@ -3,7 +3,7 @@
   'use strict'
   function t(k, p) { return window.t ? window.t(k, p) : String(k).split('.').pop() } // module (05-i18n.js) owns t(); this classic script only delegates (labels render on click, after the module ran)
   var $ = function (id) { return document.getElementById(id) }
-  var menu = $('menu'), submenu = $('submenu'), body = document.body
+  var menu = $('menu'), submenu = $('submenu')
   var mac = /Mac|iPhone|iPad/.test(navigator.platform || '')
   var M = mac ? '\u2318' : 'Ctrl+'
   var openFor = null, idx = -1, openAlign = 'left', menuAction = false
@@ -51,7 +51,7 @@
   }
   function insertItems() {
     return [
-      it(t('menu.addPic'), function () { click('imgBtn') }, { on: shown('imgBtn') }),
+      it(t('nav.imageFromProject'), function () { if (window.openImagePicker) window.openImagePicker() }, { on: shown('imgBtn') }),
       it(t('menu.addTpl'), function () { click('tplBtn') }, { on: shown('tplBtn') }),
       it(t('menu.addSym'), function () { click('symBtn') }, { on: shown('symBtn') })
     ]
@@ -563,30 +563,13 @@
     paintTheme()
   }
   if (mq && mq.addEventListener) mq.addEventListener('change', paintTheme)
+  window.uiTheme = { mode: themeMode, set: setTheme, paint: paintTheme }
   if (window.t) paintTheme() // module already ran (deferred): translate at once
   else document.addEventListener('DOMContentLoaded', paintTheme) // module runs before DCL: labels wait for t()
 
-  /* Sidebar (one component: thin strip collapsed, full panel open) */
-  function collapsed() { return body.classList.contains('noside') }
-  function expand() { if (collapsed()) click('navToggle') }
-  function section(hid) {
-    expand()
-    var h = $(hid)
-    if (!h) return
-    if (h.getAttribute('aria-expanded') === 'false') {
-      var label = h.querySelector('.lbl')
-      if (label) label.click(); else h.click()
-    }
-    setTimeout(function () { try { h.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) } catch (e) {} }, 60)
-  }
+  /* Rail: the panel tabs and + are wired by the sidebar shell (features/nav-shell.js) */
   var RAIL = {
     toggle: function () { click('navToggle') },
-    new: function () { click('new') },
-    docs: function () { section('ownH') },
-    search: function () { expand(); setTimeout(function () { var q = $('q'); if (q) { q.focus(); q.select() } }, 80) },
-    ol: function () { section('olH') },
-    tpl: function () { section('tplH') },
-    trash: function () { section('trashH') },
     theme: function () { setTheme(effective() === 'dark' ? 'light' : 'dark') },
     set: function () { click('userMain') },
     home: function () { window.goHome() }

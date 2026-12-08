@@ -1,4 +1,5 @@
-// Start page while no document is open: quick actions and the recently edited documents, in the app's own style.
+// Home page while no file is open: quick actions, unread notifications and every project in a sortable table.
+// A project with no main document shows its own landing page here instead.
 // Only function declarations: closeView() paints it during boot, before later files' top level has run.
 function welcomeOn() { return document.body.classList.contains('welcome') }
 function setWelcome(on) {
@@ -15,8 +16,10 @@ function wIco(name) { // a function, not a table: closeView() paints during boot
   new: '<path d="M8 3.5v9M3.5 8h9"/>',
   upload: '<path d="M8 10.5V2.5"/><path d="M4.8 5.5L8 2.3l3.2 3.2"/><path d="M2.5 10v2.3c0 .8.7 1.5 1.5 1.5h8c.8 0 1.5-.7 1.5-1.5V10"/>',
   book: '<path d="M2 3.5c2-.8 4-.8 6 .6 2-1.4 4-1.4 6-.6v9c-2-.8-4-.8-6 .6-2-1.4-4-1.4-6-.6z"/><path d="M8 4.1v9"/>',
-  doc: '<path d="M4 1.8h5.2L12.5 5v9.2H4z"/><path d="M9 1.8V5h3.5"/>',
   bell: '<path d="M8 2.2a4 4 0 0 0-4 4c0 3-1.5 4.3-1.5 4.3h11S12 9.2 12 6.2a4 4 0 0 0-4-4z"/><path d="M6.5 13a1.5 1.5 0 0 0 3 0"/>',
+  sort: '<path d="M5 6.5L8 3.5l3 3M5 9.5l3 3 3-3"/>',
+  up: '<path d="M5 9.5L8 6.5l3 3"/>',
+  down: '<path d="M5 6.5l3 3 3-3"/>',
   }[name]
 }
 function welcomeButton(label, icon, run, cls) {
@@ -26,12 +29,7 @@ function welcomeButton(label, icon, run, cls) {
   b.onclick = () => Promise.resolve().then(run).catch(e => toast(e.message))
   return b
 }
-function welcomeRecent(n) { // newest first across own and shared documents
-  const seen = new Set(), all = []
-  for (const x of [...lastOwn, ...lastShared]) if (!seen.has(x.id)) { seen.add(x.id); all.push(x) }
-  return all.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || ''))).slice(0, n)
-}
-function welcomeRow(icon, title, sub, when, open) { // one line like a sidebar row: icon, title, muted place, time, arrow on hover
+function welcomeRow(icon, title, sub, when, open) { // one line: icon, title, muted place, time, arrow on hover
   const row = el('button', 'wRow'); row.type = 'button'
   const ic = el('span', 'wIco'); ic.innerHTML = icon
   const main = el('span', 'wRowMain'); main.append(el('span', 'wRowTitle', title))
@@ -60,26 +58,111 @@ function welcomeInboxCard() { // up to three unread notifications, each opens it
     inboxText(it), inboxSub(it), ago(it.created_at), () => goInbox(it)))
   return welcomeCard('wInboxH', t('docs.wForYou'), rows, all)
 }
-function welcomeKeys(e) { // arrows walk the rows like a list
+function welcomeKeys(e) { // arrows walk the table rows like a list
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
-  const rows = [...$('welcome').querySelectorAll('.wRow, .wDocTile')], i = rows.indexOf(document.activeElement)
+  const rows = [...$('welcome').querySelectorAll('.wRow, .wProj')], i = rows.indexOf(document.activeElement)
   if (i < 0) return
   e.preventDefault()
   rows[Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))].focus()
 }
-function welcomeDocTile(x) { // a recent document as a small card
-  const p = x.project_id && projects.find(q => q.id === x.project_id)
-  const b = el('button', 'wDocTile'); b.type = 'button'
-  const ic = el('span', 'wIco'); ic.innerHTML = welcomeIcon(wIco('doc'), 14)
-  const place = x.owner && x.owner !== user ? t('docs.wSharedBy', { owner: x.owner }) : [p && p.title !== x.title ? p.title : '', x.folder || ''].filter(Boolean).join(' / ')
-  b.append(ic, el('span', 'wRowTitle', x.title), el('span', 'wRowSub', place || '\u00a0'),
-    el('span', 'wRowWhen', x.updated_at ? ago(x.updated_at) : ''))
-  b.onclick = () => openDoc(x.id)
-  return b
+function homeState() {
+  if (!window.__homeState) window.__homeState = { q: '', sort: 'modified', dir: -1 }
+  return window.__homeState
+}
+function homeRows() {
+  const s = homeState(), q = s.q.trim().toLowerCase()
+  const rows = projects.map(p => ({ p, at: navProjectTime(p), n: navEntries(p).length, owner: p.role === 'owner' ? '' : p.owner || '' }))
+    .filter(r => !q || r.p.title.toLowerCase().includes(q) || r.owner.toLowerCase().includes(q))
+  const by = {
+    name: (a, b) => navCmp(a.p.title, b.p.title),
+    owner: (a, b) => navCmp(a.owner || user, b.owner || user) || navCmp(a.p.title, b.p.title),
+    modified: (a, b) => a.at.localeCompare(b.at) || navCmp(b.p.title, a.p.title),
+    files: (a, b) => a.n - b.n || navCmp(b.p.title, a.p.title),
+  }[s.sort]
+  return rows.sort((a, b) => by(a, b) * s.dir)
+}
+function homeTable() {
+  const s = homeState()
+  const card = el('section', 'wCard wProjects'); card.setAttribute('aria-labelledby', 'wProjH')
+  const head = el('div', 'wCardHeadRow')
+  const h = el('h2', 'wCardHead', t('nav.homeProjects')); h.id = 'wProjH'
+  const find = el('input', 'wFind'); find.type = 'search'; find.placeholder = t('nav.homeSearchPh'); find.setAttribute('aria-label', t('nav.homeSearchPh'))
+  find.value = s.q
+  head.append(h, find)
+  const table = el('div', 'wTable'); table.setAttribute('role', 'table'); table.setAttribute('aria-labelledby', 'wProjH')
+  const cols = [['name', 'nav.colName'], ['owner', 'nav.colOwner'], ['files', 'nav.colFiles'], ['modified', 'nav.colModified']]
+  const hr = el('div', 'wTr wTh'); hr.setAttribute('role', 'row')
+  for (const [key, label] of cols) {
+    const th = el('button', 'wTc wc-' + key); th.type = 'button'; th.setAttribute('role', 'columnheader')
+    const on = s.sort === key
+    th.setAttribute('aria-sort', on ? (s.dir > 0 ? 'ascending' : 'descending') : 'none')
+    th.title = t('nav.sortBy', { col: t(label) })
+    const ic = el('span', 'wSortIco'); ic.innerHTML = welcomeIcon(wIco(on ? (s.dir > 0 ? 'up' : 'down') : 'sort'), 12)
+    th.append(el('span', null, t(label)), ic)
+    th.onclick = () => { if (s.sort === key) s.dir = -s.dir; else { s.sort = key; s.dir = key === 'name' || key === 'owner' ? 1 : -1 } paintWelcome(); $('welcome').querySelector('.wc-' + key)?.focus() }
+    hr.append(th)
+  }
+  const body = el('div', 'wTbody'); body.setAttribute('role', 'rowgroup')
+  const paintBody = () => {
+    body.replaceChildren()
+    const rows = homeRows()
+    for (const r of rows) {
+      const tr = el('button', 'wTr wProj'); tr.type = 'button'; tr.setAttribute('role', 'row')
+      tr.dataset.projectId = r.p.id
+      const name = el('span', 'wTc wc-name'); name.setAttribute('role', 'cell')
+      const ic = el('span', 'wIco'); ic.innerHTML = treeIcon('project')
+      name.append(ic, el('span', 'wRowTitle', r.p.title))
+      const owner = el('span', 'wTc wc-owner', r.owner || t('nav.you')); owner.setAttribute('role', 'cell')
+      const files = el('span', 'wTc wc-files', String(r.n)); files.setAttribute('role', 'cell')
+      const when = el('span', 'wTc wc-modified', r.at ? ago(r.at) : ''); when.setAttribute('role', 'cell')
+      tr.append(name, owner, files, when)
+      tr.onclick = () => openProject(r.p.id).catch(e => toast(e.message))
+      body.append(tr)
+    }
+    if (!rows.length) body.append(el('p', 'wEmpty', t(projects.length ? 'nav.homeNone' : 'nav.homeEmpty')))
+  }
+  find.oninput = () => { s.q = find.value; paintBody() }
+  find.onkeydown = e => { if (e.key === 'ArrowDown') { const first = body.querySelector('.wProj'); if (first) { e.preventDefault(); first.focus() } } }
+  paintBody()
+  table.append(hr, body)
+  card.append(head, table)
+  return card
+}
+function projectLanding(p) { // no main document: say so, list the .typ files that can become one
+  const inner = el('div', 'wInner')
+  const head = el('div', 'wHead')
+  head.append(el('h1', 'wTitle', p.title), el('p', 'wSub', t('nav.noMainLead')))
+  inner.append(head)
+  const typ = navEntries(p).filter(e => /\.typ$/i.test(e.path)).sort((a, b) => navCmp(a.path, b.path))
+  const rows = typ.map(e => {
+    const line = el('div', 'wLine')
+    line.append(welcomeRow(treeIcon('typ'), navBase(e.path), navDir(e.path), '', () => openEntry(p, e)))
+    if (projectEditable(p)) {
+      const set = el('button', 'wBtn wSmall', t('nav.setMain')); set.type = 'button'
+      set.onclick = () => setMainDoc(p, e.path).catch(err => toast(err.message))
+      line.append(set)
+    }
+    return line
+  })
+  inner.append(welcomeCard('wMainH', t('nav.noMainTitle'), rows.length ? rows : [el('p', 'wEmpty', t('nav.noTypFiles'))]))
+  return inner
+}
+async function setMainDoc(p, path) {
+  const r = await api('PUT', `/api/projects/${p.id}/main`, { path })
+  const fresh = await refreshProject(p.id)
+  const e = fresh && (navDocEntry(fresh, r.main_doc) || navEntry(fresh, r.main_path || path))
+  if (e) await openEntry(fresh, e)
 }
 function paintWelcome() {
   const box = $('welcome')
   if (!box || !welcomeOn()) return
+  const held = document.activeElement && box.contains(document.activeElement) && document.activeElement.classList.contains('wFind')
+  const landing = navState().landing && currentProject()
+  if (landing && landing.id === navState().landing) {
+    box.onkeydown = welcomeKeys
+    box.replaceChildren(projectLanding(landing))
+    return
+  }
   const inner = el('div', 'wInner')
   const head = el('div', 'wHead')
   const titleRow = el('div', 'wTitleRow'); titleRow.append(el('h1', 'wTitle', t('docs.wTitle')))
@@ -92,12 +175,8 @@ function paintWelcome() {
   inner.append(head, acts)
   const inbox = welcomeInboxCard()
   if (inbox) inner.append(inbox)
-  const docs = welcomeRecent(6)
-  const sec = el('section', 'wSection'); sec.setAttribute('aria-labelledby', 'wRecentH')
-  const h = el('h2', 'wCardHead wSecHead', t('docs.wRecent')); h.id = 'wRecentH'
-  const grid = el('div', 'wDocGrid'); docs.forEach(x => grid.append(welcomeDocTile(x)))
-  sec.append(h, docs.length ? grid : el('p', 'wEmpty', t('docs.wEmpty')))
-  inner.append(sec)
+  inner.append(homeTable())
   box.onkeydown = welcomeKeys
   box.replaceChildren(inner)
+  if (held) { const f = box.querySelector('.wFind'); f.focus(); f.setSelectionRange(f.value.length, f.value.length) }
 }

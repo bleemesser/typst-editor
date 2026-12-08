@@ -759,7 +759,7 @@ function syncFileToolbar(ext) {
     const formatting = group.querySelector('[data-fmt]')
     group.classList.toggle('type-hidden', !!formatting && !typst)
   }
-  for (const id of ['cNew', 'insertMore', 'imgBtn', 'mediaBtn', 'tplBtn', 'symBtn', 'colWrap', 'citeLibrary']) $(id)?.classList.toggle('type-hidden', !typst)
+  for (const id of ['cNew', 'insertMore', 'imgBtn', 'tplBtn', 'symBtn', 'colWrap', 'citeLibrary']) $(id)?.classList.toggle('type-hidden', !typst)
   $('histBtn').classList.toggle('type-hidden', !docId || !!tplName)
   if (docId && !openedTrashed) $('histBtn').style.display = ''
   updateFileView()

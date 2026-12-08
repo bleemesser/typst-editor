@@ -1,0 +1,51 @@
+/* ==========================================================================
+   File actions: menus at a point, image picker, conflict and reference dialogs
+   ========================================================================== */
+.menuPoint { position: fixed; width: 1px; height: 1px; pointer-events: none; }
+
+#preview > .pvNoMain { max-width: 360px; margin: 14vh auto 0; padding: 0 20px; text-align: center; color: var(--sub); font-size: 13.5px; line-height: 1.55; }
+#preview > .pvNoMain b { display: block; margin-bottom: 6px; color: var(--text); font-size: 15px; font-weight: 650; }
+#preview > .pvNoMain p { margin: 0; }
+#preview > .pvNoMain button { margin-top: 16px; min-height: 32px; padding: 6px 14px; border: 0; border-radius: var(--r-sm); background: var(--ink); color: var(--on-ink); font-weight: 600; }
+
+.mBody.refWarn .mChange, .mBody.upConflict + .mChange { grid-template-columns: minmax(90px, 42%) 1fr; }
+.mBody .refMore { display: block; color: var(--faint); font-size: 12px; }
+.mBody .upAll { margin-top: 4px; padding: 6px 0; border-radius: var(--r-sm); font-size: 12.5px; color: var(--sub); }
+.mBody .upAll:hover { background: none; color: var(--text); }
+.mBody.projSettings select { width: 100%; min-height: 34px; margin-top: 2px; padding: 6px 10px; font-size: 13px; color: var(--text); background: var(--field); border: 1px solid var(--line); border-radius: var(--r-sm); }
+
+.imgPickOv {
+  position: fixed; inset: 0; z-index: var(--z-modal); display: flex; align-items: center; justify-content: center; padding: 16px;
+  background: rgba(10, 12, 16, .32); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+}
+.imgPicker { display: flex; flex-direction: column; width: min(640px, 96vw); max-height: min(560px, 90vh); background: var(--card); border-radius: var(--r-xl); box-shadow: var(--sh-modal); overflow: hidden; }
+.imgPicker .ipHead { display: flex; align-items: center; gap: 14px; padding: 18px 20px 12px; }
+.imgPicker .ipHead b { flex: none; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
+.imgPicker .ipSearch { flex: 1; min-width: 0; min-height: 32px; padding: 5px 10px; font-size: 13px; border-radius: var(--r-md); }
+.imgPicker .ipGrid { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); align-content: start; gap: 10px; padding: 4px 20px 16px; overflow: auto; }
+.imgPicker .ipTile { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-width: 0; padding: 6px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); box-shadow: none; text-align: left; color: var(--text); cursor: pointer; }
+.imgPicker .ipTile:hover { background: var(--hover); }
+.imgPicker .ipTile:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.imgPicker .ipThumb { display: flex; align-items: center; justify-content: center; height: 92px; margin-bottom: 4px; border-radius: var(--r-sm); background: repeating-conic-gradient(var(--hover) 0 25%, transparent 0 50%) 0 0 / 14px 14px; overflow: hidden; }
+.imgPicker .ipThumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.imgPicker .ipThumb.broken { background: var(--hover); }
+.imgPicker .ipName, .imgPicker .ipDir { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.imgPicker .ipDir { color: var(--faint); font-size: 11.5px; }
+.imgPicker .ipEmpty { grid-column: 1 / -1; padding: 40px 0; text-align: center; color: var(--faint); font-size: 13px; }
+.imgPicker .ipFoot { display: flex; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
+.imgPicker .ipFoot .tsp { flex: 1; }
+.imgPicker .ipFoot button { min-height: 32px; padding: 6px 14px; font-size: 13px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); color: var(--text); box-shadow: none; }
+.imgPicker .ipFoot button:hover { background: var(--hover); }
+
+body #exportPop { width: 290px; }
+#exportPop .expChoice { position: relative; margin-top: 3px; }
+#exportPop .expChoiceBtn { display: flex; align-items: center; justify-content: flex-start; width: 100%; min-height: 30px; padding: 4px 26px 4px 8px; font-size: 12.5px; text-align: left; color: var(--text); background: var(--field); border: 1px solid var(--line); border-radius: var(--r-xs); box-shadow: none; position: relative; }
+#exportPop .expChoiceBtn::after { content: ""; position: absolute; right: 10px; top: 50%; width: 6px; height: 6px; margin-top: -5px; border: solid var(--sub); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+#exportPop .expList { position: fixed; z-index: var(--z-menu); overflow: auto; padding: 4px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--sh-pop); }
+#exportPop .expList:focus { outline: none; }
+#exportPop .expGroup + .expGroup, #exportPop .expList > .expOpt + .expGroup { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
+#exportPop .expGroupHead { padding: 4px 8px 2px; font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--faint); }
+#exportPop .expOpt { padding: 6px 8px; border-radius: var(--r-xs); font-size: 12.5px; color: var(--text); cursor: pointer; }
+#exportPop .expOpt:hover, #exportPop .expOpt.on { background: var(--hover); }
+#exportPop .expOpt[aria-selected="true"] { font-weight: 600; }
+#exportPop .expHint { margin-top: 5px; font-size: 11px; line-height: 1.35; color: var(--faint); }

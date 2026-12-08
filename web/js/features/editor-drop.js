@@ -101,13 +101,14 @@ $('editWrap').addEventListener('drop', async e => {
   const single = e.dataTransfer.files.length === 1 && editorDropOpen()
   if (single) cm.dispatch({ selection: { anchor: (spot || editorDropAt(e, true)).at } })
   let last = ''
+  const p = projects.find(x => x.id === docProject), state = { all: '' }, staged = window.changeSession || window.suggestionDraft
   for (const f of e.dataTransfer.files) {
     try {
       if (TEXT_UP.test(f.name)) { last = await upText(f) || last; continue }
-      const name = await upFile(f)
+      const name = IMAGE_EXT.test(f.name) && p && !staged ? await uploadOne(p, joinFolder(assetFolder(), uploadName(f.name)), f, state, 0) : await upFile(f) // images land in the asset folder
       if (name && single && IMAGE_EXT.test(name)) { const at = cm.state.selection.main.from; insImage(name); editorDropGlow(at, cm.state.selection.main.head) }
     } catch (err) { toast(err.message) }
   }
   if (last) switchTab(last) // text drop: show file at once
-  queueRender()
+  filesDirty = true; await loadProjectFiles(true); queueRender()
 }, true)

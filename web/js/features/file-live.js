@@ -14,7 +14,7 @@ function closeFileLive() {
 }
 function dropFileLive(f) { f.prov.destroy(); f.ydoc.destroy() }
 function stashFileLive(f) { if (f?.dirty) lsSet(fileStashKey(f.doc, f.path), JSON.stringify({ t: Date.now(), c: f.ytext.toString() })) } // typed while the room was down: the room dies with the tab, the copy waits for the restore offer
-function fileCommentsOk() { const p = typeof projects !== 'undefined' && projects.find(x => x.id === docProject); return !!p && p.role !== 'guest' } // module comments are for project members
+function fileCommentsOk() { const p = typeof projects !== 'undefined' && projects.find(x => x.id === docProject); return !!docId && !!p && p.role !== 'guest' } // module comments are for project members
 function enterFileComments() { // the module's comments take over the editor; the document's wait in mainThreads
   if (mainThreads === null) mainThreads = threads
   threads = []; lastC = ''
@@ -36,7 +36,7 @@ function withMainThreads(fn) { // run fn on the document's comments while a modu
 function openFileLive(path) { // resolves with the synced room, null when it is not reachable; the switch that asked commits it as fileLive or drops it
   const yd = new Y.Doc(), yt = yd.getText('typst')
   const pp = new WebsocketProvider(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`, fileRoomName(docProject, path), yd, {})
-  const f = { path, project: docProject, doc: docId, ydoc: yd, ytext: yt, prov: pp, shadow: '', synced: false }
+  const f = { path, project: docProject, doc: tabHost(), ydoc: yd, ytext: yt, prov: pp, shadow: '', synced: false }
   yt.observe((e, tx) => { if (tx.origin !== 'local') fileRemote(f, e) })
   pp.awareness.on('change', () => { if (fileLive === f) renderPeers() })
   return new Promise(resolve => {
@@ -48,9 +48,12 @@ function openFileLive(path) { // resolves with the synced room, null when it is 
     const timer = setTimeout(() => done(false), FILE_LIVE_WAIT)
     pp.on('synced', s => {
       if (s === true && !f.synced) { f.synced = true; f.shadow = yt.toString(); done(true) }
-      else if (s === true && f.dirty) { f.dirty = false; if (liveTab(f.path) && docId === f.doc) $('save').textContent = t('docs.saved') } // back online: the offline edits went out with the resync
+      else if (s === true && f.dirty) { f.dirty = false; if (liveTab(f.path) && tabHost() === f.doc) $('save').textContent = t('docs.saved') } // back online: the offline edits went out with the resync
     })
-    pp.on('connection-close', e => { if (!f.synced && e?.code === 4403) done(false) })
+    pp.on('connection-close', e => {
+      if (!f.synced && e?.code === 4403) done(false)
+      if (e?.code === 4410 && fileLive === f) fileRoomPromoted(f).catch(err => toast(err.message))
+    })
   })
 }
 function fileLocal(changes, oldLen) { // own typing in the live tab -> its room
@@ -64,11 +67,33 @@ function fileRemote(f, ev) { // a co-author's typing -> the editor (only while t
   if (!f.synced || v === f.shadow) return
   const old = f.shadow
   f.shadow = v
-  if (fileLive !== f || activeFile !== f.path || docId !== f.doc || window.changeSession || window.suggestionDraft) return
+  if (fileLive !== f || activeFile !== f.path || tabHost() !== f.doc || window.changeSession || window.suggestionDraft) return
   editorTake(v, old, ev && ev.delta)
   if (mainThreads !== null && threads.length) { // relative positions in the room follow the peer's edit
     for (const th of threads) if (th.anchor_range) th.a = th.b = null
     reanchor(); refreshHl()
   }
   tabLive(); gutter(); paintOutline()
+}
+async function fileRoomPromoted(f) { // the module became a document (4410): open it as one, with this tab's typing
+  const p = await api('GET', `/api/projects/${f.project}`)
+  const doc = (p.entries || []).find(x => x.path === f.path && x.doc_id)
+  if (fileLive !== f || activeFile !== f.path) return
+  const mine = Y.encodeStateAsUpdate(f.ydoc)
+  closeFileLive()
+  if (!doc) return
+  await openDoc(doc.doc_id)
+  mergePromoted(doc.doc_id, mine)
+}
+function mergePromoted(id, mine) { // edits the server copy missed (unsent, or after its snapshot) go into the document room
+  const until = Date.now() + 2 * FILE_LIVE_WAIT
+  const iv = setInterval(() => {
+    if (docId !== id || !ydoc || Date.now() > until) return clearInterval(iv)
+    if (!synced) return
+    clearInterval(iv)
+    const have = Y.decodeStateVector(Y.encodeStateVector(ydoc))
+    const old = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(mine))
+    if (![...old].some(([c, n]) => n > 0 && have.has(c))) return // a document seeded without the module's history would get the text twice
+    Y.applyUpdate(ydoc, mine, 'promote')
+  }, 50)
 }
