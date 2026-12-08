@@ -85,7 +85,7 @@ def test_7_mobile_viewport_login_and_open_doc(browser, base_url):
         expect(mp.locator("#title")).to_have_text("Mobile doc")
         expect(mp.locator("#cm .cm-content")).to_be_visible()
         mp.click("#navToggle")  # creating a document closes the mobile drawer
-        mp.click("#who")
+        mp.click("#railAv")
         settings = mp.locator("#setPop")
         expect(settings).to_be_visible()
         bounds = settings.bounding_box()

@@ -82,10 +82,10 @@ def test_login_does_not_reload_when_module_fails(page):
 def test_8_settings_sliders_keep_dialog_open(page):
     register(page, "e2e_gina")
     page.wait_for_function("window.__booted === true")  # app ready (no document is open at the start)
-    page.click("#who")
+    page.click("#railAv")
     pop = page.locator("#setPop")
     if not pop.is_visible():  # async openDoc hidePops() won the race: toggle back open (hidden -> click opens)
-        page.click("#who")
+        page.click("#railAv")
     expect(pop).to_be_visible()
     pop.locator('.setNavItem[data-category="editor"]').click()  # sliders live in the Editor view now
     ranges = pop.locator("input.settingRangeInput")

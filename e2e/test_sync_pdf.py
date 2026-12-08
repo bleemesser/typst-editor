@@ -10,7 +10,7 @@ test_6: a manual preview scroll moves the editor view, never the cursor.
 test_7: the outline strips Typst labels such as `<second>`.
 test_8: an outline click glides editor and preview to the same section.
 """
-from helpers import create_doc, put_source, register
+from helpers import create_doc, put_source, register, show_panel
 from playwright.sync_api import expect
 
 PREVIEW_TIMEOUT = 60_000
@@ -189,6 +189,7 @@ def test_8_outline_click_moves_editor_and_preview_together(page):
     page.click("#cm .cm-content")
     page.keyboard.press("ControlOrMeta+Home")
     page.wait_for_function("() => document.getElementById('preview').scrollTop < 40", timeout=LINK_TIMEOUT)
+    show_panel(page, "ol")
     page.locator("#ol .doc").nth(1).click()
     page.wait_for_function("() => /^Ln 9:/.test(document.getElementById('pos').textContent)", timeout=LINK_TIMEOUT)
     page.wait_for_function(PAGE_TWO_IN_VIEW, timeout=LINK_TIMEOUT)

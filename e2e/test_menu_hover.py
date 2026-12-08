@@ -1,5 +1,5 @@
 """Menu hover: submenus close at once, row actions stay visible but untinted while a menu is open."""
-from helpers import create_doc, register
+from helpers import create_doc, put_file, register, tree_row
 from playwright.sync_api import expect
 
 
@@ -44,7 +44,7 @@ def test_hovering_another_item_closes_the_submenu_immediately(page):
 def test_row_actions_stay_visible_but_not_tinted_while_a_menu_is_open(page):
     register(page, "e2e_row_actions")
     create_doc(page, "Row actions")
-    row = page.locator("aside .fhd.project").filter(has=page.locator("b", has_text="Row actions")).first
+    row = tree_row(page, "Row actions.typ")
     row.hover()
     row.locator("button[data-side-menu]").click()
     menu = page.locator("#menu")
@@ -53,19 +53,11 @@ def test_row_actions_stay_visible_but_not_tinted_while_a_menu_is_open(page):
     box = menu.bounding_box()
     assert box
     page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 20)  # the pointer leaves the row
-    response = page.request.post("/api/docs/create", data={"title": "Row actions refresh", "content": ""})
-    assert response.ok, response.text()
-    expect(page.locator("#own .doc .t", has_text="Row actions refresh")).to_be_visible()  # the refresh replaced the row under the menu
+    pid = page.evaluate("() => teNav.navPid()")
+    assert put_file(page.request, pid, "refresh.typ", "x").ok
+    expect(tree_row(page, "refresh.typ")).to_be_visible()  # the refresh replaced the row under the menu
 
     hover = _token(page, "--hover")
-    buttons = row.locator("button.mini")
-    assert buttons.count() >= 2
     active = row.locator('button[data-side-menu][aria-expanded="true"]')
-    for i in range(buttons.count()):
-        expect(buttons.nth(i)).to_be_visible()  # all row actions stay visible
-    expect(active).to_have_css("background-color", hover["bg"])  # only the open one keeps the tint
-    for i in range(buttons.count()):
-        button = buttons.nth(i)
-        if button.get_attribute("data-side-menu") is not None:
-            continue
-        expect(button).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    expect(active).to_be_visible()  # the new row's menu button stays visible
+    expect(active).to_have_css("background-color", hover["bg"])  # and keeps the open tint

@@ -58,10 +58,20 @@ def _server_tail(n: int = 100) -> str:
         return f"<server log unreadable: {e}>"
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+# uvicorn --fd treats the socket as AF_UNIX, so the server adopts the TCP socket itself
+_SERVE = (
+    "import socket, sys, uvicorn\n"
+    "sock = socket.socket(fileno=int(sys.argv[1]))\n"
+    "uvicorn.Server(uvicorn.Config('backend.main:app')).run(sockets=[sock])\n"
+)
+
+
+def _listen_socket() -> socket.socket:
+    """Bind and listen on a free loopback port, so parallel workers cannot race for it."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(128)
+    return s
 
 
 @pytest.fixture(scope="session")
@@ -70,13 +80,14 @@ def base_url(tmp_path_factory):
     from backend.config import _RATE_KEYS
 
     data = tmp_path_factory.mktemp("e2e-data")
-    port = _free_port()
+    sock = _listen_socket()
+    port = int(sock.getsockname()[1])
     env = {**os.environ, "DATA_DIR": str(data), "REGISTRATION": "open", "PYTHONUNBUFFERED": "1",
            # All smoke tests share one egress IP, hence one per-IP rate-limit bucket
            # (production clients have distinct IPs). Raise every rate bucket
            # so the suite can't 429 itself; app limits stay untouched.
            "RATE_REGISTER_PER_HOUR": "1000",
-           **{f"RATE_{k}_PER_MIN": "1000" for k in _RATE_KEYS}}
+           **{f"RATE_{k}_PER_MIN": "10000" for k in _RATE_KEYS}}
     _SERVER_LOG_PATH = data / "server.log"
     # NOTE: never stdout=PIPE here without a reader: once the pipe buffer
     # (64KB on GH runners) fills, uvicorn blocks on its next access-log
@@ -84,9 +95,10 @@ def base_url(tmp_path_factory):
     # never blocks and keeps the log for the failure tail below.
     logf = open(_SERVER_LOG_PATH, "wb")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port)],
-        cwd=ROOT, env=env, stdout=logf, stderr=subprocess.STDOUT,
+        [sys.executable, "-c", _SERVE, str(sock.fileno())],
+        cwd=ROOT, env=env, stdout=logf, stderr=subprocess.STDOUT, pass_fds=[sock.fileno()],
     )
+    sock.close()  # the server holds its own copy of the bound socket
     url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + 30
     while True:

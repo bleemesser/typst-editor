@@ -9,7 +9,7 @@ pv2 (stale switch): a render queued for the doc must not replace the template
 pv3 (long doc): 30 pages render virtualized; a re-render keeps the deep scroll
     anchor; cursor follow reaches the first/last page through the text index.
 """
-from helpers import create_doc, doc_project, open_private_copy, put_file, register, type_source
+from helpers import create_doc, doc_project, open_entry, open_private_copy, put_file, register, type_source
 from playwright.sync_api import expect
 
 PREVIEW_TIMEOUT = 60_000
@@ -35,7 +35,7 @@ def test_pv1_include_tab_same_length_edit_recompiles(page):
         timeout=PREVIEW_TIMEOUT
     )
     expect(page.locator("#eBadge")).to_be_hidden()
-    page.locator("aside .doc.sub .t", has_text="chapter.typ").click()
+    open_entry(page, "chapter.typ")
     expect(page.locator("#cm .cm-content")).to_contain_text("Body alpha")
     # same byte length, new content: '#' breaks the chapter, length is unchanged
     chap_v2 = "#ody alpha one\n"
@@ -68,7 +68,7 @@ def test_pv2_pending_render_does_not_replace_template_view(page):
     expect(page.locator("#preview")).to_contain_text(
         "Edit this file here; preview it in a document that uses it."
     )
-    page.locator("#own .doc", has_text="OV stale doc").first.click()
+    open_entry(page, "OV stale doc")
     expect(page.locator("#title")).to_have_text("OV stale doc")
     expect(page.locator("#preview .pvPage[data-done] canvas").first).to_be_visible(
         timeout=PREVIEW_TIMEOUT

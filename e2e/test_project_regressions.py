@@ -6,11 +6,7 @@ from playwright.sync_api import expect
 def test_file_server_name_and_rename_preview(page):
     register(page, 'project_module_ui')
     create_doc(page, 'Workspace')
-    head = page.locator('aside .project-group').filter(has_text='Workspace').locator('.fhd.project')
-    head.hover()
-    head.locator('button.mini').first.click()
-    page.locator('#menu button').filter(has_text='New module').click()
-    page.locator('#submenu button').filter(has_text='.typ').first.click()
+    page.click('#tbNewFile')
     inp = page.locator('aside input.renameInput')
     expect(inp).to_be_visible()
     inp.fill('Änderungen')

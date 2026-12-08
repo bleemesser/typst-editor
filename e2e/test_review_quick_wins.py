@@ -1,7 +1,7 @@
 """Small client fixes from the product review: search hint, mention list, share error, compare label, tab name."""
 from playwright.sync_api import expect
 
-from e2e.helpers import put_source, register
+from e2e.helpers import open_entry, put_source, register, show_panel
 
 
 def _open_doc(page, name, content="= Intro\n\nSome needletexte here.\n"):
@@ -10,7 +10,7 @@ def _open_doc(page, name, content="= Intro\n\nSome needletexte here.\n"):
     doc = next(d for d in page.request.get("/api/docs").json()["own"] if d["id"] == created["id"])
     page.reload()
     page.wait_for_function("window.__booted === true")
-    page.locator("aside .doc.sub", has_text="Alpha doc").first.click()
+    open_entry(page, "Alpha doc")
     expect(page.locator("#title")).to_have_text("Alpha doc")
     expect(page.locator("#wsTxt")).to_contain_text("Live")
     return doc["id"], doc["project_id"]
@@ -18,6 +18,7 @@ def _open_doc(page, name, content="= Intro\n\nSome needletexte here.\n"):
 
 def test_empty_search_offers_content_search(page):
     _open_doc(page, "qw_search")
+    show_panel(page, "search")
     page.click("#qFilter")  # content search is on by default: turn it off first
     page.locator('#searchFilters [data-sf="content"]').click()
     page.keyboard.press("Escape")
@@ -26,7 +27,7 @@ def test_empty_search_offers_content_search(page):
     hint = page.locator("#searchInContent")
     expect(hint).to_be_visible()
     hint.click()
-    expect(page.locator("#own .doc", has_text="Alpha doc")).to_be_visible()
+    expect(page.locator("#searchRes .sres", has_text="Alpha doc")).to_be_visible()
     page.fill("#q", "nothing-anywhere")
     expect(page.locator("#searchEmpty")).to_be_visible()
     expect(hint).to_be_hidden()  # content search already on: nothing left to offer
@@ -38,7 +39,7 @@ def test_mention_list_is_not_clipped_and_keyboard_picks(page):
     assert page.request.post(f"/api/projects/{pid}/members", data={"username": "qw_bob", "role": "reviewer"}).ok
     page.reload()
     page.wait_for_function("window.__booted === true")
-    page.locator("aside .doc.sub", has_text="Alpha doc").first.click()
+    open_entry(page, "Alpha doc")
     expect(page.locator("#wsTxt")).to_contain_text("Live")
     page.click("#cm .cm-content")
     page.click("#cNew")
@@ -92,7 +93,7 @@ def test_deleting_a_comment_closes_its_card_instead_of_jumping_to_a_neighbour(pa
         assert page.request.post(f"/api/docs/{did}/comments", data={"anchor": 3, "quote": quote, "anchor_quote": quote, "text": f"note {quote}"}).ok
     page.reload()
     page.wait_for_function("window.__booted === true")
-    page.locator("aside .doc.sub", has_text="Alpha doc").first.click()
+    open_entry(page, "Alpha doc")
     expect(page.locator("#wsTxt")).to_contain_text("Live")
     page.locator("[data-comment-id]", has_text="second").click()
     card = page.locator("#pop")

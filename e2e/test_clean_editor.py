@@ -5,7 +5,7 @@ import re
 import pytest
 from playwright.sync_api import expect
 
-from e2e.helpers import create_doc, file_paths, file_text, put_file, register
+from e2e.helpers import create_doc, file_paths, file_text, open_entry, put_file, register, tree_row
 
 
 @pytest.mark.parametrize('extension', ['csv', 'bib'])
@@ -32,13 +32,13 @@ def test_structured_proposal_actions_without_source_mode(page, extension, action
     assert response.ok, response.text()
     package = response.json()['id']
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Structured review').click()
+    open_entry(page, 'Structured review')
     expect(page.locator('#title')).to_have_text('Structured review')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     expect(page.locator('#suggestionToggle')).to_be_enabled()
     page.evaluate('entry => window.openTopPackage(entry)', {'project': project, 'id': package})
     page.wait_for_function('id => window.changeSession?.package?.id === id', arg=package)
-    page.locator('#own .doc .t').filter(has_text=name).click()
+    open_entry(page, name)
     expect(page.locator('#title')).to_have_text(name)
     expect(page.locator('#cmWrap')).not_to_be_visible()
     if extension == 'csv':
@@ -60,7 +60,7 @@ def test_structured_proposal_actions_without_source_mode(page, extension, action
     else:
         expect(page.locator('#pop .sugAdd')).to_have_count(0)
     expect(page.locator('#pop .qt, #pop .sugDel').filter(has_text='Old')).to_contain_text('Old')
-    page.locator('#pop .sugAccept' if action == 'accept' else '#pop .hd .acts button.danger').click()
+    page.locator('#pop .sugAccept' if action == 'accept' else '#pop .sugReject').click()
     expect(page.locator('#pop')).not_to_be_visible()
     if extension == 'bib' and change == 'replace':
         page.wait_for_function('window.changeSession && !window.changeSession.busy')
@@ -84,8 +84,8 @@ def test_bib_draft_marks_and_opens_changed_input_immediately(page):
     base = '@book{key, title={Old title}, author={Jane}, year={2026}}\n'
     assert put_file(page.request, project, 'sources.bib', base).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Live Bib').click()
-    page.locator('#own .doc .t').filter(has_text='sources.bib').click()
+    open_entry(page, 'Live Bib')
+    open_entry(page, 'sources.bib')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     page.locator('#suggestionToggle').click()
     expect(page.locator('#suggestionToggle')).to_have_attribute('aria-pressed', 'true')
@@ -121,8 +121,8 @@ def test_bib_form_adds_custom_field(page):
     base = '@book{key, title={Sample}, author={Doe, Jane}, year={2026}}\n'
     assert put_file(page.request, project, 'sources.bib', base).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Added field').click()
-    page.locator('#own .doc .t').filter(has_text='sources.bib').click()
+    open_entry(page, 'Added field')
+    open_entry(page, 'sources.bib')
     page.get_by_role('button', name='Add field', exact=True).click()
     page.fill('.bibInlineAdd input', 'isbn')
     page.keyboard.press('Enter')
@@ -142,8 +142,8 @@ def test_bib_form_pending_field_survives_entry_rename(page):
     base = '@book{first, title={Sample}}\n@misc{second, title={Other}}\n'
     assert put_file(page.request, project, 'sources.bib', base).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Pending rename').click()
-    page.locator('#own .doc .t').filter(has_text='sources.bib').click()
+    open_entry(page, 'Pending rename')
+    open_entry(page, 'sources.bib')
     page.get_by_role('button', name='Add field', exact=True).click()
     page.fill('.bibInlineAdd input', 'isbn')
     page.keyboard.press('Enter')
@@ -168,8 +168,8 @@ def test_bib_form_add_field_rejects_duplicate_invalid_and_cancel(page):
     base = '@book{key, title={Sample}, author={Doe, Jane}, year={2026}}\n'
     assert put_file(page.request, project, 'sources.bib', base).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Field checks').click()
-    page.locator('#own .doc .t').filter(has_text='sources.bib').click()
+    open_entry(page, 'Field checks')
+    open_entry(page, 'sources.bib')
     add = page.get_by_role('button', name='Add field', exact=True)
     add.click()
     inp = page.locator('.bibInlineAdd input')
@@ -200,8 +200,8 @@ def test_bib_form_add_field_accepts_ui_label_names(page):
     base = '@book{key, title={Sample}, author={Doe, Jane}, year={2026}}\n'
     assert put_file(page.request, project, 'sources.bib', base).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Field labels').click()
-    page.locator('#own .doc .t').filter(has_text='sources.bib').click()
+    open_entry(page, 'Field labels')
+    open_entry(page, 'sources.bib')
     for name, value in [('Type', 'article'), ('constructor', 'value')]:
         page.get_by_role('button', name='Add field', exact=True).click()
         page.fill('.bibInlineAdd input', name)
@@ -233,13 +233,13 @@ def test_csv_review_accepts_and_discards_only_clicked_cell(page):
     assert response.ok, response.text()
     package = response.json()['id']
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Cell review').click()
+    open_entry(page, 'Cell review')
     expect(page.locator('#title')).to_have_text('Cell review')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     expect(page.locator('#suggestionToggle')).to_be_enabled()
     page.evaluate('entry => window.openTopPackage(entry)', {'project': project, 'id': package})
     page.wait_for_function('id => window.changeSession?.package?.id === id', arg=package)
-    page.locator('#own .doc .t').filter(has_text='data.csv').click()
+    open_entry(page, 'data.csv')
     page.locator('.csvEditor input[aria-label="C2"]').click()
     expect(page.locator('#pop .proposalCells tr')).to_have_count(1)
     expect(page.locator('#pop .proposalCells th')).to_have_text('C2')
@@ -254,7 +254,7 @@ def test_csv_review_accepts_and_discards_only_clicked_cell(page):
     expect(page.locator('#pop .proposalCells tr')).to_have_count(1)
     expect(page.locator('#pop .proposalCells th')).to_have_text('D3')
     expect(page.locator('#pop .tx')).to_have_text('second')
-    page.locator('#pop .hd .acts button.danger').click()
+    page.locator('#pop .sugReject').click()
     page.wait_for_function("[...window.changeSession.files.values()].every(f => f.content === f.base)")
     expect(page.locator('.csv-proposed')).to_have_count(0)
 
@@ -275,12 +275,12 @@ def test_project_deletions_stage_undo_and_accept_without_live_delete(page, kind)
         image = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==')
         assert put_file(page.request, project, name, image).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Delete review').click()
+    open_entry(page, 'Delete review')
     expect(page.locator('#title')).to_have_text('Delete review')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     page.locator('#suggestionToggle').click()
     expect(page.locator('#suggestionToggle')).to_have_attribute('aria-pressed', 'true')
-    row = page.locator('#own .doc').filter(has=page.locator('.t', has_text=re.compile('^' + re.escape(name) + '$')))
+    row = tree_row(page, name if '.' in name else name + '.typ')
     row.hover()
     row.locator('button[title="Menu"]').click()
     page.locator('#menu button').filter(has_text='Move to trash').click()
@@ -345,13 +345,13 @@ def test_reviewer_can_stage_project_document_and_module_deletions_immediately(pa
         register(peer, 'delete_reviewer')
         assert page.request.post(f'/api/projects/{project}/members', data={'username': 'delete_reviewer', 'role': 'reviewer'}).ok
         peer.reload()
-        peer.locator('#shared .doc .t').filter(has_text='Shared delete').click()
+        open_entry(peer, 'Shared delete')
         expect(peer.locator('#title')).to_have_text('Shared delete')
         expect(peer.locator('#wsTxt')).to_have_text('Live')
         peer.locator('#suggestionToggle').click()
         expect(peer.locator('#suggestionToggle')).to_have_attribute('aria-pressed', 'true')
         for name in ('Target', 'layout.typ'):
-            row = peer.locator('#shared .doc').filter(has=peer.locator('.t', has_text=re.compile('^' + re.escape(name) + '$')))
+            row = tree_row(peer, name if '.' in name else name + '.typ')
             row.hover()
             row.locator('button[title="Menu"]').click()
             peer.locator('#menu button').filter(has_text='Move to trash').click()
@@ -411,10 +411,10 @@ def test_staged_delete_and_rename_can_be_discarded_per_file(page):
     source = 'Original resource text'
     assert put_file(page.request, project, 'notes.typ', source).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='File undo').click()
+    open_entry(page, 'File undo')
     expect(page.locator('#title')).to_have_text('File undo')
     expect(page.locator('#wsTxt')).to_have_text('Live')
-    page.locator('#own .doc .t').filter(has_text='notes.typ').click()
+    open_entry(page, 'notes.typ')
     expect(page.locator('#title')).to_have_text('notes.typ')
     page.locator('#suggestionToggle').click()
     expect(page.locator('#suggestionToggle')).to_have_attribute('aria-pressed', 'true')
@@ -482,7 +482,7 @@ def test_review_across_empty_document_and_resource_toggle_preserve_view(page):
     assert response.ok, response.text()
     package = response.json()['id']
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Empty').click()
+    open_entry(page, 'Empty')
     expect(page.locator('#title')).to_have_text('Empty')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     expect(page.locator('#suggestionToggle')).to_be_enabled()
@@ -493,7 +493,7 @@ def test_review_across_empty_document_and_resource_toggle_preserve_view(page):
     expect(page.locator('#cm .cm-content')).to_contain_text('position')
     page.locator('#sugDiscard').click()
     page.wait_for_function('!window.changeSession')
-    page.locator('#own .doc .t').filter(has_text='sources.bib').click()
+    open_entry(page, 'sources.bib')
     expect(page.locator('#title')).to_have_text('sources.bib')
     expect(page.locator('#tools')).to_be_visible()
     expect(page.locator('#fontBtn')).to_be_hidden()  # graphical bibliography: no editor font to set
@@ -514,7 +514,7 @@ def test_conflicting_source_keeps_draft_and_explains_problem(page):
     response = page.request.post('/api/docs/create', data={'title': 'Conflict draft', 'content': 'alpha beta gamma\n'})
     document = response.json()['id']
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Conflict draft').click()
+    open_entry(page, 'Conflict draft')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     page.locator('#suggestionToggle').click()
     expect(page.locator('#cm .cm-content')).to_have_attribute('contenteditable', 'true')
@@ -551,13 +551,13 @@ def test_own_repetitive_csv_proposal_can_be_viewed_and_withdrawn(page):
     assert response.ok, response.text()
     package = response.json()['id']
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='CSV review').click()
+    open_entry(page, 'CSV review')
     expect(page.locator('#title')).to_have_text('CSV review')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     expect(page.locator('#suggestionToggle')).to_be_enabled()
     page.evaluate('entry => window.openTopPackage(entry)', {'project': project, 'id': package})
     page.wait_for_function('id => window.changeSession?.package?.id === id', arg=package)
-    page.locator('#own .doc .t').filter(has_text='data.csv').click()
+    open_entry(page, 'data.csv')
     expect(page.locator('#title')).to_have_text('data.csv')
     assert page.evaluate("[...window.changeSession.files.values()].find(f => f.path === 'data.csv').content") == content
     expect(page.locator('.package-modified .t').filter(has_text='data.csv')).to_be_visible()
@@ -603,7 +603,7 @@ def test_document_only_guest_can_still_propose_text(page, browser, base_url):
         register(peer, 'proposal_guest')
         assert page.request.post(f'/api/docs/{document}/share', data={'username': 'proposal_guest', 'role': 'reviewer'}).ok
         peer.reload()
-        peer.locator('#shared .doc .t').filter(has_text='Shared proposal').click()
+        open_entry(peer, 'Shared proposal')
         expect(peer.locator('#cm .cm-content')).to_have_text('Original shared')
         expect(peer.locator('#wsTxt')).to_have_text('Live')
         peer.locator('#suggestionToggle').click()
@@ -628,7 +628,7 @@ def test_hover_preview_never_stacks_with_an_open_comment_card(page):
     document = response.json()['id']
     page.reload()
     page.wait_for_function("window.__booted === true")
-    page.locator('#own .doc .t').filter(has_text='Hover cards').click()
+    open_entry(page, 'Hover cards')
     expect(page.locator('#cm .cm-content')).to_contain_text('Hover card line')
     posted = page.request.post(f'/api/docs/{document}/comments', data={'anchor': 1, 'text': 'Hover card note', 'quote': 'Hover card line'})
     assert posted.ok, posted.text()
@@ -636,18 +636,18 @@ def test_hover_preview_never_stacks_with_an_open_comment_card(page):
     expect(mark).to_have_count(1)
     page.hover('.cm-hl[data-comment-id]')
     expect(page.locator('.cm-tooltip-hover:visible')).to_have_count(1)  # no card open: the hover preview shows
-    mark.click(position={'x': 5, 'y': 14})
+    mark.click(position={'x': 5, 'y': 7})
     expect(page.locator('#pop')).to_be_visible()
     expect(page.locator('.cm-tooltip-hover:visible')).to_have_count(0)  # the open card suppresses the floating preview
     expect(page.locator('#cmWrap')).to_have_class(re.compile('cardOpen'))
     page.mouse.move(10, 10)
-    mark.hover(position={'x': 5, 'y': 14})
+    mark.hover(position={'x': 5, 'y': 7})
     page.wait_for_timeout(700)  # longer than the hover delay: a preview would be visible by now
     expect(page.locator('.cm-tooltip-hover:visible')).to_have_count(0)
     expect(page.locator('#pop')).to_be_visible()  # hovering the mark does not close the card
     page.locator('#preview').click(position={'x': 10, 'y': 400})  # outside click closes the card
     expect(page.locator('#pop')).not_to_be_visible()
-    mark.hover(position={'x': 5, 'y': 14})
+    mark.hover(position={'x': 5, 'y': 7})
     expect(page.locator('.cm-tooltip-hover:visible')).to_have_count(1)  # class cleared: the preview is back
 
 
@@ -679,9 +679,7 @@ def test_large_binary_draft_survives_reload(page):
       return rows.map(row => ({ package: row.package, files: row.files.map(file => file.path) }))
     }""")
     assert any('large.png' in row['files'] for row in restored), restored
-    page.locator('#own .doc .t').filter(has_text='Large proposal').click()
-    expect(page.locator('#title')).to_have_text('Large proposal')
-    page.locator('#suggestionToggle').click()
+    expect(page.locator('#title')).to_have_text('Large proposal')  # the reload reopens the document and offers its draft
     expect(page.locator('#modal')).to_be_visible()
     page.click('#mYes')
     expect(page.locator('.package-file .t').filter(has_text='large.png')).to_be_visible()

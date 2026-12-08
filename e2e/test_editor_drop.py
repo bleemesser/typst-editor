@@ -3,7 +3,7 @@ import re
 
 from playwright.sync_api import expect
 
-from e2e.helpers import file_paths, put_file, register
+from e2e.helpers import file_paths, open_entry, put_file, register
 
 
 def _project(page):
@@ -14,7 +14,7 @@ def _project(page):
         assert put_file(api, pid, name, data).ok
     page.reload()
     page.wait_for_function("window.__booted === true")
-    page.locator("aside .doc.sub", has_text="Main").first.click()
+    open_entry(page, "Main")
     expect(page.locator("#cm .cm-content")).to_contain_text("Second line")
     return pid
 

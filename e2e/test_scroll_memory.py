@@ -1,14 +1,12 @@
 """Per-document scroll memory: editor + preview spots survive doc switches and reloads."""
-from helpers import create_doc, login, register, type_source
+from helpers import create_doc, login, open_entry, register, show_panel, type_source
 from playwright.sync_api import expect
 
 PREVIEW_TIMEOUT = 60_000
 
 
 def _open_doc(page, title):
-    row = page.locator('#own .doc').filter(has_text=title).locator('.t')
-    expect(row).to_be_visible(timeout=15_000)
-    row.click()
+    open_entry(page, title)
     expect(page.locator('#title')).to_have_text(title)
 
 
@@ -130,9 +128,10 @@ def test_search_hit_wins_over_scroll_restore(page):
     restored = page.locator('#cm .cm-scroller').evaluate('el => el.scrollTop')
     assert abs(restored - saved) < 80, f'saved spot not restored: {saved} -> {restored}'
 
+    show_panel(page, 'search')
     page.fill('#q', 'Section 30')  # content search is on by default
     expect(page.locator('#qCount')).not_to_have_text('', timeout=15_000)  # results painted
-    hit = page.locator('#own .doc').filter(has_text='Search vs scroll').first
+    hit = page.locator('#searchRes .sres').filter(has_text='Search vs scroll').first
     expect(hit).to_be_visible()
     hit.click()
     expect(page.locator('#title')).to_have_text('Search vs scroll')

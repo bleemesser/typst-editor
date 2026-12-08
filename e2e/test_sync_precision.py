@@ -3,7 +3,7 @@ import re
 import struct
 import zlib
 
-from helpers import create_doc, put_file, put_source, register
+from helpers import create_doc, open_entry, put_file, put_source, register
 from playwright.sync_api import expect
 
 PREVIEW_TIMEOUT = 60_000
@@ -129,19 +129,27 @@ def _setup(page, slug, title, source, pages=PAGES, headings=2, resources=True, e
         assert put_file(page.request, doc['project_id'], extra_typ, b'= Extra\n').ok
     page.reload()
     page.wait_for_function('window.__booted === true')
-    page.locator('aside .doc.sub', has_text=title).first.click()
+    open_entry(page, title)
     put_source(page, source)
     _ready(page, pages, headings)
     return doc
 
 
 def _click(page, page_no, fx, fy):
-    page.evaluate("""([n, fy]) => {
-      const pv = document.getElementById('preview'), s = pv.querySelector('.pvPage[data-page="' + n + '"]')
-      const sr = s.getBoundingClientRect(), pr = pv.getBoundingClientRect()
-      pv.scrollTop += sr.top - pr.top + sr.height * fy - pv.clientHeight / 2
-    }""", [page_no, fy])
-    page.wait_for_timeout(400)
+    # scroll with the wheel like a reader: a script scroll would not cancel a cursor follow still pending in the preview
+    pv = page.locator('#preview').bounding_box()
+    assert pv
+    page.mouse.move(pv['x'] + pv['width'] / 2, pv['y'] + pv['height'] / 2)
+    for _ in range(3):  # the wheel moves in whole steps: correct the rest
+        delta = page.evaluate("""([n, fy]) => {
+          const pv = document.getElementById('preview'), s = pv.querySelector('.pvPage[data-page="' + n + '"]')
+          const sr = s.getBoundingClientRect(), pr = pv.getBoundingClientRect()
+          return sr.top - pr.top + sr.height * fy - pv.clientHeight / 2
+        }""", [page_no, fy])
+        if abs(delta) < 40:
+            break
+        page.mouse.wheel(0, delta)
+        page.wait_for_timeout(400)
     canvas = page.locator(f'#preview .pvPage[data-page="{page_no}"] canvas')
     box = canvas.bounding_box()
     assert box, f'page {page_no} has no box'
@@ -220,7 +228,7 @@ def test_a_textless_page_scrolls_the_editor_to_its_line(page):
     source = filler + '\n\n#pagebreak()\n\n#image("dot.png", width: 200pt)\n\n#pagebreak()\n\nLast tail line.\n'
     page.reload()
     page.wait_for_function('window.__booted === true')
-    page.locator('aside .doc.sub', has_text='Textless page doc').first.click()
+    open_entry(page, 'Textless page doc')
     put_source(page, source)
     expect(page.locator('#preview .pvPage[data-done] canvas').first).to_be_visible(timeout=PREVIEW_TIMEOUT)
     page.wait_for_timeout(1500)

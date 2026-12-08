@@ -3,7 +3,7 @@ import base64
 
 from playwright.sync_api import expect
 
-from e2e.helpers import create_doc, doc_project, put_file, register
+from e2e.helpers import create_doc, doc_project, open_entry, put_file, register
 
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lY8AAAAASUVORK5CYII=')
 
@@ -42,7 +42,7 @@ def test_font_button_shows_only_in_source_views(page):
     assert put_file(page.request, project, 'picture.png', PNG).ok
 
     def open_file(name):
-        page.locator('#own .doc .t').filter(has_text=name).click()
+        open_entry(page, name)
         expect(page.locator('#title')).to_have_text(name)
 
     open_file('sources.bib')

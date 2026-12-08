@@ -1,5 +1,5 @@
-"""Conversion in the sidebar menu: a document becomes a .typ file and a .typ file a document; nothing else converts."""
-from helpers import file_paths, put_file, register
+"""Preview on its own / Stop previewing on its own: a .typ file becomes a document and back; nothing else converts."""
+from helpers import docs_in, file_paths, put_file, register
 from playwright.sync_api import expect
 
 
@@ -19,21 +19,19 @@ def test_only_typ_files_offer_the_document_conversion(page, base_url):
     page.reload()
     page.wait_for_function("window.__booted === true")
     _menu(page, "file::", "data.csv")
-    expect(page.locator("#menu")).not_to_contain_text("Convert")
+    expect(page.locator("#menu")).not_to_contain_text("Preview on its own")
     page.keyboard.press("Escape")
     folder = page.locator("aside .fhd.folder", has_text="Chapters").locator("b")
     if folder.get_attribute("aria-expanded") == "false":
         folder.click()
     _menu(page, "file::", "part.typ")
     menu = page.locator("#menu")
-    expect(menu.locator("button", has_text="Convert to document")).to_have_count(1)
+    expect(menu.locator("button", has_text="Preview on its own")).to_have_count(1)
     expect(menu).not_to_contain_text("module")
-    menu.locator("button", has_text="Convert to document").click()
-    expect(page.locator("#mCard")).to_contain_text("Main")  # Main still includes it: documents cannot be included
-    page.click("#mYes")
+    menu.locator("button", has_text="Preview on its own").click()  # documents can be included: Main keeps working, no dialog
     expect(page.locator("#title")).to_have_text("part")
     assert "Chapters/part.typ" not in file_paths(api, pid)
-    docs = api.get(f"{base_url}/api/projects/{pid}").json()["documents"]
+    docs = docs_in(api.get(f"{base_url}/api/projects/{pid}").json())
     assert {(d["title"], d["folder"]) for d in docs} == {("Main", ""), ("part", "Chapters")}
 
 
@@ -47,11 +45,11 @@ def test_a_document_converts_to_a_typ_file_in_its_folder(page, base_url):
     page.wait_for_function("window.__booted === true")
     _menu(page, "document:", "Style")
     menu = page.locator("#menu")
-    expect(menu.locator("button", has_text="Convert to .typ file")).to_have_count(1)
+    expect(menu.locator("button", has_text="Stop previewing on its own")).to_have_count(1)
     expect(menu).not_to_contain_text("module")
-    menu.locator("button", has_text="Convert to .typ file").click()
+    menu.locator("button", has_text="Stop previewing on its own").click()
     expect(page.locator('[data-package-key="file::Style.typ"]')).to_be_visible()
     assert "Style.typ" in file_paths(api, pid)
-    assert [d["title"] for d in api.get(f"{base_url}/api/projects/{pid}").json()["documents"]] == ["Main"]
+    assert [d["title"] for d in docs_in(api.get(f"{base_url}/api/projects/{pid}").json())] == ["Main"]
     _menu(page, "file::", "Style.typ")
-    expect(page.locator("#menu button", has_text="Convert to document")).to_have_count(1)
+    expect(page.locator("#menu button", has_text="Preview on its own")).to_have_count(1)

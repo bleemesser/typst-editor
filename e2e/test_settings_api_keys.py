@@ -5,7 +5,7 @@ from playwright.sync_api import expect
 
 def _open_api_settings(page):
     register(page, "e2e_key_role")
-    page.click("#who")
+    page.click("#railAv")
     pop = page.locator("#setPop")
     expect(pop).to_be_visible()
     pop.locator('.setNavItem[data-category="api"]').click()
@@ -35,16 +35,14 @@ def test_api_key_role_switch_in_place(page, base_url):
     assert resp.value.ok
     expect(role).to_have_value("editor")
     assert page.locator("#keySecret").count() == 0  # no reissue: no new secret overlay
-    # the original secret is still valid and now carries the stored role
-    keys = page.context.request.get(f"{base_url}/api/keys",
-                                   headers={"Authorization": f"Bearer {secret}"})
+    keys = page.context.request.get(f"{base_url}/api/keys")  # keys are managed by the web session only
     assert keys.ok
     assert next(k for k in keys.json()["keys"] if k["name"] == "e2e-role")["role"] == "editor"
 
 
 def test_git_email_saves_with_its_button(page, base_url):
     register(page, "e2e_git_mail")
-    page.click("#who")
+    page.click("#railAv")
     pop = page.locator("#setPop")
     pop.locator('.setNavItem[data-category="integrations"]').click()
     email, save = pop.locator("#gitEmail"), pop.locator(".gitForm > button")

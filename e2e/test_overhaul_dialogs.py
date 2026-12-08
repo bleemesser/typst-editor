@@ -1,7 +1,7 @@
 """Late UI responses stay attached to the document that requested them."""
 from playwright.sync_api import expect
 
-from e2e.helpers import doc_project, put_file, register
+from e2e.helpers import doc_project, open_entry, put_file, register, tree_row
 
 
 def _docs(page, username):
@@ -14,12 +14,12 @@ def _docs(page, username):
         ids.append(response.json()["id"])
     page.reload()
     page.wait_for_function("window.__booted === true")
-    expect(page.locator("#own .doc").filter(has_text="Audit first")).to_be_visible()
+    page.wait_for_function("() => teNav.currentProject() !== null")  # the project list has arrived
     return ids
 
 
 def _open(page, title):
-    page.locator("#own .doc .t").filter(has_text=title).click()
+    open_entry(page, title)
     expect(page.locator("#title")).to_have_text(title)
     expect(page.locator("#cm .cm-content")).to_contain_text("Original" if title.endswith("first") else "Untouched")
 
@@ -61,13 +61,13 @@ def test_formatter_does_not_replace_a_document_opened_during_load(page):
 
 
 def test_keyboard_on_nested_document_action_runs_that_action(page):
-    _, other = _docs(page, "audit_keyboard")
+    first, _ = _docs(page, "audit_keyboard")
     _open(page, "Audit first")
     before = len(page.request.get("/api/docs").json()["own"])
-    row = page.locator("#own .doc").filter(has_text="Audit first")
+    row = tree_row(page, "Audit first.typ")
     row.get_by_role("button", name="Menu", exact=True).press("Enter")
-    assert page.request.post(f'/api/docs/{other}/rename', data={'title': 'Sidebar refreshed'}).ok
-    expect(page.locator('#own .doc .t').filter(has_text='Sidebar refreshed')).to_be_visible()
+    assert put_file(page.request, doc_project(page.request, first), 'refreshed.typ', '= New\n').ok
+    expect(tree_row(page, 'refreshed.typ')).to_be_visible()
     page.locator('#menu button').filter(has_text='Rename').press('Enter')
     inp = page.locator('#own input.renameInput')
     expect(inp).to_be_visible()
@@ -85,7 +85,7 @@ def test_history_diff_compares_main_when_attachment_tab_is_open(page):
     project = page.request.get(f'/api/docs/{first}').json()['project_id']
     assert page.request.post(f'/api/projects/{project}/snapshots', data={}).ok
     _open(page, "Audit first")
-    page.locator("aside .doc.sub .t").filter(has_text="other.typ").click()
+    open_entry(page, "other.typ")
     expect(page.locator("#tabs button.tab").filter(has_text="other.typ")).to_be_visible()
     expect(page.locator("#cm .cm-content")).to_contain_text("Completely different attachment")
     expect(page.locator("#histBtn")).to_be_visible()

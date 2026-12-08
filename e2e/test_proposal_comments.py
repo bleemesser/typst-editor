@@ -1,7 +1,7 @@
 """Proposal mode keeps discussions at changes and can decide live suggestions."""
 from playwright.sync_api import expect
 
-from e2e.helpers import create_doc, put_source, register
+from e2e.helpers import create_doc, open_entry, put_source, register
 
 
 def _wait_for_content(page, did, content):
@@ -23,7 +23,7 @@ def test_proposal_comments_stay_at_changes_and_live_suggestions_can_be_decided(p
     assert page.request.post(url, data={'anchor': 1, 'quote': 'old', 'anchor_quote': 'old', 'text': 'Live note'}).ok
     assert page.request.post(f'/api/docs/{did}/suggestions/batch', data={'changes': [{'old_string': 'second line', 'new_string': 'second row'}]}).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Proposal comments').click()
+    open_entry(page, 'Proposal comments')
     expect(page.locator('#wsTxt')).to_have_text('Live')
     expect(page.locator('[data-comment-id]')).to_have_text('old')
     page.locator('#suggestionToggle').click()
@@ -65,7 +65,7 @@ def test_a_proposal_can_only_resolve_a_comment(page):
     _wait_for_content(page, did, 'one old text')
     assert page.request.post(f'/api/docs/{did}/comments', data={'anchor': 1, 'quote': 'old', 'anchor_quote': 'old', 'text': 'Live note'}).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Proposal resolve').click()
+    open_entry(page, 'Proposal resolve')
     expect(page.locator('[data-comment-id]')).to_have_text('old')
     page.locator('#suggestionToggle').click()
     expect(page.locator('#sugSend')).to_be_hidden()
@@ -89,7 +89,7 @@ def test_a_reply_alone_is_sent_as_a_discussion_and_closed_as_done(page):
     _wait_for_content(page, did, 'one old text')
     assert page.request.post(f'/api/docs/{did}/comments', data={'anchor': 1, 'quote': 'old', 'anchor_quote': 'old', 'text': 'Live note'}).ok
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Proposal talk').click()
+    open_entry(page, 'Proposal talk')
     expect(page.locator('[data-comment-id]')).to_have_text('old')
     page.locator('#suggestionToggle').click()
     expect(page.locator('#sugSend')).to_be_hidden()
@@ -119,7 +119,7 @@ def test_a_card_stays_put_while_its_thread_changes_in_a_proposal(page):
     _wait_for_content(page, did, 'first line\nsecond line with text')
     note = page.request.post(f'/api/docs/{did}/comments', data={'anchor': 2, 'quote': 'text', 'anchor_quote': 'text', 'text': 'Note'}).json()['id']
     page.reload()
-    page.locator('#own .doc .t').filter(has_text='Card stays').click()
+    open_entry(page, 'Card stays')
     page.locator('#suggestionToggle').click()
     page.locator(f'[data-comment-id="{note}"]').click()
     card = page.locator('#pop')

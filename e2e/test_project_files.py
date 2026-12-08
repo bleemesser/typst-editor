@@ -6,7 +6,7 @@ import zlib
 
 from playwright.sync_api import expect
 
-from e2e.helpers import file_paths, put_file, put_source, register
+from e2e.helpers import docs_in, file_paths, files_in, put_file, put_source, register
 
 
 def _png() -> bytes:
@@ -116,16 +116,16 @@ def test_zip_import_ticks_suggested_documents_and_allows_any_choice(page):
     page.click("#mYes")
     expect(page.locator("#title")).not_to_have_text("Welcome")
     project = _project_named(page, "Thesis")
-    assert sorted((d["folder"], d["title"]) for d in project["documents"]) == [("", "main"), ("", "notes"), ("chap", "a")]
-    assert sorted(f["path"] for f in project["files"]) == ["img.png"]
+    assert sorted((d["folder"], d["title"]) for d in docs_in(project)) == [("", "main"), ("", "notes"), ("chap", "a")]
+    assert sorted(f["path"] for f in files_in(project)) == ["img.png"]
 
     _import(page, "Assets.zip", source)
     for i in range(3):
         checks.nth(i).uncheck()
     page.click("#mYes")
-    expect(page.locator("aside .project-group").filter(has_text="Assets")).to_have_count(1)
+    expect(page.locator("aside .project-group").filter(has_text="Assets")).to_have_count(1)  # the import reveals the new project
     project = _project_named(page, "Assets")
-    assert project["documents"] == []
+    assert docs_in(project) == []
     assert sorted(file_paths(page.request, project["id"])) == ["chap/a.typ", "img.png", "main.typ", "notes.typ"]
 
 
@@ -138,4 +138,4 @@ def test_a_zip_with_one_typ_file_still_asks_and_keeps_the_file_name(page):
     page.click("#mYes")
     expect(page.locator("#title")).to_have_text("letter")
     project = _project_named(page, "Letter")
-    assert [d["title"] for d in project["documents"]] == ["letter"]
+    assert [d["title"] for d in docs_in(project)] == ["letter"]

@@ -5,9 +5,7 @@ text attachment (.bib, .typ, .csv, .json, ...), a template or a binary
 attachment opens, when an empty document is opened, or when the last
 document is closed.
 """
-import re
-
-from helpers import create_doc, doc_project, open_private_copy, put_file, register, type_source
+from helpers import create_doc, doc_project, open_entry, open_private_copy, put_file, register, tree_row, type_source
 from playwright.sync_api import expect
 
 
@@ -24,7 +22,7 @@ def test_word_count_follows_tab_and_document_switches(page):
 
     response = put_file(page.request, doc_project(page.request, doc_id), 'sources.bib', '@book{key, title={Some bibliography words here}, year={2026}}')
     assert response.ok, response.text()
-    page.locator('aside .doc.sub .t').filter(has_text='sources.bib').click()
+    open_entry(page, 'sources.bib')
     bib = page.locator('#tabs button.tab').filter(has_text='sources.bib')
     expect(bib).to_be_visible()
     expect(page.locator('#pos')).to_contain_text('6 words')  # active .bib text, not main.typ
@@ -32,25 +30,25 @@ def test_word_count_follows_tab_and_document_switches(page):
 
     response = put_file(page.request, doc_project(page.request, doc_id), 'chapter.typ', 'alpha beta gamma')
     assert response.ok, response.text()
-    page.locator('aside .doc.sub .t').filter(has_text='chapter.typ').click()
+    open_entry(page, 'chapter.typ')
     expect(page.locator('#tabs button.tab').filter(has_text='chapter.typ')).to_be_visible()
     expect(page.locator('#pos')).to_contain_text('3 words')
 
     response = put_file(page.request, doc_project(page.request, doc_id), 'data.csv', 'alpha,beta,gamma\none,two,three\n')
     assert response.ok, response.text()
-    page.locator('aside .doc.sub .t').filter(has_text='data.csv').click()
+    open_entry(page, 'data.csv')
     expect(page.locator('#tabs button.tab').filter(has_text='data.csv')).to_be_visible()
     expect(page.locator('#pos')).to_contain_text('2 words')  # table editor counts its source text
 
     response = put_file(page.request, doc_project(page.request, doc_id), 'config.json', '{"words": "one two three"}')
     assert response.ok, response.text()
-    page.locator('aside .doc.sub .t').filter(has_text='config.json').click()
+    open_entry(page, 'config.json')
     expect(page.locator('#tabs button.tab').filter(has_text='config.json')).to_be_visible()
     expect(page.locator('#pos')).to_contain_text('4 words')
 
     response = put_file(page.request, doc_project(page.request, doc_id), 'pixel.png', b'\x89PNG\r\n\x1a\n')
     assert response.ok, response.text()
-    page.locator('aside .doc.sub .t').filter(has_text='pixel.png').click()
+    open_entry(page, 'pixel.png')
     expect(page.locator('#tabs button.tab').filter(has_text='pixel.png')).to_be_visible()
     expect(page.locator('#pos')).not_to_contain_text('words')  # binary placeholder has no word count
 
@@ -59,7 +57,7 @@ def test_word_count_follows_tab_and_document_switches(page):
 
     open_private_copy(page, 'Word count template.typ')
     expect(page.locator('#pos')).to_contain_text('5 words')  # template text is a normal buffer too
-    page.locator('#own .doc .t').filter(has_text=re.compile(r'^Word count doc$')).click()
+    open_entry(page, 'Word count doc')
     expect(page.locator('#title')).to_have_text('Word count doc')
     expect(page.locator('#pos')).to_contain_text('5 words')
 
@@ -68,11 +66,11 @@ def test_word_count_follows_tab_and_document_switches(page):
     type_source(page, 'alpha beta gamma delta')
     expect(page.locator('#pos')).to_contain_text('4 words')
 
-    page.locator('#own .doc .t').filter(has_text=re.compile(r'^Word count doc$')).click()
+    open_entry(page, 'Word count doc')
     expect(page.locator('#title')).to_have_text('Word count doc')
     expect(page.locator('#pos')).to_contain_text('5 words')
 
-    row = page.locator('#own .doc').filter(has_text=re.compile(r'^Word count doc$'))  # no doc open: welcome must drop the last count
+    row = tree_row(page, 'Word count doc.typ')  # no doc open: welcome must drop the last count
     row.hover()
     row.locator('button.mini[data-side-menu]').click()
     page.get_by_role('menuitem', name='Move to trash').click()

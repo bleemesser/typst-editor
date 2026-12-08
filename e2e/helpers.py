@@ -53,12 +53,10 @@ def create_doc(page: Page, title: str = "New document") -> None:
 
 
 def wait_doc_sync(page: Page, timeout: int = 15_000) -> None:
-    """Wait for the first live sync before replacing a document's source.
+    """Wait for the first live sync before typing into a document.
 
-    The editor opens empty and fills from the WebSocket. Replacing the text in
-    that window makes Yjs merge two full texts (an insert at position 0 vs. the
-    server state), which showed up as corrupted source on a loaded runner
-    ("#pgebreak()"). Offline tests skip the wait: nothing will arrive there.
+    The editor stays read-only until the server text arrives over the
+    WebSocket. Offline tests skip the wait: nothing will arrive there.
     """
     if page.evaluate("() => navigator.onLine === false"):
         return
@@ -80,11 +78,8 @@ def type_source(page: Page, text: str) -> None:
 def put_source(page: Page, text: str) -> None:
     """Replace the whole source in one edit once the live connection stands.
 
-    Typing hundreds of characters one by one races the first server sync of a
-    freshly opened document on a busy runner: a remote update can land between
-    two keystrokes and one of them vanishes ("=Omega", "#pgebreak()"). The
-    fixtures of the sync tests are measured against the exact source, so they
-    insert it atomically.
+    The fixtures of the sync tests are measured against the exact source, so
+    they insert it in one edit and not key by key.
     """
     wait_doc_sync(page)
     page.click("#cm .cm-content")
@@ -96,12 +91,40 @@ def open_private_copy(page: Page, name: str) -> None:
     source = page.locator('#cm .cm-content').inner_text()
     response = page.request.post('/api/templates', data={'name': name, 'content': source})
     assert response.ok, response.text()
+    show_panel(page, "tpl")
     row = page.locator('#tpls .doc').filter(has_text=name)
     expect(row).to_have_count(1)
-    if not row.is_visible():
-        page.locator('#tplH').press('Enter')
     row.locator('.t').click()
     expect(page.locator('#title')).to_have_text(name)
+
+
+def show_panel(page: Page, name: str) -> None:
+    """Open a sidebar panel (files, ol, search, tpl, shared, trash) through its rail tab."""
+    tab = page.locator(f'.railTabs [data-rail="{name}"]')
+    shown = tab.get_attribute("aria-selected") == "true" and not page.evaluate("document.body.classList.contains('noside')")
+    if not shown:
+        tab.click()
+    expect(page.locator(f'#nav > .pane[data-pane="{name}"]')).to_be_visible()
+
+
+def tree_row(page: Page, path: str):
+    """Return the Files panel row of a project path (file or folder)."""
+    show_panel(page, "files")
+    return page.locator(f'#own .trow[data-path="{path}"]')
+
+
+def open_entry(page: Page, name: str) -> None:
+    """Open a file or document by name through quick open (any project). A name without an extension is a document."""
+    import re
+    base = name.split("/")[-1]
+    if "." not in base:
+        base += ".typ"
+    page.wait_for_function("() => window.teNav && window.teNav.currentProject() !== null")  # the project list has arrived
+    page.keyboard.press("ControlOrMeta+p")
+    box = page.locator("#quickOpen")
+    box.locator("input").fill(base)
+    box.locator(".qoRow").filter(has=page.locator(".qoName", has_text=re.compile("^" + re.escape(base) + "$"))).first.click()
+    expect(box).to_have_count(0)
 
 
 def put_file(request, project: str, path: str, data, version: str = ""):
@@ -122,3 +145,15 @@ def file_text(request, project: str, path: str) -> str:
 
 def doc_project(request, doc_id: str) -> str:
     return request.get(f"/api/docs/{doc_id}").json()["project_id"]
+
+
+def docs_in(payload) -> list[dict]:
+    """List the documents of a project payload as {id, title, folder}."""
+    import posixpath
+    return [{"id": e["doc_id"], "title": posixpath.basename(e["path"])[:-4], "folder": posixpath.dirname(e["path"])}
+            for e in payload["entries"] if e.get("doc_id")]
+
+
+def files_in(payload) -> list[dict]:
+    """List the plain files of a project payload."""
+    return [e for e in payload["entries"] if not e.get("doc_id")]

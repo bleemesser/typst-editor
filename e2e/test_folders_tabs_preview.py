@@ -1,7 +1,7 @@
 """Project folders in the sidebar, the open-tabs bar and the document preview beside file tabs."""
 from playwright.sync_api import expect
 
-from e2e.helpers import file_paths, put_file, register
+from e2e.helpers import file_paths, open_entry, put_file, register, tree_row
 
 
 def _project(page):
@@ -27,10 +27,10 @@ def test_sidebar_tree_and_tabs_only_list_opened_files(page):
     expect(folder.filter(has_text="lib")).to_have_count(1)
     expect(folder.filter(has_text="inner")).to_have_count(1)  # empty folder, 2nd level
     expect(page.locator("aside .doc.sub", has_text="style.typ")).to_have_count(1)
-    page.locator("aside .doc.sub", has_text="Main").first.click()
+    open_entry(page, "Main")
     expect(page.locator("#title")).to_have_text("Main")
     expect(page.locator("#tabs button.tab")).to_have_count(1)  # nothing else was opened
-    page.locator("aside .doc.sub", has_text="style.typ").click()
+    open_entry(page, "style.typ")
     expect(page.locator("#tabs button.tab")).to_have_count(2)
     expect(page.locator("#tabs button.tab", has_text="other.typ")).to_have_count(0)
     # the document preview stays visible next to the file
@@ -48,12 +48,12 @@ def test_sidebar_tree_and_tabs_only_list_opened_files(page):
 
 def test_open_tabs_survive_reload_and_module_edit_updates_preview(page):
     did, pid = _setup(page, "tabs_reload")
-    page.locator("aside .doc.sub", has_text="Main").first.click()
-    page.locator("aside .doc.sub", has_text="style.typ").click()
+    open_entry(page, "Main")
+    open_entry(page, "style.typ")
     expect(page.locator("#tabs button.tab")).to_have_count(2)
     page.reload()
     page.wait_for_function("window.__booted === true")
-    page.locator("aside .doc.sub", has_text="Main").first.click()
+    open_entry(page, "Main")
     expect(page.locator("#tabs button.tab")).to_have_count(2)
     page.locator("#tabs button.tab", has_text="style.typ").click()
     expect(page.locator("#pvFor")).to_be_visible()
@@ -70,19 +70,16 @@ def test_create_folder_module_in_folder_and_rename_folder_through_the_ui(page):
     did, pid = _project(page)
     page.reload()
     page.wait_for_function("window.__booted === true")
-    head = page.locator("aside .project-group").filter(has_text="Main").first.locator(".fhd.project")
-    head.hover()
-    head.locator("button.mini").first.click()
-    page.locator("#menu button").filter(has_text="New folder").click()
+    open_entry(page, "Main")
+    page.click("#tbNewFolder")
     page.locator("aside input.renameInput").fill("chapters")
     page.keyboard.press("Enter")
-    folder = page.locator("aside .fhd.folder", has_text="chapters")
+    folder = tree_row(page, "chapters")
     expect(folder).to_have_count(1)
-    # new file inside the folder
+    # new file inside the folder, from the folder's row menu
     folder.hover()
-    folder.locator("button.mini").first.click()
-    page.locator("#menu button").filter(has_text="New module").click()
-    page.locator("#submenu button").filter(has_text=".typ").first.click()
+    folder.locator(".rowMore").click()
+    page.locator("#menu button").filter(has_text="New file").click()
     page.locator("aside input.renameInput").fill("intro")
     page.keyboard.press("Enter")
     expect(page.locator("#tabs button.tab", has_text="intro.typ")).to_have_count(1)
@@ -90,12 +87,11 @@ def test_create_folder_module_in_folder_and_rename_folder_through_the_ui(page):
     expect(page.locator("#pvFor")).to_have_text("Preview: Main.typ")
     # rename the folder: the open tab follows
     folder.hover()
-    folder.locator("button.mini").nth(1).click() if folder.locator("button.mini").count() > 1 else None
-    if page.locator("#menu:not([hidden])").count():
-        page.locator("#menu button, #menu [role=menuitem]", has_text="Rename").click()
+    folder.locator(".rowMore").click()
+    page.locator("#menu button").filter(has_text="Rename").click()
     page.locator("aside input.renameInput").fill("parts")
     page.keyboard.press("Enter")  # no reference into the folder changes: renamed at once
-    expect(page.locator("aside .fhd.folder", has_text="parts")).to_have_count(1)
+    expect(tree_row(page, "parts")).to_have_count(1)
     assert file_paths(page.request, pid) == ["parts/intro.typ"]
     expect(page.locator("#tabs button.tab", has_text="intro.typ")).to_have_count(1)
     expect(page.locator("#tabs button.tab[aria-selected=true]", has_text="intro.typ")).to_have_count(1)
@@ -110,7 +106,9 @@ def test_drag_entries_into_a_folder_and_back_to_the_project_root(page):
     # drag & drop is a plain move: no reference dialog to confirm
     expect(page.locator("aside .doc.sub[title='lib/other.typ']")).to_have_count(1)
     assert names() == ["lib/other.typ", "lib/style.typ"]
-    page.locator("aside .doc.sub[title='lib/other.typ']").drag_to(page.locator("aside .project-group").filter(has_text="Main").first.locator(".fhd.project"))
+    group = page.locator("#own .project-group")
+    box = group.bounding_box()
+    page.locator("aside .doc.sub[title='lib/other.typ']").drag_to(group, target_position={"x": box["width"] / 2, "y": box["height"] - 8})  # empty space under the tree = project root
     expect(page.locator("aside .doc.sub[title='other.typ']")).to_have_count(1)
     assert names() == ["lib/style.typ", "other.typ"]
 
@@ -139,13 +137,13 @@ def test_last_tab_closes_to_the_plain_welcome_screen(page):
     page.reload()
     page.wait_for_function("window.__booted === true")
     if page.locator("#tabs button.tab").count() == 0:
-        page.locator("aside .doc.sub", has_text="Only").first.click()
+        open_entry(page, "Only")
     expect(page.locator("#tabs button.tab")).to_have_count(1)
     page.locator("#tabs button.tab").last.click(button="right")
     page.locator("#menu button").filter(has_text="Close tab").click()
     expect(page.locator("#welcome")).to_be_visible()
     expect(page.locator("#mid")).to_be_hidden()  # no empty editor and preview behind the start page
-    expect(page.locator("#welcome .wDocTile")).to_have_count(2)  # Only + Tutorial as contents lines
-    page.locator("#welcome .wDocTile", has_text="Only").click()
+    expect(page.locator("#welcome .wProj")).to_have_count(2)  # Only + Tutorial in the projects table
+    page.locator("#welcome .wProj", has_text="Only").click()
     expect(page.locator("#title")).to_have_text("Only")
     expect(page.locator("#welcome")).to_be_hidden()

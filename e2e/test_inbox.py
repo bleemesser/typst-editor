@@ -69,9 +69,8 @@ def test_watch_level_from_the_bell_on_the_project_row(page):
     pid = page.request.get("/api/docs").json()["own"][0]["project_id"]
     page.reload()
     page.wait_for_function("window.__booted === true")
-    head = page.locator("aside .fhd.project", has_text="Doc")
-    head.hover()
-    head.get_by_role("button", name="Notifications: Comments & suggestions").click()
+    page.click("#projMenu")
+    page.locator("#menu button", has_text="Notifications").click()
     box = page.locator("#watchBox")
     expect(box.locator(".wItem[aria-checked=true]")).to_contain_text("Comments & suggestions")
     page.wait_for_timeout(800)
@@ -98,16 +97,14 @@ def test_watch_level_from_the_bell_on_the_project_row(page):
         page.wait_for_timeout(100)
     assert level == "all"
 
-    page.locator("main > header .hl").click(position={"x": 4, "y": 4})  # clicking outside still closes it
+    page.locator("main").click(position={"x": 600, "y": 600})  # clicking outside still closes it
     expect(box).to_have_count(0)
 
     page.reload()
     page.wait_for_function("window.__booted === true")
-    head = page.locator("aside .fhd.project", has_text="Doc")
-    bell = head.get_by_role("button", name="Notifications: Everything")
-    expect(bell).to_be_hidden()  # hover-only, even with a non-default level
-    head.hover()
-    expect(bell).to_be_visible()
+    page.click("#projMenu")
+    page.locator("#menu button", has_text="Notifications").click()
+    expect(page.locator("#watchBox .wItem[aria-checked=true]")).to_contain_text("Everything")  # the level is saved
 
 
 def test_inbox_bell_is_visible_without_the_event_stream(page):

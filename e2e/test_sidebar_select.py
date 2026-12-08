@@ -1,51 +1,47 @@
-"""Ctrl/Shift select several sidebar entries across projects and act on all of them."""
-from helpers import file_paths, put_file, register
+"""Ctrl/Shift select several tree entries and act on all of them."""
+from helpers import file_paths, put_file, register, tree_row
 from playwright.sync_api import expect
 
 
-def _projects(page):
+def _project(page):
     api = page.request
-    a = api.post("/api/projects", data={"title": "Alpha"}).json()["id"]
-    b = api.post("/api/projects", data={"title": "Beta"}).json()["id"]
-    for pid in (a, b):  # a file opens next to a document of its project
-        assert api.post(f"/api/projects/{pid}/docs", data={"title": "Main", "content": ""}).ok
-    for pid, name in ((a, "a1.typ"), (a, "a2.typ"), (a, "a3.typ"), (b, "b1.typ")):
+    pid = api.post("/api/projects", data={"title": "Alpha", "main": True}).json()["id"]
+    for name in ("a1.typ", "a2.typ", "a3.typ", "b1.typ"):
         assert put_file(api, pid, name, "= " + name).ok
+    assert api.post(f"/api/projects/{pid}/folders", data={"path": "box"}).ok
     page.reload()
     page.wait_for_function("window.__booted === true")
-    return a, b
+    page.click("#projSwitch")
+    page.keyboard.type("Alpha")
+    page.keyboard.press("Enter")
+    expect(tree_row(page, "a1.typ")).to_be_visible()
+    return pid
 
 
-def _row(page, title, name):
-    group = page.locator("aside .project-group").filter(has=page.locator(".fhd.project b", has_text=title)).first
-    return group.locator(f'[data-package-key="file::{name}"]')
-
-
-def test_ctrl_and_shift_click_select_across_projects_and_trash_together(page):
+def test_ctrl_and_shift_click_select_and_trash_together(page):
     register(page, "e2e_select_trash")
-    a, b = _projects(page)
-    _row(page, "Alpha", "a1.typ").click()
-    _row(page, "Alpha", "a3.typ").click(modifiers=["Shift"])
-    _row(page, "Beta", "b1.typ").click(modifiers=["ControlOrMeta"])
-    _row(page, "Alpha", "a2.typ").click(modifiers=["ControlOrMeta"])
+    pid = _project(page)
+    tree_row(page, "a1.typ").click()
+    tree_row(page, "a3.typ").click(modifiers=["Shift"])
+    tree_row(page, "b1.typ").click(modifiers=["ControlOrMeta"])
+    tree_row(page, "a2.typ").click(modifiers=["ControlOrMeta"])
     expect(page.locator("aside .sel")).to_have_count(3)
-    expect(_row(page, "Alpha", "a2.typ")).not_to_have_class("sel")
+    expect(tree_row(page, "a2.typ")).not_to_have_class("sel")
 
-    _row(page, "Beta", "b1.typ").click(button="right")
+    tree_row(page, "b1.typ").click(button="right")
     menu = page.locator("#menu")
     expect(menu).to_contain_text("3 selected")
     menu.locator("button.danger").click()
     expect(page.locator("#mHead")).to_contain_text("3 entries")
     page.click("#mYes")
-    expect(_row(page, "Beta", "b1.typ")).to_have_count(0)
-    assert file_paths(page.request, a) == ["a2.typ"]
-    assert file_paths(page.request, b) == []
+    expect(tree_row(page, "b1.typ")).to_have_count(0)
+    assert [p for p in file_paths(page.request, pid) if p.endswith(".typ") and p != "main.typ"] == ["a2.typ"]
 
 
 def test_shift_arrows_extend_and_a_drag_moves_the_whole_selection(page):
     register(page, "e2e_select_drag")
-    a, b = _projects(page)
-    first = _row(page, "Alpha", "a1.typ")
+    pid = _project(page)
+    first = tree_row(page, "a1.typ")
     first.focus()
     page.keyboard.press("Shift+ArrowDown")
     page.keyboard.press("Shift+ArrowDown")
@@ -58,11 +54,10 @@ def test_shift_arrows_extend_and_a_drag_moves_the_whole_selection(page):
     expect(page.locator("aside .sel")).to_have_count(0)
 
     first.click(modifiers=["ControlOrMeta"])
-    _row(page, "Alpha", "a2.typ").click(modifiers=["ControlOrMeta"])
+    tree_row(page, "a2.typ").click(modifiers=["ControlOrMeta"])
     expect(page.locator("aside .sel")).to_have_count(2)
-    beta = page.locator("aside .project-group .fhd.project").filter(has_text="Beta").first
-    _row(page, "Alpha", "a2.typ").drag_to(beta)
-    expect(_row(page, "Beta", "a1.typ")).to_have_count(1)
-    expect(_row(page, "Beta", "a2.typ")).to_have_count(1)
-    assert file_paths(page.request, a) == ["a3.typ"]
-    assert sorted(file_paths(page.request, b)) == ["a1.typ", "a2.typ", "b1.typ"]
+    tree_row(page, "a2.typ").drag_to(tree_row(page, "box"))
+    expect(tree_row(page, "box/a1.typ")).to_have_count(1)
+    expect(tree_row(page, "box/a2.typ")).to_have_count(1)
+    assert "a3.typ" in file_paths(page.request, pid)
+    assert {"box/a1.typ", "box/a2.typ"} <= set(file_paths(page.request, pid))

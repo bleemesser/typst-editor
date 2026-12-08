@@ -145,6 +145,6 @@ def test_home_button_returns_to_welcome(page):
     register(page, "e2e_home_button")
     create_doc(page, "Home doc")
     expect(page.locator("#welcome")).to_be_hidden()
-    page.locator('.sbHead [data-rail="home"]').click()
+    page.locator('.sbRail [data-rail="home"]').click()
     expect(page.locator("#welcome")).to_be_visible()
     expect(page.locator('[data-rail="help"]')).to_have_count(0)

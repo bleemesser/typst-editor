@@ -5,10 +5,10 @@ from playwright.sync_api import expect
 
 def _open_settings(page):
     page.wait_for_function("window.__booted === true")  # app ready (no document is open at the start)
-    page.click("#who")
+    page.click("#railAv")
     pop = page.locator("#setPop")
     if not pop.is_visible():  # async openDoc hidePops() won the race: toggle back open
-        page.click("#who")
+        page.click("#railAv")
     expect(pop).to_be_visible()
     return pop
 

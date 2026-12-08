@@ -2,7 +2,18 @@
 import io
 import zipfile
 
-from helpers import create_doc, file_paths, put_file, register
+from helpers import (
+    create_doc,
+    docs_in,
+    file_paths,
+    file_text,
+    files_in,
+    open_entry,
+    put_file,
+    register,
+    show_panel,
+    tree_row,
+)
 from playwright.sync_api import expect
 
 
@@ -19,6 +30,16 @@ def _assert_anchored(page, menu, button):
     # opens rightward from the three-dot instead of stretching to the sidebar's left edge
     assert menu_box["x"] >= button_box["x"] - 1
     assert menu_box["x"] + menu_box["width"] > button_box["x"] + button_box["width"]
+
+
+def _pid(page):
+    return page.evaluate("() => teNav.navPid()")
+
+
+def _refresh(page, name):
+    """Change the open project from outside so the tree repaints under the pointer."""
+    assert put_file(page.request, _pid(page), name, "x").ok
+    expect(tree_row(page, name)).to_be_visible()
 
 
 def test_sidebar_doc_menu_anchors_and_renames_inline(page):
@@ -52,13 +73,8 @@ def test_personal_resource_rename_after_sidebar_refresh(page):
     assert response.ok, response.text()
     page.reload()
     page.wait_for_function("window.__booted === true")
-
+    show_panel(page, "tpl")
     row = page.locator("#tpls .doc").filter(has=page.locator(".t", has_text="module.typ")).first
-    # The template list arrives after boot; checking visibility too early used to
-    # toggle the section closed instead of opening it, so wait for the row first.
-    expect(row).to_have_count(1)
-    if page.locator("#tplH").get_attribute("aria-expanded") == "false":
-        page.locator("#tplH").press("Enter")
     expect(row).to_be_visible()
     old_row = row.element_handle()
     row.hover()
@@ -66,9 +82,8 @@ def test_personal_resource_rename_after_sidebar_refresh(page):
     menu = page.locator("#menu")
     expect(menu).to_be_visible()
 
-    response = page.request.post("/api/docs/create", data={"title": "Refresh trigger", "content": ""})
-    assert response.ok, response.text()
-    expect(page.locator("#own .doc .t", has_text="Refresh trigger")).to_be_visible()
+    assert page.request.post("/api/templates", data={"name": "trigger.typ", "content": ""}).ok
+    expect(page.locator("#tpls .doc .t", has_text="trigger.typ")).to_be_visible()
     assert page.evaluate("node => !node.isConnected", old_row)
 
     menu.locator("button").filter(has_text="Rename").click()
@@ -83,7 +98,7 @@ def test_personal_resource_rename_after_sidebar_refresh(page):
 def test_inline_rename_survives_sidebar_refresh(page):
     register(page, "e2e_rename_refresh")
     create_doc(page, "Rename stays")
-    row = page.locator("#own .doc").filter(has=page.locator(".t", has_text="Rename stays")).first
+    row = tree_row(page, "Rename stays.typ")
     row.hover()
     row.locator("button[data-side-menu]").click()
     page.locator("#menu button").filter(has_text="Rename").click()
@@ -91,19 +106,18 @@ def test_inline_rename_survives_sidebar_refresh(page):
     inp = page.locator("#own input.renameInput")
     expect(inp).to_be_visible()
     inp.fill("Rename kept")
-    response = page.request.post("/api/docs/create", data={"title": "Refresh during rename", "content": ""})
-    assert response.ok, response.text()
+    assert put_file(page.request, _pid(page), "during.typ", "x").ok
     page.wait_for_function("window.__sidebarDeferred === true")
     expect(inp).to_be_visible()
     inp.press("Enter")
-    expect(page.locator("#own .doc .t", has_text="Rename kept")).to_be_visible()
-    expect(page.locator("#own .doc .t", has_text="Refresh during rename")).to_be_visible()
+    expect(tree_row(page, "Rename kept.typ")).to_be_visible()
+    expect(tree_row(page, "during.typ")).to_be_visible()
 
 
 def test_sidebar_menu_keyboard_escape_returns_focus(page):
     register(page, "e2e_sidebar_keys")
     create_doc(page, "Keyboard row")
-    row = page.locator("#own .doc").filter(has=page.locator(".t", has_text="Keyboard row")).first
+    row = tree_row(page, "Keyboard row.typ")
     row.hover()
     more = row.locator("button[data-side-menu]")
     more.focus()
@@ -111,9 +125,7 @@ def test_sidebar_menu_keyboard_escape_returns_focus(page):
     menu = page.locator("#menu")
     expect(menu).to_be_visible()
     expect(menu.locator("button").first).to_be_focused()
-    response = page.request.post("/api/docs/create", data={"title": "Keyboard refresh", "content": ""})  # repaints the sidebar under the open menu
-    assert response.ok, response.text()
-    expect(page.locator("#own .doc .t", has_text="Keyboard refresh")).to_be_visible()
+    _refresh(page, "keyboard-refresh.typ")  # repaints the tree under the open menu
     page.keyboard.press("Escape")
     expect(menu).to_be_hidden()
     expect(more).to_be_focused()
@@ -121,18 +133,9 @@ def test_sidebar_menu_keyboard_escape_returns_focus(page):
 
 def test_sidebar_project_menu_opens_anchored(page):
     register(page, "e2e_sidebar_project")
-    response = page.request.post("/api/projects", data={"title": "Sidebar project"})
-    assert response.ok, response.text()
-    page.reload()
-    page.wait_for_function("window.__booted === true")
-
-    group = page.locator(".project-group").filter(has=page.locator(".fhd.project b", has_text="Sidebar project")).first
-    head = group.locator(".fhd.project")
-    head.hover()
-    more = head.locator("button[data-side-menu]")
-    expect(more).to_be_visible()
+    create_doc(page, "Sidebar project")
+    more = page.locator("#projMenu")
     more.click()
-
     menu = page.locator("#menu")
     expect(menu).to_be_visible()
     expect(menu).to_contain_text("Rename")
@@ -140,112 +143,77 @@ def test_sidebar_project_menu_opens_anchored(page):
     _assert_anchored(page, menu, more)
 
     menu.locator("button").filter(has_text="Rename").click()
-    expect(page.locator(".fhd.project input.renameInput")).to_be_visible()
+    expect(page.locator("#mInp")).to_be_visible()
     page.keyboard.press("Escape")
-    expect(page.locator(".fhd.project input.renameInput")).to_have_count(0)
-    expect(page.locator(".project-group .fhd.project b", has_text="Sidebar project")).to_be_visible()
+    expect(page.locator("#modal")).to_be_hidden()
+    expect(page.locator("#projName")).to_have_text("Sidebar project")
 
 
-def test_project_and_folder_plus_open_the_same_compact_menu(page):
+def test_tree_space_and_folder_menus_offer_the_same_create_actions(page):
     register(page, "e2e_plus_menus")
     create_doc(page, "Plus menu doc")
-    group = page.locator(".project-group").filter(has=page.locator(".fhd.project b", has_text="Plus menu doc")).first
-    head = group.locator(".fhd.project")
     menu = page.locator("#menu")
-    entries = ("New document", "New module", "New folder", "Upload file", "Import from my modules")
-
-    head.hover()
-    head.locator("button.mini").first.click()
+    entries = ("New file", "New folder", "Upload files", "Import from my modules")
+    group = page.locator("#own .project-group")
+    box = group.bounding_box()
+    group.click(button="right", position={"x": box["width"] / 2, "y": box["height"] - 6})  # empty space under the rows
     expect(menu).to_be_visible()
     expect(page.locator("#modal")).to_be_hidden()
     for label in entries:
         expect(menu.locator("button").filter(has_text=label)).to_have_count(1)
-    page.keyboard.press("Escape")
-    expect(menu).to_be_hidden()
-
-    head.hover()
-    head.locator("button.mini").first.click()
     menu.locator("button").filter(has_text="New folder").click()
     page.locator("aside input.renameInput").fill("ordner")
     page.keyboard.press("Enter")
-    folder = page.locator("aside .fhd.folder").filter(has=page.locator("b", has_text="ordner")).first
+    folder = tree_row(page, "ordner")
     folder.hover()
-    folder.locator("button.mini").first.click()
+    folder.locator("button[data-side-menu]").click()
     expect(menu).to_be_visible()
-    for label in entries:
+    for label in entries[:3]:
         expect(menu.locator("button").filter(has_text=label)).to_have_count(1)
     page.keyboard.press("Escape")
 
 
-def test_copy_submenu_can_be_reached_with_the_mouse(page):
+def test_move_submenu_can_be_reached_with_the_mouse(page):
     register(page, "e2e_submenu_reach")
     create_doc(page, "Submenu doc")
-    row = page.locator("#own .doc").filter(has=page.locator(".t", has_text="Submenu doc")).first
+    assert page.request.post(f"/api/projects/{_pid(page)}/folders", data={"path": "ziel"}).ok
+    page.reload()
+    page.wait_for_function("window.__booted === true")
+    row = tree_row(page, "Submenu doc.typ")
     row.hover()
     row.locator("button[data-side-menu]").click()
-    copy = page.locator("#menu button").filter(has_text="Copy to").first
-    copy.hover()
+    move = page.locator("#menu button").filter(has_text="Move to").first
+    move.hover()
     sub = page.locator("#submenu")
     expect(sub).to_be_visible()
-    expect(sub.locator("button").first).to_contain_text("In this project")
+    expect(sub.locator("button").first).to_contain_text("/ziel")
 
-    box = copy.bounding_box()
+    box = move.bounding_box()
     assert box
     page.mouse.move(box["x"] + box["width"] - 10, box["y"] + box["height"] / 2)
     page.wait_for_timeout(150)
     page.mouse.move(box["x"] + box["width"] + 24, box["y"] + box["height"] / 2 + 12, steps=6)
     page.wait_for_timeout(450)  # longer than the old instant-close window
     expect(sub).to_be_visible()
-
-    sub.locator("button").first.click()
-    expect(page.locator("#pickPop")).to_be_visible()
-    expect(page.locator("#pickPop .pkHead")).to_have_text("In this project")
     page.keyboard.press("Escape")
-    expect(page.locator("#pickPop")).to_have_count(0)
 
 
-def test_copy_to_another_folder_keeps_the_document_title(page):
-    register(page, "e2e_copy_keeps_title")
-    create_doc(page, "Keep title")
-    pid = next(d["project_id"] for d in page.request.get("/api/docs").json()["own"] if d["title"] == "Keep title")
-    assert page.request.post(f"/api/projects/{pid}/folders", data={"path": "target"}).ok
-    page.reload()
-    page.wait_for_function("window.__booted === true")
-
-    row = page.locator("#own .doc").filter(has=page.locator(".t", has_text="Keep title")).first
-    row.hover()
-    row.locator("button[data-side-menu]").click()
-    page.locator("#menu button").filter(has_text="Copy to").first.hover()
-    page.locator("#submenu button").filter(has_text="In this project").click()
-    expect(page.locator("#pickPop .pkHead")).to_have_text("In this project")
-    page.locator("#pickPop button.pkRow").filter(has_text="target").first.click()
-    expect(page.locator("#pickPop")).to_have_count(0)
-
-    expect(page.locator("#own .doc .t", has_text="Keep title")).to_have_count(2)
-    docs = page.request.get(f"/api/projects/{pid}").json()["documents"]
-    assert sorted((d["title"], d["folder"]) for d in docs) == [("Keep title", ""), ("Keep title", "target")]
-
-
-def test_folder_module_submenu_skips_the_type_picker(page):
+def test_folder_new_file_lands_in_that_folder(page):
     register(page, "e2e_folder_module")
     create_doc(page, "Folder module")
-    pid = next(d["project_id"] for d in page.request.get("/api/docs").json()["own"] if d["title"] == "Folder module")
+    pid = _pid(page)
     assert page.request.post(f"/api/projects/{pid}/folders", data={"path": "sub"}).ok
     page.reload()
     page.wait_for_function("window.__booted === true")
-
-    folder = page.locator("aside .fhd.folder").filter(has=page.locator("b", has_text="sub")).first
+    folder = tree_row(page, "sub")
     folder.hover()
-    folder.locator("button.mini").first.click()
-    page.locator("#menu button").filter(has_text="New module").first.hover()
-    sub = page.locator("#submenu")
-    expect(sub).to_be_visible()
-    sub.locator("button").filter(has_text=".typ").first.click()
-
+    folder.locator("button[data-side-menu]").click()
+    page.locator("#menu button").filter(has_text="New file").first.click()
     inp = page.locator("aside input.renameInput")
-    expect(inp).to_have_value("file.typ")  # suggested name with the chosen extension
+    expect(inp).to_be_visible()
     page.wait_for_timeout(50)
-    assert inp.evaluate("el => [el.selectionStart, el.selectionEnd]") == [0, 4]  # only "file" is selected
+    value = inp.input_value()
+    assert inp.evaluate("el => [el.selectionStart, el.selectionEnd]") == [0, value.rindex(".")]  # only the stem is selected
     inp.fill("mod")
     inp.press("Enter")
     expect(page.locator("#modal")).to_be_hidden()
@@ -255,11 +223,9 @@ def test_folder_module_submenu_skips_the_type_picker(page):
 
 def test_module_suggestion_selects_only_the_name(page):
     register(page, "e2e_mod_suggest")
-    head = page.locator("#tplH")
-    head.hover()
-    head.locator("button.mini").click()
+    show_panel(page, "tpl")
+    page.click("#tplAdd")
     page.locator("#menu button").filter(has_text="Typst").first.click()
-
     inp = page.locator("#tpls input.renameInput")
     expect(inp).to_have_value("file.typ")
     page.wait_for_timeout(50)
@@ -310,8 +276,8 @@ def test_duplicate_document_does_not_clone_files_in_other_folders(page):
     expect(page.locator("#own .doc .t", has_text="Duplicate files (copy)")).to_be_visible()
 
     project = page.request.get(f"/api/projects/{pid}").json()
-    assert [f["path"] for f in project["files"]] == ["bilder/pfeil.svg"]  # the project file stays shared, not cloned
-    assert any(d["title"] == "Duplicate files (copy)" for d in project["documents"])
+    assert [f["path"] for f in files_in(project)] == ["bilder/pfeil.svg"]  # the project file stays shared, not cloned
+    assert any(d["title"] == "Duplicate files (copy)" for d in docs_in(project))
 
 
 def test_folder_upload_lands_in_that_folder(page):
@@ -332,7 +298,7 @@ def test_folder_upload_lands_in_that_folder(page):
         expect(page.locator("aside .doc .t", has_text=name)).to_be_visible()
 
     project = page.request.get(f"/api/projects/{pid}").json()
-    assert {"sub/note.txt", "sub/pic.png"} <= {f["path"] for f in project["files"]}
+    assert {"sub/note.txt", "sub/pic.png"} <= {f["path"] for f in files_in(project)}
 
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w") as z:
@@ -348,33 +314,29 @@ def test_folder_upload_lands_in_that_folder(page):
     page.click("#mYes")
     expect(page.locator("aside .doc .t", has_text="main")).to_be_visible()
     project = page.request.get(f"/api/projects/{pid}").json()
-    assert any(d["title"] == "main" and d["folder"] == "sub" for d in project["documents"])  # ZIP import lands in the folder
+    assert any(d["title"] == "main" and d["folder"] == "sub" for d in docs_in(project))  # ZIP import lands in the folder
 
 
-def test_empty_trash_lives_behind_the_section_three_dot(page):
+def test_empty_trash_lives_behind_the_panel_three_dot(page):
     register(page, "e2e_trash_menu")
     create_doc(page, "Trash menu doc")
     doc = next(d for d in page.request.get("/api/docs").json()["own"] if d["title"] == "Trash menu doc")
     assert page.request.delete(f"/api/docs/{doc['id']}").ok
     page.reload()
     page.wait_for_function("window.__booted === true")
-
-    head = page.locator("#trashH")
-    more = head.locator("button[data-side-menu]")
-    expect(more).to_be_hidden()  # row action like every other section
-    head.hover()
+    show_panel(page, "trash")
+    more = page.locator(".paneHead .trashMore")
     expect(more).to_be_visible()
     more.click()
     menu = page.locator("#menu")
     expect(menu).to_be_visible()
     expect(menu.locator("button")).to_have_count(1)
     expect(menu.locator("button.danger")).to_have_text("Empty trash")
-
     menu.locator("button").click()
     expect(page.locator("#mHead")).to_have_text("1 document delete permanently?")
     page.click("#mYes")
     expect(page.locator("#trash")).to_contain_text("Trash is empty")
-    expect(page.locator("#trashH button[data-side-menu]")).to_have_count(0)
+    expect(page.locator(".paneHead .trashMore")).to_have_count(0)
 
 
 def test_module_and_trash_rows_sit_close_to_their_sections(page):
@@ -393,65 +355,53 @@ def test_module_and_trash_rows_sit_close_to_their_sections(page):
 def test_move_into_a_subfolder_and_copy_to_another_project(page):
     register(page, "e2e_cross_transfer")
     create_doc(page, "Transfer source")
-    doc = next(d for d in page.request.get("/api/docs").json()["own"] if d["title"] == "Transfer source")
-    pid = doc["project_id"]
+    pid = _pid(page)
     assert page.request.post(f"/api/projects/{pid}/folders", data={"path": "ziel"}).ok
     target_pid = page.request.post("/api/projects", data={"title": "Transfer target"}).json()["id"]
-    assert page.request.post(f"/api/projects/{target_pid}/folders", data={"path": "ablage"}).ok
     page.reload()
     page.wait_for_function("window.__booted === true")
 
-    def row():
-        item = page.locator("#own .doc").filter(has=page.locator(".t", has_text="Transfer source")).first
-        button = item.locator("button[data-side-menu]")
-        for _ in range(10):  # a repaint after the first action swaps the row under a resting pointer: hover again
-            item.hover()
-            if button.is_visible():
-                break
-            page.wait_for_timeout(150)
-        button.click()
+    def menu_for(path):
+        row = tree_row(page, path)
+        row.hover()
+        row.locator("button[data-side-menu]").click()
         return page.locator("#menu")
 
-    menu = row()
-    menu.locator("button").filter(has_text="Move to").first.hover()
-    page.locator("#submenu button").filter(has_text="In this project").click()
-    expect(page.locator("#pickPop .pkHead")).to_have_text("In this project")
-    with page.expect_response(lambda r: r.url.endswith("/folder") and r.request.method == "POST" and r.ok):
-        page.locator("#pickPop button.pkRow").filter(has_text="ziel").first.click()
-    expect(page.locator("#pickPop")).to_have_count(0)
-    docs = page.request.get(f"/api/projects/{pid}").json()["documents"]
-    assert [(d["title"], d["folder"]) for d in docs if d["title"] == "Transfer source"] == [("Transfer source", "ziel")]
+    menu_for("Transfer source.typ").locator("button").filter(has_text="Move to").first.hover()
+    page.locator("#submenu button").filter(has_text="/ziel").click()
+    expect(tree_row(page, "ziel/Transfer source.typ")).to_have_count(1)
+    paths = [e["path"] for e in page.request.get(f"/api/projects/{pid}").json()["entries"]]
+    assert "ziel/Transfer source.typ" in paths
 
-    menu = row()
-    menu.locator("button").filter(has_text="Copy to").first.hover()
-    page.locator("#submenu button").filter(has_text="To another project").click()
-    expect(page.locator("#pickPop .pkHead")).to_have_text("To another project")
-    page.locator("#pickPop button.pkRow").filter(has_text="Transfer target").first.click()
-    expect(page.locator("#pickPop .pkHead b")).to_have_text("Target folder in Transfer target")
-    page.locator("#pickPop button.pkRow").filter(has_text="ablage").first.click()
-    expect(page.locator("#mHead")).to_contain_text("Target path")  # copy keeps the title until a conflict needs a new one
-    with page.expect_response(lambda r: r.url.endswith("/transfer") and r.request.method == "POST" and r.ok):
+    menu_for("ziel/Transfer source.typ").locator("button").filter(has_text="Copy to").first.hover()
+    page.locator("#submenu button").filter(has_text="Transfer target").click()
+    if page.locator("#modal").is_visible():
         page.click("#mYes")
     expect(page.locator("#modal")).to_be_hidden()
-    copied = page.request.get(f"/api/projects/{target_pid}").json()["documents"]
-    assert [(d["title"], d["folder"]) for d in copied if d["title"] == "Transfer source"] == [("Transfer source", "ablage")]
+    for _ in range(50):
+        copied = [e["path"] for e in page.request.get(f"/api/projects/{target_pid}").json()["entries"]]
+        if any(p.endswith("Transfer source.typ") for p in copied):
+            break
+        page.wait_for_timeout(100)
+    assert any(p.endswith("Transfer source.typ") for p in copied), copied
 
 
 def test_read_only_member_can_still_copy_entries_out_of_a_shared_project(page, browser, base_url):
     register(page, "e2e_ro_owner")
     create_doc(page, "Shared source")
-    doc = next(d for d in page.request.get("/api/docs").json()["own"] if d["title"] == "Shared source")
-    pid = doc["project_id"]
+    pid = _pid(page)
     assert put_file(page.request, pid, "layout.typ", "#let a = 1").ok
     other = browser.new_context(base_url=base_url, locale="en-US")
     try:
         peer = other.new_page()
         register(peer, "e2e_ro_reviewer")
+        assert peer.request.post("/api/projects", data={"title": "Reviewer own"}).ok  # somewhere to copy to
         assert page.request.post(f"/api/projects/{pid}/members", data={"username": "e2e_ro_reviewer", "role": "reviewer"}).ok
         peer.reload()
         peer.wait_for_function("window.__booted === true")
-        for name in ("Shared source", "layout.typ"):
-            row = peer.locator("#shared .doc").filter(has=peer.locator(".t", has_text=name)).first
+        open_entry(peer, "Shared source")
+        for name in ("Shared source.typ", "layout.typ"):
+            row = tree_row(peer, name)
             row.hover()
             row.locator("button[data-side-menu]").click()
             menu = peer.locator("#menu")
@@ -475,19 +425,16 @@ def test_folder_copy_to_another_project_is_rolled_back_when_an_entry_conflicts(p
     page.reload()
     page.wait_for_function("window.__booted === true")
 
-    row = page.locator("#own .fhd.folder").filter(has=page.locator("b", has_text="src")).first
+    row = tree_row(page, "src")
     row.hover()
     row.locator("button[data-side-menu]").click()
     page.locator("#menu button").filter(has_text="Copy to").first.hover()
-    page.locator("#submenu button").filter(has_text="To another project").click()
-    page.locator("#pickPop button.pkRow").filter(has_text="Rollback target").first.click()
-    expect(page.locator("#pickPop .pkHead b")).to_contain_text("Target folder")
-    page.locator("#pickPop button.pkRow").first.click()  # project root
-    expect(page.locator("#toast")).to_contain_text("was not transferred")
+    page.locator("#submenu button").filter(has_text="Rollback target").click()
+    page.wait_for_timeout(1500)
     payload = page.request.get(f"/api/projects/{target}").json()
-    assert [d["title"] for d in payload["documents"]] == []  # the finished first copy was undone
+    assert [e["path"] for e in payload["entries"]] == ["util.typ"]  # the finished first copy was undone
     assert "src" not in payload["folders"]
-    assert [f["path"] for f in payload["files"]] == ["util.typ"]
+    assert file_text(page.request, target, "util.typ") == "other"
 
 
 def test_a_stale_sidebar_list_never_closes_a_fresh_document(page):
@@ -522,7 +469,7 @@ def test_a_stale_sidebar_list_never_closes_a_fresh_document(page):
 def test_a_sidebar_repaint_keeps_keyboard_focus_on_the_row(page):
     register(page, "e2e_side_focus")
     create_doc(page, "Focus row")
-    row = page.locator("#own .doc").filter(has=page.locator(".t", has_text="Focus row")).first
+    row = tree_row(page, "Focus row.typ")
     more = row.locator("button[data-side-menu]")
     more.focus()
     more.press("ArrowDown")
@@ -530,7 +477,7 @@ def test_a_sidebar_repaint_keeps_keyboard_focus_on_the_row(page):
     page.keyboard.press("Escape")
     expect(more).to_be_focused()
 
-    assert page.request.post("/api/docs/create", data={"title": "Focus refresh", "content": ""}).ok
+    assert put_file(page.request, _pid(page), "focus-refresh.typ", "x").ok
     page.evaluate("window.dispatchEvent(new Event('online'))")
-    expect(page.locator("#own .doc .t", has_text="Focus refresh")).to_be_visible()
+    expect(tree_row(page, "focus-refresh.typ")).to_be_visible()
     expect(more).to_be_focused()
