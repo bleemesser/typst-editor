@@ -203,7 +203,7 @@ test('server font selection is eager for small sets and limited to quoted famili
   nextResp = { fonts: [{ id: 'a', families: ['Inter'], size: 1000, url: '/api/fonts/a' }, { id: 'b', families: ['Fira Sans'], size: 1000, url: '/api/fonts/b' }], families: ['Fira Sans', 'Inter'] }
   await c.loadServerFonts()
   assert.equal(c.selectServerFontCatalog('Hello world').picked.length, 2)
-  assert.deepEqual(c.selectServerFontCatalog('#set text(font: "Inter")').wait.map(f => f.id), ['a']) // only named fonts block the compile
+  assert.deepEqual(c.selectServerFontCatalog('#set text(font: "Inter")').wait.map(f => f.id), ['a', 'b']) // a small set loads whole before the first compile: the font set never changes later
   // Large set (>25 files): on-demand by quoted strings + demand set
   nextResp = { fonts: Array.from({ length: 30 }, (_, i) => ({ id: 'f' + i, families: ['Font ' + i], size: 1000, url: '/api/fonts/f' + i })), families: [] }
   await c.loadServerFonts()

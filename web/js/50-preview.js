@@ -266,11 +266,10 @@ function selectServerFontCatalog(main) { // { picked, wait }: fonts this compile
   if (!serverFonts.length) return { picked: [], wait: [] }
   const totalBytes = serverFonts.reduce((s, f) => s + (f.size || 0), 0)
   const eager = serverFonts.length <= SERVER_FONT_EAGER_FILES && totalBytes <= SERVER_FONT_EAGER_BYTES
-  const missing = serverFonts.filter(f => !serverFontBytes.has(f.id))
-  if (eager && !missing.length) return { picked: serverFonts, wait: [] }
+  if (eager) return { picked: serverFonts, wait: serverFonts } // small catalog: load it all before the first compile, so the font set never changes under a shown document
   const refs = pvFontRefs(main)
   const used = serverFonts.filter(f => pvFontUsed(f, refs))
-  return { picked: eager ? serverFonts : used, wait: used }
+  return { picked: used, wait: used }
 }
 function fetchServerFont(f) { // cached bytes, or one fetch with a timeout. A failure waits SERVER_FONT_RETRY_MS before the next try
   if (serverFontBytes.has(f.id)) return Promise.resolve()
@@ -482,6 +481,16 @@ async function pvFiles() { // stale list after a co-editor deleted a file: refre
 async function loadProjectFiles(force) { // the project file list (compile root of the open document); false = superseded
   if (!docProject || tplName) return true
   if (!force && !filesDirty && Date.now() - filesAt < FILES_TTL) return true // list only when changed/stale, not per keystroke
+  const key = docProject + '\u0001' + tabHost() + '\u0001' + openN
+  const fl = filesFlight
+  if (fl && fl.key === key) return force ? fl.p.then(() => filesFlight === fl || !filesFlight ? loadProjectFiles(true) : filesFlight.p) : fl.p // join the load in flight: a slow list must not be restarted by every render
+  const me = { key, p: null }
+  me.p = loadProjectFilesOnce().finally(() => { if (filesFlight === me) filesFlight = null })
+  filesFlight = me
+  return me.p
+}
+let filesFlight = null
+async function loadProjectFilesOnce() {
   const id = tabHost(), epoch = openN, n = ++filesLoadN
   let r, reach
   try { [r, reach] = await Promise.all([api('GET', `/api/projects/${docProject}/files`), docId ? api('GET', `/api/docs/${docId}/resources`).catch(() => null) : null]) }

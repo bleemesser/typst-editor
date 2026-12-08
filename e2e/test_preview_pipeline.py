@@ -153,3 +153,24 @@ def test_read_link_compiles_with_project_files(page):
     page.goto("/?read=tok123")
     expect(page.locator(".readPage").first).to_be_visible(timeout=PREVIEW_TIMEOUT)
     expect(page.locator(".readFallback")).to_have_count(0)
+
+
+def test_slow_file_list_is_loaded_once_per_switch(page):
+    """A file list slower than the render debounce is joined, not restarted by every render."""
+    from e2e.helpers import open_entry
+    register(page, "pvslow")
+    pid = page.request.post("/api/projects", data={"title": "Slow"}).json()["id"]
+    for title in ("Main", "Other"):
+        assert page.request.post(f"/api/projects/{pid}/docs", data={"title": title, "content": f"= {title}\n#lorem(40)"}).ok
+    page.reload()
+    page.wait_for_function("window.__booted === true")
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Network.enable")
+    cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 150, "downloadThroughput": -1, "uploadThroughput": -1})
+    lists = []
+    page.on("request", lambda r: lists.append(r.url) if re.search(r"/api/projects/[^/]+/files$", r.url.split("?")[0]) else None)
+    for name in ("Main", "Other", "Main"):
+        open_entry(page, name)
+        expect(page.locator("#preview .pvPage[data-done]").first).to_be_visible(timeout=PREVIEW_TIMEOUT)
+    page.wait_for_timeout(1500)
+    assert len(lists) <= 12, f"{len(lists)} file list requests for three opens"

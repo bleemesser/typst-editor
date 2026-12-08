@@ -299,20 +299,40 @@ test('file tabs save to their project path with the version they were loaded at'
   assert.equal(c.req('Chapters/part one.typ'), '/api/projects/project-a/files/Chapters/part%20one.typ?version=abc')
 })
 
-test('a superseded project file list is dropped, the newest one sets the list and the edit right', async () => {
+const tick = () => new Promise(r => setImmediate(r))
+
+test('a forced file list load waits for the one in flight, then loads again and sets the newest list', async () => {
   const lists = [deferred(), deferred()]
   let calls = 0
   const c = context({ docProject: 'project-a', filesDirty: true, filesAt: 0, FILES_TTL: 15000, filesSig: '', docResReadonly: true,
     api: (_m, url) => url.endsWith('/resources') ? Promise.resolve(null) : lists[calls++].promise, filesChanged: () => {}, queueTabs: () => {}, console })
   vm.runInContext(part('web/js/50-preview.js', 'async function loadProjectFiles(', 'async function pvFilesOnce('), c)
   const old = c.loadProjectFiles(true), fresh = c.loadProjectFiles(true)
+  await tick()
+  assert.equal(calls, 1) // the second forced load does not race the first
+  lists[0].resolve({ files: [{ path: 'a.png', version: 'v1' }], readonly: true })
+  assert.equal(await old, true)
+  await tick()
+  assert.equal(calls, 2)
   lists[1].resolve({ files: [{ path: 'b.png', version: 'v2' }], readonly: false })
   assert.equal(await fresh, true)
-  lists[0].resolve({ files: [{ path: 'a.png', version: 'v1' }], readonly: true })
-  assert.equal(await old, false)
   assert.deepEqual(Array.from(c.lastFiles, f => f.path), ['b.png'])
   assert.equal(c.docResReadonly, false)
   assert.equal(c.filesDirty, false)
+})
+
+test('renders during a slow file list load join it instead of starting new requests', async () => {
+  const list = deferred()
+  let calls = 0
+  const c = context({ docProject: 'project-a', filesDirty: true, filesAt: 0, FILES_TTL: 15000, filesSig: '', docResReadonly: true,
+    api: (_m, url) => url.endsWith('/resources') ? Promise.resolve(null) : (calls++, list.promise), filesChanged: () => {}, queueTabs: () => {}, console })
+  vm.runInContext(part('web/js/50-preview.js', 'async function loadProjectFiles(', 'async function pvFilesOnce('), c)
+  const loads = Array.from({ length: 5 }, () => c.loadProjectFiles())
+  await tick()
+  assert.equal(calls, 1)
+  list.resolve({ files: [{ path: 'a.png', version: 'v1' }], readonly: false })
+  assert.deepEqual(await Promise.all(loads), [true, true, true, true, true])
+  assert.equal(calls, 1)
 })
 
 test('sidebar role changes disable the main editor in place and preserve drafts and Yjs', () => {
