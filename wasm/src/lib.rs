@@ -1,16 +1,13 @@
 mod meta;
+mod sync;
 mod world;
-
-use std::num::NonZeroUsize;
 
 use serde::Serialize;
 use typst::WorldExt;
 use typst::diag::{Severity, SourceDiagnostic};
-use typst::introspection::PagedPosition;
 use typst::layout::{Abs, Point};
 use typst::syntax::FileId;
 use typst::utils::Scalar;
-use typst_ide::Jump;
 use typst_layout::PagedDocument;
 use wasm_bindgen::prelude::*;
 
@@ -27,6 +24,7 @@ const SVG_GAP_PT: f64 = 10.0;
 pub struct Engine {
     world: EditorWorld,
     doc: Option<PagedDocument>,
+    index: Option<sync::SpanIndex>,
 }
 
 #[wasm_bindgen]
@@ -37,6 +35,7 @@ impl Engine {
         Engine {
             world: EditorWorld::default(),
             doc: None,
+            index: None,
         }
     }
 
@@ -54,6 +53,11 @@ impl Engine {
         self.world
             .set_file(path, bytes.to_vec())
             .map_err(|e| JsError::new(&e))
+    }
+
+    /// Remove one project file. An unknown path is a no-op.
+    pub fn remove_file(&mut self, path: &str) -> Result<(), JsError> {
+        self.world.remove_file(path).map_err(|e| JsError::new(&e))
     }
 
     /// Remove every project file.
@@ -90,6 +94,7 @@ impl Engine {
         let ok = match warned.output {
             Ok(doc) => {
                 self.doc = Some(doc);
+                self.index = None;
                 true
             }
             Err(errors) => {
@@ -151,54 +156,30 @@ impl Engine {
         to_js(&meta::outline(&self.world, self.doc()?))
     }
 
-    /// Map a click on a page to a source position, URL or page position.
-    pub fn jump_from_click(&self, page: usize, x: f64, y: f64) -> Result<JsValue, JsError> {
-        let doc = self.doc()?;
-        let Some(page) = NonZeroUsize::new(page + 1) else {
-            return Ok(JsValue::NULL);
-        };
-        let pos = PagedPosition {
-            page,
-            point: Point::new(Abs::pt(x), Abs::pt(y)),
-        };
-        let out = match typst_ide::jump_from_click(&self.world, doc, &pos) {
-            Some(Jump::File(id, offset)) => JumpOut::File {
-                path: path_of(id),
-                offset: self.utf16(id, offset).unwrap_or(0),
-            },
-            Some(Jump::Url(url)) => JumpOut::Url {
-                url: url.as_str().to_string(),
-            },
-            Some(Jump::Position(p)) => JumpOut::Pos {
-                page: p.page.get() - 1,
-                x: p.point.x.to_pt(),
-                y: p.point.y.to_pt(),
-            },
-            None => return Ok(JsValue::NULL),
-        };
-        to_js(&out)
+    /// Map a click (page points) to the source that printed it, or to the nearest text.
+    pub fn click(&self, page: usize, x: f64, y: f64) -> Result<JsValue, JsError> {
+        let page = self.page(page)?;
+        let at = Point::new(Abs::pt(x), Abs::pt(y));
+        match sync::click(&self.world, page, at) {
+            Some(out) => to_js(&out),
+            None => Ok(JsValue::NULL),
+        }
     }
 
-    /// Map a cursor (UTF-16 offset) in a source file to page positions.
-    pub fn jump_from_cursor(&self, path: &str, offset: usize) -> Result<JsValue, JsError> {
-        let doc = self.doc()?;
+    /// Map a cursor (UTF-16 offset) in a source file to page positions of the nearest printed text.
+    pub fn locate(&mut self, path: &str, offset: usize) -> Result<JsValue, JsError> {
         let id = file_id(path)?;
         let Ok(source) = typst::World::source(&self.world, id) else {
-            return to_js(&Vec::<PosOut>::new());
+            return to_js(&Vec::<sync::Spot>::new());
         };
         let byte = source
             .lines()
             .utf16_to_byte(offset)
             .unwrap_or(source.text().len());
-        let out: Vec<PosOut> = typst_ide::jump_from_cursor(doc, &source, byte)
-            .into_iter()
-            .map(|p| PosOut {
-                page: p.page.get() - 1,
-                x: p.point.x.to_pt(),
-                y: p.point.y.to_pt(),
-            })
-            .collect();
-        to_js(&out)
+        if self.index.is_none() {
+            self.index = Some(sync::SpanIndex::build(self.doc()?));
+        }
+        to_js(&self.index.as_ref().unwrap().locate(&source, byte))
     }
 
     /// Export the last good document as PDF.
@@ -233,10 +214,6 @@ impl Engine {
             .pages()
             .get(index)
             .ok_or_else(|| JsError::new("page out of range"))
-    }
-
-    fn utf16(&self, id: FileId, byte: usize) -> Option<usize> {
-        self.world.lines(id)?.byte_to_utf16(byte)
     }
 
     fn diag(&self, d: &SourceDiagnostic) -> Diag {
@@ -287,21 +264,6 @@ struct Diag {
     path: Option<String>,
     range: Option<[usize; 4]>,
     hints: Vec<String>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-enum JumpOut {
-    File { path: String, offset: usize },
-    Url { url: String },
-    Pos { page: usize, x: f64, y: f64 },
-}
-
-#[derive(Serialize)]
-struct PosOut {
-    page: usize,
-    x: f64,
-    y: f64,
 }
 
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsError> {

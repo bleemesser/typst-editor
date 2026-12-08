@@ -33,6 +33,7 @@ pub struct EditorWorld {
     fonts: Vec<Font>,
     main: FileId,
     main_source: Source,
+    main_bytes: Mutex<Option<Bytes>>,
     sources: HashMap<FileId, Source>,
     files: HashMap<FileId, Bytes>,
     packages: Mutex<HashMap<PackageSpec, Result<PackageFiles, PackageError>>>,
@@ -48,6 +49,7 @@ impl Default for EditorWorld {
             fonts: Vec::new(),
             main,
             main_source: Source::new(main, String::new()),
+            main_bytes: Mutex::new(None),
             sources: HashMap::new(),
             files: HashMap::new(),
             packages: Mutex::new(HashMap::new()),
@@ -88,6 +90,14 @@ impl EditorWorld {
         Ok(())
     }
 
+    /// Remove one project file.
+    pub fn remove_file(&mut self, path: &str) -> Result<(), String> {
+        let id = project_id(path)?;
+        self.sources.remove(&id);
+        self.files.remove(&id);
+        Ok(())
+    }
+
     /// Remove every project file.
     pub fn clear_files(&mut self) {
         self.sources.clear();
@@ -97,6 +107,7 @@ impl EditorWorld {
     /// Set the main document. An unchanged path reparses incrementally.
     pub fn set_main(&mut self, path: &str, text: &str) -> Result<(), String> {
         let id = project_id(path)?;
+        *self.main_bytes.lock().unwrap() = None;
         if id == self.main {
             self.main_source.replace(text);
         } else {
@@ -174,7 +185,10 @@ impl World for EditorWorld {
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         if id == self.main {
-            return Ok(Bytes::from_string(self.main_source.text().to_string()));
+            let mut cached = self.main_bytes.lock().unwrap();
+            return Ok(cached
+                .get_or_insert_with(|| Bytes::from_string(self.main_source.text().to_string()))
+                .clone());
         }
         if let Some(spec) = package_of(id) {
             return self.package_file(spec, id.vpath().get_without_slash());
@@ -222,6 +236,11 @@ pub fn path_of(id: FileId) -> String {
         Some(spec) => format!("{spec}/{inner}"),
         None => inner.to_string(),
     }
+}
+
+/// Whether a file belongs to the project (not to a package).
+pub fn is_project(id: FileId) -> bool {
+    package_of(id).is_none()
 }
 
 fn package_of(id: FileId) -> Option<&'static PackageSpec> {

@@ -8,6 +8,7 @@ use typst::model::{Destination, HeadingElem, OutlineNode};
 use typst::syntax::{Span, SyntaxKind};
 use typst_layout::{Page, PagedDocument};
 
+use crate::sync;
 use crate::world::{EditorWorld, path_of};
 
 /// Text runs, links and images of one page.
@@ -50,6 +51,8 @@ struct LinkBox {
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dest: Option<Dest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    src: Option<(String, usize)>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +69,7 @@ struct ImageBox {
     x1: f64,
     y1: f64,
     id: String,
+    src: Option<(String, usize)>,
 }
 
 /// Collect the text runs, links and images of `page` in page coordinates.
@@ -163,11 +167,15 @@ fn walk(
             }
             FrameItem::Link(dest, size) => {
                 let (x0, y0, x1, y1) = bbox(*pos, *size, ts);
-                let (url, dest) = match dest {
-                    Destination::Url(url) => (Some(url.as_str().to_string()), None),
-                    Destination::Position(p) => (None, Some(dest_of(p.page.get(), p.point))),
+                let (url, dest, src) = match dest {
+                    Destination::Url(url) => (Some(url.as_str().to_string()), None, None),
+                    Destination::Position(p) => (None, Some(dest_of(p.page.get(), p.point)), None),
                     Destination::Location(loc) => match doc.introspector().position(*loc) {
-                        Some(p) => (None, Some(dest_of(p.page.get(), p.point))),
+                        Some(p) => (
+                            None,
+                            Some(dest_of(p.page.get(), p.point)),
+                            sync::target_src(world, doc, *loc),
+                        ),
                         None => continue,
                     },
                 };
@@ -178,12 +186,21 @@ fn walk(
                     y1,
                     url,
                     dest,
+                    src,
                 });
             }
-            FrameItem::Image(image, size, _) => {
+            FrameItem::Image(image, size, span) => {
                 let (x0, y0, x1, y1) = bbox(*pos, *size, ts);
                 let id = format!("{:032x}", typst::utils::hash128(image));
-                out.images.push(ImageBox { x0, y0, x1, y1, id });
+                let src = span_src(world, *span, None);
+                out.images.push(ImageBox {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    id,
+                    src,
+                });
             }
             FrameItem::Shape(..) | FrameItem::Tag(_) => {}
         }

@@ -33,9 +33,9 @@ const engine = new mod.Engine()
 | Method | Result |
 |---|---|
 | `set_fonts(Array<Uint8Array>)` | Replaces all fonts. |
-| `set_file(path, Uint8Array)`, `clear_files()` | Project files. A `.typ` file that is valid UTF-8 is also a source. |
+| `set_file(path, Uint8Array)`, `remove_file(path)`, `clear_files()` | Project files. A `.typ` file that is valid UTF-8 is also a source. With the same path, the source is reparsed incrementally. |
 | `set_main(path, text)` | Main document. With the same path, the source is reparsed incrementally. |
-| `set_package_fetcher(f)` | `f(url)` returns a `Uint8Array`, or the HTTP status of a failed request (0 when the request did not complete), synchronously. Only the `preview` namespace is fetched. Packages, and packages that do not exist, are cached in memory for the life of the module. A network failure is tried again on the next compile. |
+| `set_package_fetcher(f)` | `f(url)` returns a `Uint8Array`, or the HTTP status of a failed request (0 when the request did not complete), synchronously. Only the `preview` namespace is fetched. Packages, and packages that do not exist, are cached in memory for the life of the module. A network failure is tried again on the next compile. The preview worker remembers a failed URL for 30 seconds and answers it with 0 in that time. |
 | `compile()` | `{ ok, pages: [{ w, h, hash }], diagnostics }`. When `ok` is false, `pages` describes the last good document. |
 | `render_page(i, pxPerPt)` | `{ width, height, data: Uint8ClampedArray }`, straight RGBA. |
 | `page_meta(i)` | `{ texts, links, images }`. A text run is `{ s, x, y, w, size, font, angle, src }`. A link is `{ x0, y0, x1, y1 }` with a `url` or a `dest` of `{ page, x, y }`. An image is `{ x0, y0, x1, y1, id }`. `src` is `[path, offset]` or `null`. |
