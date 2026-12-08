@@ -454,7 +454,7 @@ async function acceptSessionSelection(fileId = '', changeId = '', cell = null, f
       const deletedId = docId
       activeFile = ''; tabDirty = false
       s.busy = false; await endChangeSession(true); closeView()
-      const fallback = projects.find(p => p.id === s.project)?.documents?.find(d => d.id !== deletedId)
+      const fallback = (x => x && projectEntries(x).documents.find(d => d.id !== deletedId))(projects.find(p => p.id === s.project))
       if (fallback) { await openDoc(fallback.id); if (packageOpen(proposal)) await startChangeSession(proposal, s.project) }
     }
     else if (!packageOpen(proposal)) {
@@ -547,9 +547,20 @@ function openSessionField(from, to, node, before = null, cell = null, bibField =
 function openSessionChange(index, anchors = null, cell = null, bibField = null) {
   const s = window.changeSession, file = s?.files.get(sessionKey(sessionCurrent())), range = file && sessionChangeRanges(file)[index]
   if (!range || s.original) return
+  s.navIndex = index
   const nodes = anchors || [...cm.dom.querySelectorAll('[data-package-change]')].filter(n => n.dataset.packageChange === String(index))
   const label = cell ? csvColumn(cell.column) + (cell.row + 1) : anchors ? anchors[0].querySelector('label')?.textContent || anchors[0].querySelector('span')?.textContent : ''
   openPop(cm.state.doc.lineAt(range.a).number, false, { session: true, index, from: range.a, to: range.b, nodes, cell, label, bibField })
+}
+function stepSessionChange(dir) { // next/previous change of the open file, wrapping around
+  const s = window.changeSession, file = s?.files.get(sessionKey(sessionCurrent()))
+  if (!s || s.original || s.busy || !file || file.binary || getT() !== (file.content || '')) return
+  const ranges = sessionChangeRanges(file), n = ranges.length
+  if (!n) return
+  const index = s.navIndex == null || s.navIndex >= n ? (dir > 0 ? 0 : n - 1) : (s.navIndex + dir + n) % n
+  closePop(true)
+  cm.dispatch({ selection: { anchor: ranges[index].a }, effects: EditorView.scrollIntoView(ranges[index].a, { y: 'center' }) })
+  requestAnimationFrame(() => { if (window.changeSession === s) openSessionChange(index) })
 }
 function openSessionLine(lineNumber, focus = null, nodes = []) {
   const line = cm.state.doc.line(Math.max(1, Math.min(cm.state.doc.lines, lineNumber)))
@@ -620,8 +631,8 @@ function sessionCard(box) {
     const meta = el('span', 'hdMeta')
     meta.append(el('b', 'nm', author))
     const acts = el('span', 'acts')
-    const remove = icoBtn('ib', ICO_TRASH); remove.classList.add('danger'); remove.title = t('comments.draftDiscard'); remove.setAttribute('aria-label', remove.title)
-    remove.onclick = () => {
+    const reviewing = s.package && ['owner', 'editor'].includes(docRole)
+    const reject = async () => {
       if (s.busy) return
       closePop(true)
       if (box.cell) {
@@ -631,8 +642,13 @@ function sessionCard(box) {
         const patch = sessionBibPatch(file, box.bibField, false)
         if (patch) cm.dispatch({ changes: patch })
       } else cm.dispatch({ changes: { from: range.a, to: range.b, insert: range.old } })
+      if (s.package) await saveSessionCorrections() // the verdict is stored now, not only when the review closes
     }
-    if (!s.package || s.package.author === user || ['owner', 'editor'].includes(docRole)) acts.append(remove)
+    if (!reviewing && (!s.package || s.package.author === user)) {
+      const remove = icoBtn('ib', ICO_TRASH); remove.classList.add('danger'); remove.title = t('comments.draftDiscard'); remove.setAttribute('aria-label', remove.title)
+      remove.onclick = reject
+      acts.append(remove)
+    }
     header.append(av, meta, acts)
     card.append(header)
     const sugWrap = el('div', 'suggestionCard')
@@ -678,7 +694,10 @@ function sessionCard(box) {
         }
         await acceptSessionRange(actual, range)
       }
-      actions.append(accept)
+      const rejectButton = el('button', 'sugReject', t('packages.reject'))
+      rejectButton.title = t('packages.rejectHint')
+      rejectButton.onclick = reject
+      actions.append(accept, rejectButton)
       sugWrap.append(actions)
     }
     card.append(sugWrap)
@@ -753,7 +772,7 @@ function paintSessionSidebar() {
       sessionActionButton(existing, file)
       return
     }
-    const documentTitle = file.kind === 'document' && (file.target || projects.find(p => p.id === s.project)?.documents?.find(d => d.id === file.doc_id)?.title || (file.doc_id === docId ? docTitle : ''))
+    const documentTitle = file.kind === 'document' && (file.target || (x => x && projectEntries(x).documents.find(d => d.id === file.doc_id)?.title)(projects.find(p => p.id === s.project)) || (file.doc_id === docId ? docTitle : ''))
     const name = documentTitle ? documentTitle.replace(/\.typ$/i, '') + '.typ' : file.path
     const row = el('div', 'doc sub package-file'), label = el('span', 't', (file.action === 'add' ? '+ ' : file.action === 'delete' ? '− ' : '') + name)
     row.dataset.packageKey = sessionKey(file)
@@ -777,6 +796,32 @@ function paintSessionSidebar() {
   group.prepend(el('span', 'package-caption origin-gone', t('packages.originGone'))) // project list lagging (e.g. left)/project gone: keep the draft reachable, say where it came from
   $('own').prepend(group)
   paintSessionSelection()
+}
+let pendingProposals = {}, pendingLoad = 0, pendingTimer = 0 // project id -> open proposals
+const pendingText = n => n === 1 ? t('packages.pendingOne') : t('packages.pendingMany', { n })
+function paintPendingProposals() {
+  document.querySelectorAll('.proposal-count').forEach(node => node.remove())
+  document.querySelectorAll('.project-group.proposal-pending').forEach(node => node.classList.remove('proposal-pending'))
+  for (const group of document.querySelectorAll('#own .project-group, #shared .project-group')) {
+    const n = pendingProposals[group.dataset.projectId]
+    const head = group.querySelector('.fhd.project')
+    if (!n || !head) continue
+    group.classList.add('proposal-pending')
+    const badge = el('span', 'proposal-count', String(n)); badge.title = pendingText(n)
+    head.insertBefore(badge, head.children[1] || null)
+  }
+}
+function refreshPendingProposals() { // debounced: sidebar refreshes come in bursts
+  clearTimeout(pendingTimer)
+  pendingTimer = setTimeout(async () => {
+    const my = ++pendingLoad
+    try {
+      const counts = (await api('GET', '/api/proposals/pending')).projects
+      if (my !== pendingLoad) return
+      pendingProposals = counts
+      paintPendingProposals(); paintSuggestionControls()
+    } catch (e) {}
+  }, 150)
 }
 function sessionActionButton(row, file) {
   const s = window.changeSession
@@ -854,7 +899,15 @@ const deletePackageButton = icoBtn('ib', ICO_TRASH)
 const packageActions = icoBtn('ib', ICO_MORE)
 packageActions.classList.add('sugMore')
 const discardFileButton = icoBtn('ib', ICO_TRASH)
+const reviewBadge = el('span', 'reviewBadge')
+reviewButton.append(reviewBadge)
+const prevChangeButton = icoBtn('ib', svgI('<path d="M4 10l4-4 4 4"/>')), nextChangeButton = icoBtn('ib', svgI('<path d="M4 6l4 4 4-4"/>'))
+prevChangeButton.id = 'sugPrev'; nextChangeButton.id = 'sugNext'
+prevChangeButton.classList.add('sugMore'); nextChangeButton.classList.add('sugMore')
+prevChangeButton.onclick = () => stepSessionChange(-1); nextChangeButton.onclick = () => stepSessionChange(1)
 reviewTools.append(reviewButton, originalButton)
+$('sugBar').insertBefore(prevChangeButton, $('sugSend'))
+$('sugBar').insertBefore(nextChangeButton, $('sugSend'))
 $('sugBar').insertBefore(packageActions, $('sugSend')) // mode actions live in one place: the bar above the text
 packageActions.onclick = async () => {
   const s = window.changeSession
@@ -879,7 +932,16 @@ paintSuggestionControls = () => {
   ;[reviewButton, originalButton, acceptFileButton, deletePackageButton].forEach((button, i) => { button.title = labels[i]; button.setAttribute('aria-label', labels[i]); button.disabled = !!s?.busy })
   packageActions.setAttribute('aria-label', t('packages.actions')); packageActions.setAttribute('aria-haspopup', 'dialog'); packageActions.disabled = !!s?.busy
   reviewButton.hidden = !!s && !s.package
-  reviewButton.classList.toggle('on', !!s?.package); reviewButton.title = s?.package?.title || labels[0]
+  const pending = pendingProposals[docProject] || 0
+  reviewBadge.textContent = pending ? String(pending) : ''
+  reviewBadge.hidden = !pending
+  reviewButton.classList.toggle('on', !!s?.package)
+  reviewButton.title = s?.package?.title || (pending ? labels[0] + ' · ' + pendingText(pending) : labels[0]); reviewButton.setAttribute('aria-label', reviewButton.title)
+  const steps = !!s && !s.original && sessionChangeRanges(s.files.get(sessionKey(sessionCurrent())) || {}).length > 0
+  for (const [button, key] of [[prevChangeButton, 'packages.prevChange'], [nextChangeButton, 'packages.nextChange']]) {
+    button.hidden = !steps; button.disabled = !!s?.busy
+    button.title = t(key); button.setAttribute('aria-label', button.title)
+  }
   originalButton.hidden = !s; originalButton.classList.toggle('on', !!s?.original); originalButton.setAttribute('aria-pressed', String(!!s?.original))
   acceptFileButton.hidden = !s?.package || s.package.files?.length === 0 || !['owner', 'editor'].includes(docRole)
   const currentFile = s?.files.get(sessionKey(sessionCurrent()))
@@ -1022,7 +1084,7 @@ async function stageDocumentDelete(document) {
   }
   const s = window.changeSession
   if (!s) return false
-  if (!projects.find(p => p.id === s.project)?.documents?.some(d => d.id === document) && ![...s.files.values()].some(f => f.kind === 'document' && f.doc_id === document && f.action === 'add')) { toast(t('packages.sourceBlocked')); return true }
+  if (!(x => x && projectEntries(x).documents.some(d => d.id === document))(projects.find(p => p.id === s.project)) && ![...s.files.values()].some(f => f.kind === 'document' && f.doc_id === document && f.action === 'add')) { toast(t('packages.sourceBlocked')); return true }
   try { await stageSessionDelete({ kind: 'document', doc_id: document, path: '' }) } catch (e) { toast(e.message) }
   return true
 }
@@ -1102,9 +1164,9 @@ addEventListener('pagehide', () => sessionStash(true))
 paintSuggestionControls()
 
 const sessionOriginalPaintOwn = paintOwn
-paintOwn = () => { sessionOriginalPaintOwn(); paintSessionSidebar() }
+paintOwn = () => { sessionOriginalPaintOwn(); paintSessionSidebar(); paintPendingProposals(); refreshPendingProposals() }
 const sessionOriginalPaintShared = paintShared
-paintShared = list => { sessionOriginalPaintShared(list); paintSessionSidebar() } // shared projects rebuild their rows too: keep the draft group attached
+paintShared = list => { sessionOriginalPaintShared(list); paintSessionSidebar(); paintPendingProposals() } // shared projects rebuild their rows too: keep the draft group attached
 const sessionOriginalCloseView = closeView
 closeView = () => { if (window.changeSession) { sessionStash(true); window.changeSession = null } sessionOriginalCloseView(); paintSuggestionControls() }
 const sessionOriginalSourceMap = sourceToEditor, sessionOriginalEditorMap = editorToSource

@@ -18,7 +18,10 @@ async function loadShares() {
     }
     if (id !== shareN || doc !== docId || project !== docProject) return
     shareProjectRole = project ? result.role : ''
-  } catch (e) { console.warn('shares failed', e); return }
+  } catch (e) {
+    if (id === shareN && doc === docId) $('sharePop').replaceChildren(el('div', 'empty', t('common.requestFailed') + ': ' + e.message))
+    return
+  }
   if (id !== shareN || doc !== docId || project !== docProject) return
   shares = next
   renderShares()
@@ -83,7 +86,12 @@ function linkBox() { // created link: shown once with a copy button (the server 
   code.onclick = () => { const s = getSelection(), r = document.createRange(); r.selectNodeContents(code); s.removeAllRanges(); s.addRange(r) }
   copy.onclick = async () => {
     try { await navigator.clipboard.writeText(code.textContent); toast(t('common.copied')) }
-    catch (e) { code.click(); try { document.execCommand('copy') } catch (_) {} toast(t('common.copied')) }
+    catch (e) {
+      code.click()
+      let ok = false
+      try { ok = document.execCommand('copy') } catch (_) {}
+      toast(ok ? t('common.copied') : t('common.copyFailed'), null, null, ok ? 0 : 5000, ok ? undefined : 'error')
+    }
   }
   return { box, show: url => { code.textContent = url; code.title = url; box.style.display = '' } }
 }
@@ -195,7 +203,7 @@ function checkInvite() { // ?invite=CODE opens registration view with code prefi
 }
 $('shareBtn').onclick = e => {
   e.stopPropagation()
-  if (showPop('sharePop')) loadShares()
+  if (showPop('sharePop')) { $('sharePop').replaceChildren(el('div', 'empty', t('settings.loading'))); loadShares() } // never show the previous document's members
 }
 document.addEventListener('click', e => {
   if (e.target.closest('#modal,#toast,#menu,#submenu,[role^=menuitem]')) return // dialogs, the undo toast and a row menu opened from a popover own their clicks (a menu row is already detached when this runs)

@@ -172,7 +172,6 @@ function ask(head, o = {}) { // custom modal not prompt/confirm (string|null, no
   const { value = '', ph = '', ok = t('common.ok'), danger = false, noInput = false, body = null, stem = false, selectAll = false } = o
   return new Promise(res => {
     if (askRes) askRes(null)
-    askRes = res
     const prev = document.activeElement
     const ov = $('modal'); ov.style.display = 'flex'; modalInert(true)
     document.querySelectorAll('#mCard .mBody').forEach(n => n.remove()) // one structured body at a time
@@ -189,6 +188,7 @@ function ask(head, o = {}) { // custom modal not prompt/confirm (string|null, no
     const alt = o.alt ? el('button', 'mAlt', o.alt) : null
     if (alt) yes.before(alt)
     const done = v => { ov.style.display = 'none'; modalInert(false); askRes = null; body?.remove(); alt?.remove(); if (prev && document.contains(prev) && prev.classList && prev.classList.contains('mini')) prev.blur(); else if (prev && document.contains(prev)) prev?.focus?.(); res(v) }
+    askRes = () => done(null) // a newer dialog runs the full cleanup, not just the resolve
     $('mNo').onclick = () => done(noInput ? false : null)
     if (alt) alt.onclick = () => done('alt')
     yes.onclick = () => done(noInput ? true : inp.value)
@@ -206,6 +206,7 @@ function askPick(head, opts) { // choice cards in modal (index|-1), opts: [title
     if (askRes) askRes(null)
     const prev = document.activeElement
     const ov = $('modal'); ov.style.display = 'flex'; modalInert(true)
+    document.querySelectorAll('#mCard .mBody').forEach(n => n.remove())
     const card = $('mCard')
     $('mHead').textContent = head
     const top = document.createElement('div'); top.className = 'mTop' // title + Cancel on one row
@@ -708,7 +709,7 @@ function withdrawCommentChange(s, doc, id) {
   return Promise.resolve()
 }
 function keepButton(session, doc, item, done, part) { // part: revert only that, in the author's own proposal
-  const b = icoBtn('ib', ICO_RESET); b.title = t(item._proposedDelete ? 'comments.keep' : 'comments.withdraw') // back to the live version; reopen keeps the undo arrow; b.setAttribute('aria-label', b.title)
+  const b = icoBtn('ib', ICO_RESET); b.title = t(item._proposedDelete ? 'comments.keep' : 'comments.withdraw'); b.setAttribute('aria-label', b.title) // back to the live version, reopen keeps the undo arrow
   b.onclick = () => (part && session === commentProposal() ? proposeCommentChange(session, doc, item, part) : withdrawCommentChange(session, doc, item._changeId))
     .then(done).catch(e => toast(e.message))
   return b

@@ -41,7 +41,8 @@ function csvUsed(rows) {
 function csvSave() {
   const rows = csvUsed(csvRows), text = rows.length ? writeCsv(rows, csvDelimiter) : ''
   csvSource = text
-  cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: text }, userEvent: 'input' })
+  const changes = minimalChanges(cm.state.doc.toString(), text)
+  if (changes.length) cm.dispatch({ changes, userEvent: 'input' })
 }
 function csvPut(r, c, value) { if (!csvRows[r]) csvRows[r] = []; csvRows[r][c] = value }
 function csvColumn(c) { let label = ''; for (c++; c; c = Math.floor((c - 1) / 26)) label = String.fromCharCode(65 + (c - 1) % 26) + label; return label }

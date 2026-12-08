@@ -14,6 +14,7 @@
 #exportPop label { display: block; margin-top: 8px; font-size: 11.5px; font-weight: 600; color: var(--sub); }
 #exportPop select, #exportPop input[type=text] { width: 100%; margin-top: 3px; min-height: 30px; padding: 4px 8px; font-size: 12.5px; color: var(--text); background: var(--field); border: 1px solid var(--line-2); border-radius: var(--r-xs); }
 #exportPop .sub { margin: 8px 0 0; font-size: 11px; color: var(--faint); line-height: 1.35; }
+#exportPop .expErr { margin-top: 6px; font-size: 11.5px; color: var(--danger); }
 #exportPop .expAct { margin-top: 10px; }
 #exportPop .expAct button { width: 100%; min-height: 30px; padding: 5px 12px; font-size: 12.5px; font-weight: 600; border: 0; border-radius: var(--r-sm); background: var(--ink); color: var(--on-ink); box-shadow: none; }
 #exportPop .expAct button:hover:not(:disabled) { filter: opacity(.86); }
@@ -238,6 +239,8 @@
 #pop .sugActs { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 #pop .sugAccept { min-height: 27px; padding: 4px 11px; border: 1px solid transparent; border-radius: var(--r-sm); background: var(--ink); color: var(--on-ink); font-size: 12px; font-weight: 600; box-shadow: none; }
 #pop .sugAccept:not(:disabled):hover { filter: opacity(.86); }
+#pop .sugReject { min-height: 27px; padding: 4px 11px; border: 1px solid var(--line); border-radius: var(--r-sm); background: transparent; color: var(--danger); font-size: 12px; font-weight: 600; box-shadow: none; }
+#pop .sugReject:not(:disabled):hover { background: var(--danger-soft); }
 #pop .sugAccept:disabled { opacity: .4; cursor: default; }
 #pop.errs { position: fixed !important; top: var(--eTop, 60px) !important; left: var(--eLeft, 12px) !important; right: auto !important; width: 380px; max-height: min(60vh, 420px); padding: 0; }
 #pop .eh { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 8px 14px; font-size: 13px; }
@@ -404,6 +407,7 @@ body.settings-open #modal { z-index: 302; }
 #setPop .setView .row select { flex: 0 1 220px; width: auto; max-width: 220px; }
 #setPop .setView .avatarRow { flex-wrap: nowrap; }
 #setPop .accountForm { display: grid; grid-template-columns: repeat(2, minmax(0, 250px)) auto; align-items: end; gap: 10px; }
+#setPop .accountCheck { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; color: var(--sub); font-size: 12px; }
 #setPop .accountField { display: flex; min-width: 0; flex-direction: column; gap: 5px; color: var(--sub); font-size: 12px; }
 #setPop .accountField input { box-sizing: border-box; width: 100%; max-width: 250px; min-width: 0; }
 #setPop .gitForm { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) 88px; align-items: end; gap: 10px 8px; }

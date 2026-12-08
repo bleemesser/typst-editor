@@ -10,12 +10,15 @@ function paintMe() { // own blob in user box (image not color, missing = color)
   sub.textContent = t('login.settingsLink')
   who.appendChild(sub)
 }
-let avatarV = 0
-const avUrl = n => `/api/avatar/${encodeURIComponent(n)}?v=${avatarV}`
+let avatarV = 0 // own avatar version: bumped on upload or reset
+const AV_TTL = 5 * 60 * 1000 // other people's avatars are probed again after this, so a new image shows without a reload
+const avVer = n => n === user ? `s${avatarV}` : `t${Math.floor(Date.now() / AV_TTL)}`
+const avUrl = n => `/api/avatar/${encodeURIComponent(n)}?v=${avVer(n)}`
 const avProbes = new Map() // name|version -> Promise<bool>: does this person have an image? one request each, not one per render
 function avProbe(n) {
-  const key = `${n}|${avatarV}`
+  const key = `${n}|${avVer(n)}`
   if (avProbes.has(key)) return avProbes.get(key)
+  if (avProbes.size > 500) avProbes.clear()
   if (globalThis.navigator?.onLine === false) return Promise.resolve(false) // offline: spare the request, a later render retries
   avProbes.set(key, new Promise(res => {
     const done = (img, sure) => { if (!sure) avProbes.delete(key); res(img) } // unsure (network down, 5xx): entry dropped, a later render retries
@@ -24,7 +27,7 @@ function avProbe(n) {
   return avProbes.get(key)
 }
 function paintAvatar(node, n, c) { // initials on the color blob; once the image is known to exist it replaces them (no letters over a photo)
-  const key = `${n}|${avatarV}`
+  const key = `${n}|${avVer(n)}`
   node.dataset.av = key
   node.style.background = c
   node.textContent = (n || '?').slice(0, 2).toUpperCase()
@@ -67,7 +70,7 @@ async function login(u, p) {
     const d = await api('POST', regMode ? '/api/register' : '/api/login', body)
     user = d.user // session via cookie only (HttpOnly)
     $('p').value = ''; $('inv').value = ''
-    try { const who = user, me = await api('GET', '/api/me'); avatarV = me.hasAvatar ? 1 : 0; hasPassword = me.has_password !== false; loadSpell(me.spell_language, who) } catch (e) {} // avatar must show without reload
+    try { const who = user, me = await api('GET', '/api/me'); avatarV = me.hasAvatar ? 1 : 0; hasPassword = me.has_password !== false; loadSpell(me.spell_language, who); loadAccountLang(me.ui_language, who) } catch (e) {} // avatar must show without reload
     $('login').style.display = 'none'; $('app').classList.add('on')
     cm.measure() // built hidden (login): remeasure sync now, else cursor/clicks off
     paintMe()
@@ -172,8 +175,15 @@ async function newProjectFromMenu() {
   const r = await askNewDoc(null, t('docs.newProjectTitle'))
   if (!r) return
   const b = $('new'); b.disabled = true
-  try { openDoc((await api('POST', '/api/docs/create', { title: (r.title || '').trim() || t('projects.new'), content: galleryContent(r.tpl), folder: '' })).id) }
-  catch (e) { toast(e.message) } finally { b.disabled = false }
+  try {
+    const title = (r.title || '').trim() || t('projects.new')
+    // one request: the project, its main document named after it, and the template text
+    const made = await api('POST', '/api/projects', { title, main: true, main_title: title, content: galleryContent(r.tpl) || '' })
+    const path = made.main_path || 'main.typ'
+    shut.delete('project:' + made.id); saveShut()
+    sidebar().catch(() => {}) // the open below fetches the project itself: a slow list must not hold it
+    if (typeof openProject === 'function') await openProject(made.id, { path }); else await openDoc(made.doc_id)
+  } catch (e) { toast(e.message) } finally { b.disabled = false }
 }
 window.newProjectFromMenu = newProjectFromMenu // menubar proxy (classic ui-layer): File > New project opens the centered dialog
 $('new').onclick = e => { e.stopPropagation(); openNewMenu($('new')) }
@@ -224,8 +234,12 @@ async function importUpload(f) {
       const result = await response.json()
       upBusy = false // the import is done: opening and repainting must not swallow the next upload
       shut.delete('project:' + result.project_id); saveShut()
-      if (result.id) await openDoc(result.id)
-      await sidebar(); return
+      await sidebar()
+      const main = result.main || result.id // the main document, not the first helper file
+      if (typeof openProject === 'function') await openProject(result.project_id, result.main_path ? { path: result.main_path } : {})
+      else if (main) await openDoc(main)
+      if (typeof revealActive === 'function') revealActive()
+      return
     }
     const txt = await f.text(), isTyp = /\.typ$/i.test(f.name), doc = docId, epoch = openN
     const targets = []
@@ -257,7 +271,8 @@ $('docPick').onchange = async () => {
   upBusy = true
   try { await uploadToProject(files) } catch (e) { toast(e.message) } finally { upBusy = false }
 }
-$('del').onclick = async () => {
+$('del').onclick = () => deleteOpen().catch(e => toast(e.message))
+async function deleteOpen() {
   const doc = docId, resource = tplName, epoch = openN
   if (window.changeSession || window.suggestionDraft) {
     if (activeFile) await deleteProjectEntry({ id: docProject }, activeFile)
@@ -290,8 +305,8 @@ setInterval(() => {
   if (!docId) return
   loadComments().catch(e => console.warn('comments poll failed', e))
   if (docProject && navigator.onLine !== false) {
-    const doc = docId, before = lastMedia
-    loadProjectFiles(true).then(ok => { if (ok && doc === docId && before !== lastMedia) queueRender() }).catch(() => {})
+    const doc = docId, before = filesSig
+    loadProjectFiles(true).then(ok => { if (ok && doc === docId && before !== filesSig) queueRender() }).catch(() => {})
   }
 }, POLL_MS)
 const unsafeState = () => { // edits that may not have reached the server yet
@@ -299,7 +314,7 @@ const unsafeState = () => { // edits that may not have reached the server yet
   const s = $('save').textContent || ''
   if (!docId && !tplName) return false
   if (openedTrashed || docRole === 'reviewer') return false
-  const dirtyMark = ['…', t('docs.offlineRetry'), t('docs.saveError', { msg: '' })]
+  const dirtyMark = [t('docs.offlineRetry'), t('docs.saveError', { msg: '' })]
   if (!dirtyMark.some(m => m && s.startsWith(m))) return false
   return !(prov && prov.wsconnected && synced && !activeFile && !tplName) // live the document text: Yjs already carried it
 }
@@ -397,11 +412,16 @@ if (readTok) {
     } catch (e) {}
     if (!token) return api('GET', '/api/me')
     return api('POST', '/api/login/token', { token })
-      .catch(e => { if (e.status === 401) tokenInvalid = true })
+      .catch(e => {
+        if (e.status === 401) tokenInvalid = true
+        if (e.status !== 409 || e.detail?.code !== 'other_session') return
+        if (confirm(t('login.switchAccount', { current: e.detail.current, user: e.detail.user }))) return api('POST', '/api/login/token', { token, switch: true })
+        history.replaceState(null, '', location.pathname + location.search) // keep the current session: drop the link so a reload does not ask again
+      })
       .then(() => api('GET', '/api/me'))
   }
   bootSession().then(async d => { // session via cookie only (HttpOnly)
-    user = d.user; avatarV = d.hasAvatar ? 1 : 0; hasPassword = d.has_password !== false; loadSpell(d.spell_language) // persist avatar across reloads
+    user = d.user; avatarV = d.hasAvatar ? 1 : 0; hasPassword = d.has_password !== false; loadSpell(d.spell_language); loadAccountLang(d.ui_language, user) // persist avatar across reloads
     $('login').style.display = 'none'; $('app').classList.add('on')
     cm.measure() // see above: built hidden -> remeasure sync
     paintMe()

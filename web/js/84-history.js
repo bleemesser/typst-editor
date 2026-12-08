@@ -50,7 +50,12 @@ async function renderHist() {
   if (canEdit || top.childElementCount > 1) p.appendChild(top)
   let list = [], git = { git: false, remote: false }
   try { const r = await api('GET', historyUrl(doc)); list = r.snapshots; git = { git: !!r.git, remote: !!r.remote } }
-  catch (e) { if (doc === docId && epoch === openN) p.appendChild(el('div', 'srow', t('history.loadError', { msg: e.message }))); return }
+  catch (e) {
+    if (doc !== docId || epoch !== openN) return
+    const row = el('div', 'srow', navigator.onLine === false || e instanceof TypeError ? t('history.offline') : t('history.loadError', { msg: e.message }))
+    const retry = el('button', null, t('common.retry')); retry.type = 'button'; retry.onclick = () => renderHist()
+    row.appendChild(retry); p.appendChild(row); return
+  }
   if (doc !== docId || epoch !== openN) return
   if (!list.length) { const em = el('div', 'histEmpty'); em.textContent = t('history.autoHint'); p.appendChild(em) }
   let lastDay = ''
@@ -75,7 +80,7 @@ async function renderHist() {
       if (!await flushTab()) return
       const doRestore = async force => {
         if (doc !== docId || epoch !== openN) return
-        try { await api('POST', `${historyUrl(doc)}/${s.id}/restore`, { ...(force ? { force: true } : {}) }); if (doc === docId && epoch === openN) { await sidebar(); const p = projects.find(p => p.id === project); const next = p?.documents.find(d => d.id === doc)?.id || p?.documents[0]?.id; if (next) openDoc(next); else closeView() } } // server saves the pre-restore snapshot atomically
+        try { await api('POST', `${historyUrl(doc)}/${s.id}/restore`, { ...(force ? { force: true } : {}) }); if (doc === docId && epoch === openN) { await sidebar(); const p = projects.find(p => p.id === project); const docs = p ? projectEntries(p).documents : [], next = project ? docs.find(d => d.id === doc)?.id || p?.main_doc || docs[0]?.id : doc; if (next) openDoc(next); else closeView() } } // server saves the pre-restore snapshot atomically
         catch (e) {
           if (e.status === 409 && !force) toast(t('history.conflict'), () => doRestore(true), t('history.forceRestore'))
           else toast(t('history.restoreFail', { msg: e.message }), () => doRestore(force), t('common.retry'))
@@ -235,22 +240,10 @@ function dayLabel(iso) {
   const diff = Math.round((start(now) - start(d)) / 864e5)
   return diff <= 0 ? t('common.today') : diff === 1 ? t('common.yesterday') : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' })
 }
-function lineDiff(a, b) { // LCS on lines (caps see above), output max DIFF_OUT lines
+function lineDiff(a, b) { // changed lines only (caps see 00-imports), output max DIFF_OUT lines
   const A = a.split('\n').slice(0, DIFF_MAX), B = b.split('\n').slice(0, DIFF_MAX)
   const cut = A.length === DIFF_MAX || B.length === DIFF_MAX
-  const n = A.length, m = B.length
-  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0))
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
-    dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
-  const out = []
-  let i = 0, j = 0
-  while (i < n && j < m) {
-    if (A[i] === B[j]) { i++; j++ }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) out.push(['a', A[i++]])
-    else out.push(['b', B[j++]])
-  }
-  while (i < n) out.push(['a', A[i++]])
-  while (j < m) out.push(['b', B[j++]])
+  const out = lineOps(A.join('\n'), B.join('\n')).filter(o => o.k !== ' ').map(o => [o.k, o.s])
   if (cut || out.length > DIFF_OUT) out.push([' ', t('history.truncated')])
   return out.slice(0, DIFF_OUT + 1)
 }

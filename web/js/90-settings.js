@@ -2,7 +2,7 @@
 document.body.appendChild($('setPop'))
 $('userMain').onclick = e => {
   e.stopPropagation()
-  if (showPop('setPop')) { apiKeys = null; sessList = null; gitTokenForget = false; window.zoteroResetSettings?.(); renderSettings() }
+  if (showPop('setPop')) { apiKeys = null; loginLinks = null; sessList = null; gitTokenForget = false; window.zoteroResetSettings?.(); renderSettings() }
 }
 kb($('userMain'), () => $('userMain').click())
 let apiKeys = null, apiKeysLoading = false, lastKeySecret = '', gitEmailSaved = '', gitSaving = false, gitHasToken = false, gitTokenForget = false
@@ -19,57 +19,9 @@ const AGENT_PROMPT = [ // no server address: the browser only knows its own, the
   '3. Register the MCP server in your own client: Streamable HTTP at <server>/mcp with the header "Authorization: Bearer <key>". Find out yourself how your client adds a remote MCP server; keep the key out of files that get committed.',
   '4. Check the connection with ls("/").'
 ].join('\n')
-// Language without reload (same module as 05-i18n: shadow t, keep ?lang helper)
-const LANG_KEY = 'typst_lang'
-function curLangInit() {
-  try { const q = new URLSearchParams(location.search).get('lang'); if (q === 'de' || q === 'en') return q } catch (e) {}
-  try { const s = localStorage.getItem(LANG_KEY); if (s === 'de' || s === 'en') return s } catch (e) {}
-  try { if ((navigator.language || '').toLowerCase().startsWith('de')) return 'de' } catch (e) {}
-  return 'en'
-}
-let langCur = curLangInit()
-function tLang(key, params) {
-  const parts = String(key).split('.')
-  const get = lang => {
-    let node = null
-    try { node = I18N_DATA[lang] } catch (e) { return undefined }
-    if (!node) return undefined
-    for (const p of parts) {
-      if (node && typeof node === 'object' && Object.prototype.hasOwnProperty.call(node, p)) node = node[p]
-      else return undefined
-    }
-    return typeof node === 'string' ? node : undefined
-  }
-  let s = get(langCur)
-  if (s === undefined) s = get('en')
-  if (s === undefined) return String(key)
-  if (params) for (const [k, v] of Object.entries(params)) s = s.split('{' + k + '}').join(String(v))
-  return s
-}
-try { t = tLang; window.t = tLang; window.I18N_LANG = langCur } catch (e) {}
-function paintThemeBtn() {
-  let dark = false
-  try {
-    const m = document.documentElement.getAttribute('data-theme')
-    const mode = m === 'light' || m === 'dark' ? m : 'system'
-    dark = mode !== 'system' ? mode === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches
-  } catch (e) {}
-  const lbl = dark ? t('menu.toLight') : t('menu.toDark')
-  const sun = '<svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.6v1.4M8 13v1.4M1.6 8H3M13 8h1.4M3.5 3.5l1 1M11.5 11.5l1 1M3.5 12.5l1-1M11.5 4.5l1-1"/></svg>'
-  const moon = '<svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.4 9.6A5.6 5.6 0 0 1 6.4 2.6a5.6 5.6 0 1 0 7 7z"/></svg>'
-  document.querySelectorAll('[data-rail="theme"]').forEach(b => { b.innerHTML = dark ? sun : moon; b.title = lbl; b.setAttribute('aria-label', lbl) })
-  try { const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(); if (bg) document.querySelectorAll('meta[name="theme-color"]').forEach(m => m.setAttribute('content', bg)) } catch (e) {}
-}
 function refreshLang() {
-  try { document.documentElement.lang = langCur } catch (e) {}
-  try {
-    document.querySelectorAll('[data-i18n]').forEach(n => { n.textContent = t(n.getAttribute('data-i18n')) })
-    document.querySelectorAll('[data-i18n-html]').forEach(n => { n.innerHTML = t(n.getAttribute('data-i18n-html')) })
-    document.querySelectorAll('[data-i18n-ph]').forEach(n => n.setAttribute('placeholder', t(n.getAttribute('data-i18n-ph'))))
-    document.querySelectorAll('[data-i18n-title]').forEach(n => n.setAttribute('title', t(n.getAttribute('data-i18n-title'))))
-    document.querySelectorAll('[data-i18n-aria]').forEach(n => n.setAttribute('aria-label', t(n.getAttribute('data-i18n-aria'))))
-  } catch (e) {}
-  try { paintThemeBtn() } catch (e) {}
+  applyI18n()
+  try { window.uiTheme?.paint() } catch (e) {}
   try { if (typeof paintSecs === 'function') paintSecs() } catch (e) {}
   try { if (typeof paintMe === 'function' && user) paintMe() } catch (e) {}
   try { if (typeof updPos === 'function') updPos() } catch (e) {}
@@ -79,38 +31,54 @@ function refreshLang() {
   window.Present?.relabel()
   try { if (user && typeof sidebar === 'function') sidebar().catch(() => {}) } catch (e) {}
 }
-function setLang(lang) {
-  if (lang !== 'de' && lang !== 'en') return
+const LANG_STATUS = { save: ['docs.saved', 'docs.saving', 'docs.offlineRetry', 'projects.localDraft'],
+  role: ['common.roleOwner', 'common.roleEditor', 'common.roleReviewer', 'docs.trashBadge', 'templates.roleLibrary', 'templates.roleTable', 'templates.roleLabel'] }
+function relabelStatus() { // status texts painted imperatively: return a function that repaints them in the new language
+  const keys = Object.entries(LANG_STATUS).map(([id, list]) => [id, list.find(k => $(id)?.textContent === t(k))])
+  const page = new RegExp('^' + t('preview.pageLabel', { n: '\u0000' }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('\u0000', '(\\d+)') + '$')
+  return () => {
+    for (const [id, key] of keys) if (key) $(id).textContent = t(key)
+    document.querySelectorAll('canvas[role="img"][aria-label]').forEach(c => { const m = page.exec(c.getAttribute('aria-label')); if (m) c.setAttribute('aria-label', t('preview.pageLabel', { n: m[1] })) })
+    try { tabSig = ''; paintTabs(); paintConn() } catch (e) {}
+  }
+}
+function useLang(lang) {
+  if (!I18N_LANGS.includes(lang) || lang === langCur) return false
+  const relabel = relabelStatus()
   langCur = lang
-  try { window.I18N_LANG = langCur } catch (e) {}
+  window.I18N_LANG = langCur
   lsSet(LANG_KEY, langCur)
   refreshLang()
+  relabel()
   try { scQuery = ''; scQueryIsCombo = false } catch (e) {} // localized labels change: a stale filter would match nothing
+  return true
+}
+function setLang(lang) {
+  if (!useLang(lang)) return
+  api('POST', '/api/me/preferences', { ui_language: lang }).catch(() => {}) // account copy, the local choice already applies
   try { renderSettings() } catch (e) {}
   try { const s = $('langSel'); if (s) s.focus() } catch (e) {}
 }
-// theme from settings (same storage as ui-layer classic script)
-function themeMode() { const m = document.documentElement.getAttribute('data-theme'); return m === 'light' || m === 'dark' ? m : 'system' }
-function setThemeMode(m) {
-  try {
-    if (m === 'light' || m === 'dark') { document.documentElement.setAttribute('data-theme', m); lsSet('typst_theme', m) }
-    else { document.documentElement.removeAttribute('data-theme'); try { localStorage.removeItem('typst_theme') } catch (e) {} }
-  } catch (e) {}
-  try { paintThemeBtn() } catch (e) {}
+// apply the language saved with the account (from /api/me) unless ?lang= pins one
+function loadAccountLang(lang, who = user) {
+  if (who !== user) return false
+  try { if (new URLSearchParams(location.search).get('lang')) return false } catch (e) {}
+  return useLang(lang)
 }
 let sessList = null, sessLoading = false
+let ownAvatar = { user: '', has: false }
 function loadSess() {
   if (sessLoading) return; sessLoading = true
   api('GET', '/api/sessions').then(d => { sessList = d.sessions || [] })
     .catch(e => { settingsError(e.message); sessList = [] }).finally(() => { sessLoading = false; renderSettings() })
 }
-window.setLang = setLang
-window.curLang = () => langCur
-window.setThemeMode = setThemeMode
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { try { paintThemeBtn() } catch (e) {}
-  try { if (langCur !== I18N_LANG) refreshLang() } catch (e) {} })
-else { try { paintThemeBtn() } catch (e) {}
-  try { if (langCur !== I18N_LANG) refreshLang() } catch (e) {} }
+window.curLang = () => langCur // e2e hook
+let loginLinks = null, loginLinksLoading = false
+function loadLoginLinks() {
+  loginLinksLoading = true
+  api('GET', '/api/login-links').then(d => { loginLinks = d.links || [] })
+    .catch(() => { loginLinks = [] }).finally(() => { loginLinksLoading = false; if (loginLinks.length) renderSettings() })
+}
 function loadKeys() {
   if (apiKeysLoading) return; apiKeysLoading = true
   api('GET', '/api/keys').then(d => { apiKeys = d.keys || [] })
@@ -129,7 +97,10 @@ function copyTxt(txt, inp) {
   const fb = () => {
     const f = inp || document.createElement('textarea')
     if (!inp) { f.value = txt; f.style.position = 'fixed'; f.style.opacity = '0'; document.body.appendChild(f) }
-    f.select(); try { document.execCommand('copy'); toast(t('common.copied')) } catch (e) {}
+    f.select()
+    let ok = false
+    try { ok = document.execCommand('copy') } catch (e) {}
+    toast(ok ? t('common.copied') : t('common.copyFailed'), null, null, ok ? 0 : 5000, ok ? undefined : 'error')
     if (!inp) f.remove()
   }
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(() => toast(t('common.copied'))).catch(fb)
@@ -152,7 +123,7 @@ function showKeySecret() {
   const done = () => { lastKeySecret = ''; modalInert(false); overlay.remove(); if (prev && document.contains(prev)) prev.focus() }
   close.onclick = done
   overlay.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(); return }
     if (e.key !== 'Tab') return
     const focusable = [close, value, copy], i = focusable.indexOf(document.activeElement)
     if (e.shiftKey && i <= 0) { e.preventDefault(); focusable[focusable.length - 1].focus() }
@@ -299,8 +270,8 @@ function renderSettings() {
   lr.append(ls)
   const hr = el('div', 'row settingRow preferenceRow'); hr.append(el('label', null, t('settings.theme')))
   const hs = el('select'); hs.id = 'themeSel'; hs.setAttribute('aria-label', t('settings.theme'))
-  ;[['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]].forEach(([v, lab]) => { const o = el('option', null, lab); o.value = v; if (v === themeMode()) o.selected = true; hs.appendChild(o) })
-  hs.onchange = () => { setThemeMode(hs.value); renderSettings(); try { const s = $('themeSel'); if (s) s.focus() } catch (e) {} }
+  ;[['system', t('settings.themeSystem')], ['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]].forEach(([v, lab]) => { const o = el('option', null, lab); o.value = v; if (v === window.uiTheme.mode()) o.selected = true; hs.appendChild(o) })
+  hs.onchange = () => { window.uiTheme.set(hs.value); renderSettings(); try { const s = $('themeSel'); if (s) s.focus() } catch (e) {} }
   hr.append(hs)
   const accountPrefs = grp(t('settings.preferences'), sec(lr, hr))
   const tr = el('div', 'row settingRow'); tr.append(el('label', null, t('settings.tabWidth')))
@@ -319,7 +290,8 @@ function renderSettings() {
   put('editor', grp(t('settings.editorGroup'), edSec))
   const avatarActions = el('div', 'row avatarRow')
   const im = el('img', 'av'); im.alt = t('settings.avatarAlt'); im.style.background = colOf(user || '?')
-  if (avatarV) im.src = `/api/avatar/${encodeURIComponent(user)}?v=${avatarV}`; else { im.style.display = 'none'; const fb = el('span', 'avFallback'); fb.textContent = (user || '?').slice(0, 2).toUpperCase(); fb.style.background = colOf(user || '?'); avatarActions.appendChild(fb) }
+  const hasAvatar = ownAvatar.user === user ? ownAvatar.has : !!avatarV // avatarV is a cache-buster, not a flag, after an upload or reset
+  if (hasAvatar) im.src = `/api/avatar/${encodeURIComponent(user)}?v=${avatarV}`; else { im.style.display = 'none'; const fb = el('span', 'avFallback'); fb.textContent = (user || '?').slice(0, 2).toUpperCase(); fb.style.background = colOf(user || '?'); avatarActions.appendChild(fb) }
   im.onerror = () => im.style.display = 'none'
   const pick = el('button', null, t('settings.changeAvatar')); pick.onclick = e => {
     e.stopPropagation()
@@ -330,15 +302,17 @@ function renderSettings() {
     }, 120), { once: true })
   }
   const rm = el('button', 'btnSecondary', t('settings.resetAvatar'))
-  rm.disabled = !avatarV
+  rm.disabled = !hasAvatar
   rm.onclick = () => api('DELETE', '/api/me/avatar')
-    .then(() => { avatarV++; paintMe(); renderPeers(); renderSettings() })
+    .then(() => { ownAvatar = { user, has: false }; avatarV++; paintMe(); renderPeers(); renderSettings() })
     .catch(e => settingsError(e.message))
   avatarActions.append(im, pick, rm); put('account', grp(t('settings.changeAvatar'), sec(avatarActions)))
   put('account', accountPrefs)
   const storage = el('div', 'storageUsage')
   put('storage', grp(t('settings.storageTitle'), sec(storage)))
+  const who = user
   api('GET', '/api/me').then(d => {
+    if (loadAccountLang(d.ui_language, who)) { renderSettings(); return }
     gitEmailSaved = d.git_email || ''
     const ge = p.querySelector('[data-setting-field="gitEmail"]')
     if (ge && !fieldValues.has('gitEmail') && !ge.value) ge.value = gitEmailSaved
@@ -379,10 +353,12 @@ function renderSettings() {
     const oldPasswordField = el('label', 'accountField'); oldPasswordField.append(el('span', null, t('settings.confirmCurrentPassword')), po)
     const newPasswordField = el('label', 'accountField'); newPasswordField.append(el('span', null, t('settings.newPw')), pn)
     const pok = el('button', null, t('settings.changePassword'))
-    pok.onclick = () => { if (pok.disabled) return; if (!po.value || !pn.value) { settingsError(t('settings.needOldNew')); return } pok.disabled = true; api('POST', '/api/me/password', { old: po.value, new: pn.value })
-      .then(() => { po.value = pn.value = ''; toast(t('settings.pwChanged')) })
+    const rk = el('input'); rk.type = 'checkbox'; rk.id = 'pwRevokeKeys'
+    const rkLabel = el('label', 'accountCheck'); rkLabel.htmlFor = rk.id; rkLabel.append(rk, el('span', null, t('settings.pwRevokeKeys')))
+    pok.onclick = () => { if (pok.disabled) return; if (!po.value || !pn.value) { settingsError(t('settings.needOldNew')); return } pok.disabled = true; api('POST', '/api/me/password', { old: po.value, new: pn.value, revoke_keys: rk.checked })
+      .then(() => { po.value = pn.value = ''; if (rk.checked) { rk.checked = false; apiKeys = null; lastKeySecret = '' } toast(t('settings.pwChanged')) })
       .catch(e => settingsError(e.message)).finally(() => pok.disabled = false) }
-    pr.append(newPasswordField, oldPasswordField, pok); put('account', grp(t('settings.pwGroup'), sec(pr)))
+    pr.append(newPasswordField, oldPasswordField, pok, rkLabel); put('account', grp(t('settings.pwGroup'), sec(pr)))
   }
   const bk = el('div', 'row')
   const bb = el('button', 'btnSecondary', t('settings.backupBtn'))
@@ -462,10 +438,37 @@ function renderSettings() {
       r.append(left, rsel, msel, rb)
       return r
     })
-    keySecs.push(ksec(...rows))
+    const ra = el('button', 'btnSecondary', t('settings.revokeAllKeys')); ra.type = 'button'
+    ra.onclick = async e => {
+      e.stopPropagation()
+      if (ra.disabled || !await ask(t('settings.revokeAllKeysConfirm'), { noInput: true, danger: true, ok: t('settings.revokeAllKeys') })) return
+      ra.disabled = true
+      api('DELETE', '/api/keys').then(() => { apiKeys = []; lastKeySecret = '' })
+        .catch(err => settingsError(err.message)).finally(() => renderSettings())
+    }
+    const raRow = el('div', 'row'); raRow.append(ra)
+    keySecs.push(ksec(...rows), ksec(raRow))
   }
   const keyHelp = settingHelp('keyHelpCard', t('settings.keysAbout'), 'https://github.com/fl-grtg/typst-editor/blob/main/docs/usage/agents-and-mcp.md', t('settings.keysDocsLink'), t('settings.keysAboutText'), t('settings.keysAboutRole'), t('settings.keysAboutMode'))
   put('api', grp(t('settings.keys'), keyHelp, ...keySecs)) // keep key creation and the key list together
+  if (loginLinks === null) { if (!loginLinksLoading) loadLoginLinks() }
+  else if (loginLinks.length) { // links come from scripts/login_token.py, so the group only shows when one exists
+    const rows = loginLinks.map(l => {
+      const r = el('div', 'keyRow'), left = el('div', 'keyMain')
+      left.append(el('span', 'keyName', t('settings.loginLinkCreated', { date: shortD(l.created_at) })),
+        el('span', 'val keyMeta', l.last_used ? t('settings.lastUsed', { date: shortD(l.last_used) }) : t('settings.neverUsed')))
+      const rb = el('button', 'btnSecondary', t('settings.revokeKey')); rb.type = 'button'
+      rb.onclick = e => {
+        e.stopPropagation()
+        if (rb.disabled) return; rb.disabled = true
+        api('DELETE', '/api/login-links/' + encodeURIComponent(l.id)).then(() => { loginLinks = (loginLinks || []).filter(x => x.id !== l.id) })
+          .catch(err => settingsError(err.message)).finally(() => renderSettings())
+      }
+      r.append(left, rb)
+      return r
+    })
+    put('api', grp(t('settings.loginLinks'), sec(el('div', 'val', t('settings.loginLinksHint'))), sec(...rows)))
+  }
   const sSecs = []
   if (sessList === null) {
     sSecs.push(sec(el('div', null, sessLoading ? t('settings.loading') : '')))
@@ -544,7 +547,7 @@ $('avPick').onchange = () => { // square, AV_SIZE, center
     const s = Math.min(im.width, im.height)
     c.getContext('2d').drawImage(im, (im.width - s) / 2, (im.height - s) / 2, s, s, 0, 0, AV_SIZE, AV_SIZE)
     api('POST', '/api/me/avatar', { img: c.toDataURL('image/png') })
-      .then(() => { avatarV++; paintMe(); renderPeers(); renderSettings() })
+      .then(() => { ownAvatar = { user, has: true }; avatarV++; paintMe(); renderPeers(); renderSettings() })
       .catch(e => settingsError(e.message))
     URL.revokeObjectURL(im.src)
   }
@@ -773,7 +776,7 @@ try { // the editor view: a reader scroll moves the preview in step, not only th
   }, { passive: true })
 } catch (e) {}
 let syncEdT = 0
-function syncEdTab() { return !!activeFile && !window.changeSession && /.typ$/i.test(activeFile) } // an included chapter is on the page too: its own text can follow the reading point
+function syncEdTab() { return !!activeFile && !window.changeSession && /\.typ$/i.test(activeFile) } // an included chapter is on the page too: its own text can follow the reading point
 function queueSyncEd() { // preview scroll -> editor view: throttled, never moves the cursor
   if (!followAll || !docId || tplName || (activeFile && !syncEdTab())) return
   if (syncEdT) return
@@ -812,16 +815,16 @@ function syncToEd() {
   const at = pvSecAtY(pi, frac * vh), line = pvPageHint(pi, cm.state.doc.lines || 1, pvTexts.length, at, frac)
   const rx = (syncEdX >= 0 ? syncEdX : 0.5) * vw, ry = frac * vh
   const row = it => Math.round(Math.max(0, Math.abs(it.y - ry) - (it.h || 10) / 2) / 4) // the line at the reading point first: a short left-aligned line must not lose to the line above that spans the middle
-  const near = items.filter(it => /\p{L}/u.test(it.s || '')).map(it => ({ it, d: pvItemDist(it, rx, ry, 1, 1) })).sort((a, b) => row(a.it) - row(b.it) || a.d - b.d) // no running header/footer, no needle-less lone letters
-    .filter(({ it }) => it.y >= vh * 0.05 && it.y <= vh * 0.95
-      && (syncText(it.s || '').length >= 4 || pvBlockLines(items, it).length > 1)).slice(0, 3)
-  const M = smMap()
-  for (const { it } of near) { // real text under the reading point: exact, even inside large figures
-    const tk = smTokenAt(M, pi, items.indexOf(it), 0), res = tk && M.own[tk.ti] ? smWordAt(M, tk.ti, 0) : null // reading follow: owned words only, generated text has no line of its own
-    if (!res || res.key !== (activeFile || '')) continue
-    const pos = res.at, ln = cm.state.doc.lineAt(Math.min(pos, cm.state.doc.length)).number, sec = pvSecAtLine(ln)
-    if (!sec ? (fileTab || pi === 0 || !pvSections().length) : sec.page <= pi && pi <= sec.endPage) { smoothFollow(cm.scrollDOM, cmTop(pos)); return } // no heading with a page at all: any page's text may name its line // another page's text (header, repeated title): not this spot
+  const key = activeFile || ''
+  const dist = it => Math.max(0, it.x0 - rx, rx - it.x0 - (it.w || 0)) + Math.max(0, Math.abs(it.y - ry) - (it.h || 10) / 2)
+  const near = items.filter(it => it.src && it.src.key === key && /\p{L}/u.test(it.s || '') && it.y >= vh * 0.05 && it.y <= vh * 0.95) // no running header/footer
+    .sort((a, b) => row(a) - row(b) || dist(a) - dist(b)).slice(0, 3)
+  const follow = pos => { // another page's text (header, repeated title) is not this spot
+    const ln = cm.state.doc.lineAt(Math.min(pos, cm.state.doc.length)).number, sec = pvSecAtLine(ln)
+    if (!(sec ? sec.page <= pi && pi <= sec.endPage : fileTab || pi === 0 || !pvSections().length)) return false // no heading with a page at all: any page's text may name its line
+    smoothFollow(cm.scrollDOM, cmTop(pos)); return true
   }
+  for (const it of near) if (follow(it.src.at)) return
   if (fileTab && !at.sec) return // main-document text at the reading point: the chapter tab stays where it is
   smoothFollow(cm.scrollDOM, cmTop(posOfLine(getT(), line)))
 }
@@ -856,12 +859,11 @@ $('preview').addEventListener('click', async e => { // preview -> editor: the wo
   if (!items.length && !pvTextDone[pi]) return // render between reset and swap: the old canvas has no anchors yet
   const r = cv.getBoundingClientRect()
   const x = e.clientX - r.left, y = e.clientY - r.top
-  const vw = (items[0] && items[0].vw) || cv.width || 1
   const vh = (items[0] && items[0].vh) || cv.height || 1
   syncEdOff = Math.max(1 - pv.clientHeight / 2, Math.min(pv.clientHeight / 2 - 1, e.clientY - (pv.getBoundingClientRect().top + pv.clientHeight / 2)))
   syncEdX = x / (r.width || 1) // the clicked column keeps owning follow on two-column pages
   if (await spClick(pi, x, y, r.width, r.height)) return // exact: the compiler knows which letter it put there
-  if (await smClick(pi, items, x, y, r.width / vw, r.height / vh, r.width, r.height, cv) || activeFile) return
+  if (activeFile) return
   const at = pvSecAtY(pi, y / (r.height || 1) * vh) // a page without text (pagebreaks, a full-page drawing): the section it belongs to
   if (at && at.sec) jumpPos(posOfLine(getT(), at.sec.line))
 })
@@ -870,23 +872,12 @@ $('followBtn').onclick = () => { followAll = !followAll; lsSet('typst_follow_all
 applySyncBtn() // F25: persisted follow state on boot
 applyFollowBtn()
 try { updPos() } catch (e) {} // F24: status filled before first keystroke
-function fitPv() { // fit paper exactly to preview width, centered via margin
-  const c = document.querySelector('#preview canvas')
-  const avail = $('preview').clientWidth - 32
-  if (c && avail > 0) {
-    pvZoom = Math.max(PV_MIN, Math.min(PV_MAX, Math.round(avail / (c.width / 2) * 100)))
-    applyPv(); saveSet()
-  }
-}
 function sizeCanvas(c) { // CSS width from zoom only, never touch backing (canvas.width)
-  if (c.closest('.pvPage')) { if (c.closest('.pvPage').dataset.done) pvFitCanvas(c); return }
-  c.style.width = (c.width / (+c.dataset.s || 2) * pvZoom / 100) + 'px'
-  c.style.maxWidth = document.body.classList.contains('read') ? (8.2 * pvZoom) + 'px' : 'none' // none: zoom may exceed container, preview scrolls
-  c.style.height = 'auto'
+  const slot = c.closest('.pvPage')
+  if (slot?.dataset.done) pvFitCanvas(c)
 }
 $('zMinus').onclick = () => stepPv(-PV_STEP)
 $('zPlus').onclick = () => stepPv(PV_STEP)
-$('fitBtn').onclick = fitPv
 applyEd() // apply saved font at once
 applyPv()
 updExports()

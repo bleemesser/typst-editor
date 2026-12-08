@@ -1,5 +1,5 @@
 // downloads: source as .typ, preview as PDF; server options (standard/pages/ppi) with client fallback
-const dlName = ext => (($('title').textContent || t('downloads.untitled')).replace(/[^\p{L}\p{N}._-]+/gu, '_')) + ext // unicode names kept, rest _
+const dlName = ext => ((docTitle || $('title').textContent || t('downloads.untitled')).replace(/[^\p{L}\p{N}._-]+/gu, '_')) + ext // unicode names kept, rest _
 const dlBlob = (blob, name) => {
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob); a.download = name; a.click()
@@ -27,6 +27,14 @@ function expMsg(raw) { // {"detail": "..."} or {"detail": {"message": ...}} -> r
   } catch (e) { return raw.slice(0, 160) }
 }
 const DL_PNG_PPP = 2 // 144 dpi, whatever the preview zoom
+function expPagesError(spec, total) { // '' when the page list is valid, else a message for the dialog
+  if (!spec) return ''
+  const parts = spec.split(',').map(x => x.trim())
+  if (parts.some(x => !/^\d+(\s*-\s*\d*)?$/.test(x))) return t('downloads.expPagesBad')
+  const nums = parts.flatMap(x => x.split('-').map(n => n.trim()).filter(Boolean).map(Number))
+  if (nums.some(n => n < 1) || total && nums.some(n => n > total)) return t('downloads.expPagesRange', { n: total || 1 })
+  return ''
+}
 async function dlPngClient() { // page currently in view, rendered by the engine
   if (!docId) return
   const doc = docId, epoch = openN, filename = dlName('.png')
@@ -70,6 +78,68 @@ async function dlPdfClient() {
     dlBlob(new Blob([pdf], { type: 'application/pdf' }), name)
   } catch (e) { toast(t('downloads.pdfError', { msg: e.message })) }
 }
+const EXP_STD = [ // [group, [[value, label, hint]]]: values are the server's pdf_standard codes
+  ['', [['none', 'downloads.stdNone', 'downloads.stdNoneHint']]],
+  ['downloads.grpVersion', [['1.7', 'downloads.std17', 'downloads.std17Hint'], ['2.0', 'downloads.std20', 'downloads.std20Hint']]],
+  ['downloads.grpArchive', [['a-1b', 'downloads.stdA1b', 'downloads.stdA1bHint'], ['a-2b', 'downloads.stdA2b', 'downloads.stdA2bHint'], ['a-3b', 'downloads.stdA3b', 'downloads.stdA3bHint'],
+    ['a-2u', 'downloads.stdA2u', 'downloads.stdA2uHint'], ['a-3u', 'downloads.stdA3u', 'downloads.stdA3uHint']]],
+  ['downloads.grpAccessible', [['ua-1', 'downloads.stdUa1', 'downloads.stdUa1Hint']]],
+]
+const EXP_PPI = [['', [['', 'downloads.ppiNone', 'downloads.ppiNoneHint'], ['72', 'downloads.ppi72', 'downloads.ppiServerHint'], ['144', 'downloads.ppi144', 'downloads.ppiServerHint'],
+  ['200', 'downloads.ppi200', 'downloads.ppiServerHint'], ['300', 'downloads.ppi300', 'downloads.ppiServerHint']]]]
+function expChoice(id, label, groups, value, onChange) { // listbox button: readable labels, a hint under it, no native menu
+  const wrap = el('div', 'expChoice'), btn = el('button', 'expChoiceBtn'), list = el('div', 'expList'), hint = el('div', 'expHint')
+  btn.type = 'button'; btn.id = id; btn.setAttribute('aria-haspopup', 'listbox'); btn.setAttribute('aria-expanded', 'false')
+  list.id = id + 'List'; list.setAttribute('role', 'listbox'); list.setAttribute('aria-label', label); list.tabIndex = -1; list.hidden = true
+  hint.id = id + 'Hint'; btn.setAttribute('aria-describedby', hint.id)
+  const opts = []
+  for (const [group, rows] of groups) {
+    const box = group ? el('div', 'expGroup') : list
+    if (group) { box.setAttribute('role', 'group'); const head = el('div', 'expGroupHead', t(group)); head.id = id + '-' + opts.length; box.setAttribute('aria-labelledby', head.id); box.append(head); list.append(box) }
+    for (const [v, key, hintKey] of rows) {
+      const o = el('div', 'expOpt', t(key)); o.setAttribute('role', 'option'); o.id = id + '-o' + opts.length; o.dataset.value = v
+      o.onmousedown = e => e.preventDefault()
+      o.onclick = () => { pick(v); shut(true) }
+      box.append(o); opts.push({ v, key, hintKey, o })
+    }
+  }
+  let cur = value, active = 0
+  const pick = v => {
+    cur = v
+    const it = opts.find(x => x.v === v)
+    btn.textContent = t(it.key); btn.dataset.value = v
+    hint.textContent = t(it.hintKey)
+    opts.forEach(x => x.o.setAttribute('aria-selected', String(x.v === v)))
+    onChange(v)
+  }
+  const mark = i => { active = (i + opts.length) % opts.length; opts.forEach((x, j) => x.o.classList.toggle('on', j === active)); list.setAttribute('aria-activedescendant', opts[active].o.id); opts[active].o.scrollIntoView({ block: 'nearest' }) }
+  const place = () => { // fixed: the popover scrolls and would clip a list inside it
+    const r = btn.getBoundingClientRect(), top = r.bottom + 4
+    list.style.left = r.left + 'px'; list.style.top = top + 'px'; list.style.width = Math.max(r.width, 240) + 'px'
+    list.style.maxHeight = Math.max(160, Math.min(380, innerHeight - top - 12)) + 'px'
+  }
+  const open = () => { list.hidden = false; place(); btn.setAttribute('aria-expanded', 'true'); mark(opts.findIndex(x => x.v === cur)); list.focus() }
+  const shut = refocus => { if (list.hidden) return; list.hidden = true; btn.setAttribute('aria-expanded', 'false'); if (refocus) btn.focus() }
+  btn.onclick = () => list.hidden ? open() : shut(true)
+  btn.onkeydown = e => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); open() } }
+  list.onkeydown = e => {
+    const k = e.key
+    if (k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); mark(active + (k === 'ArrowDown' ? 1 : -1)) }
+    else if (k === 'Home' || k === 'End') { e.preventDefault(); mark(k === 'Home' ? 0 : opts.length - 1) }
+    else if (k === 'Enter' || k === ' ') { e.preventDefault(); pick(opts[active].v); shut(true) }
+    else if (k === 'Tab') shut(false)
+  }
+  list.onblur = () => setTimeout(() => { if (!list.contains(document.activeElement)) shut(false) }, 0)
+  list.closeChoice = () => shut(true)
+  wrap.append(btn, list, hint)
+  pick(value)
+  return wrap
+}
+document.addEventListener('keydown', e => { // capture, before the global Escape: an open list closes alone, the popover stays
+  const list = e.key === 'Escape' && document.activeElement?.closest?.('.expList')
+  if (!list || list.hidden) return
+  e.preventDefault(); e.stopImmediatePropagation(); list.closeChoice()
+}, true)
 function openExportDlg(fmt) { // compact popover under Export: server compile, client fallback on plain settings
   if (!docId) return
   const p = $('exportPop')
@@ -87,29 +157,11 @@ function openExportDlg(fmt) { // compact popover under Export: server compile, c
   const lbFor = (key, id) => { const lb = el('label', null, t(key)); lb.htmlFor = id; p.appendChild(lb) }
   if (fmt === 'pdf') {
     lbFor('downloads.expStandard', 'expStd')
-    const sel = document.createElement('select')
-    sel.id = 'expStd'
-    sel.setAttribute('aria-label', t('downloads.expStandard'))
-    for (const v of ['none', '1.7', '2.0', 'a-1b', 'a-2b', 'a-3b', 'a-2u', 'a-3u', 'ua-1']) {
-      const o = document.createElement('option')
-      o.value = v; o.textContent = v === 'none' ? t('downloads.expNone') : v
-      sel.appendChild(o)
-    }
-    sel.onchange = () => { std = sel.value }
-    p.appendChild(sel)
+    p.appendChild(expChoice('expStd', t('downloads.expStandard'), EXP_STD, 'none', v => { std = v }))
   }
   if (fmt === 'png') {
     lbFor('downloads.expPpi', 'expPpi')
-    const sel = document.createElement('select')
-    sel.id = 'expPpi'
-    sel.setAttribute('aria-label', t('downloads.expPpi'))
-    for (const v of ['', '72', '144', '200', '300']) {
-      const o = document.createElement('option')
-      o.value = v; o.textContent = v === '' ? t('downloads.expNone') : v
-      sel.appendChild(o)
-    }
-    sel.onchange = () => { ppi = +sel.value || 0 }
-    p.appendChild(sel)
+    p.appendChild(expChoice('expPpi', t('downloads.expPpi'), EXP_PPI, '', v => { ppi = +v || 0 }))
   }
   lbFor('downloads.expPages', 'expPages')
   const pg = document.createElement('input')
@@ -117,10 +169,16 @@ function openExportDlg(fmt) { // compact popover under Export: server compile, c
   pg.type = 'text'; pg.placeholder = t('downloads.expPagesPh'); pg.setAttribute('aria-label', t('downloads.expPages')); pg.maxLength = 40
   pg.oninput = () => { pages = pg.value.trim() }
   p.appendChild(pg)
+  const err = el('div', 'expErr'); err.id = 'expErr'; err.setAttribute('role', 'alert'); err.hidden = true
+  pg.setAttribute('aria-describedby', err.id)
+  p.appendChild(err)
   const act = el('div', 'expAct')
   const yes = el('button', 'primary', t('downloads.expGo')); yes.type = 'button'
   const fallback = { pdf: dlPdfClient, png: dlPngClient, svg: dlSvgClient }[fmt]
   yes.onclick = async () => {
+    const bad = expPagesError(pages, pvSlots.filter(s => s.isConnected).length)
+    err.textContent = bad; err.hidden = !bad; pg.setAttribute('aria-invalid', String(!!bad))
+    if (bad) { pg.focus(); return }
     if ((fmt !== 'pdf' || std === 'none') && !ppi && !pages) { done(); fallback(); return } // plain: instant client path, no server round-trip
     yes.disabled = true
     try {
@@ -144,8 +202,8 @@ function openExportDlg(fmt) { // compact popover under Export: server compile, c
 $('dlPng').onclick = e => { e?.stopPropagation?.(); openExportDlg('png') }
 $('dlSvg').onclick = e => { e?.stopPropagation?.(); openExportDlg('svg') }
 $('dlTyp').onclick = () => {
-  if (!docId && !tplName) return
-  if (docId && activeFile && !TEXT_EXT.test(activeFile)) {
+  if (!tabHost() && !tplName) return
+  if (tabHost() && activeFile && !TEXT_EXT.test(activeFile)) {
     const session = window.changeSession, proposed = session?.files.get(sessionKey(sessionCurrent()))
     if (proposed) {
       const bytes = sessionBytes(proposed, session.original)
@@ -164,13 +222,9 @@ setInterval(() => { // heals sets without input event (extensions, autofill): te
 }, SAVE_MS)
 
 $('dlZip').onclick = async () => {
-  if (!docId || tplName) return
+  if (!tabHost() || tplName) return
   try {
-    if (!await flushTab() || !await flushTpl()) return
-    if (!docProject) return await expServer('zip', {})
-    const project = docProject
-    const response = await fetch(`/api/projects/${project}/export-zip`)
-    if (!response.ok) throw new Error(expMsg(await response.text()))
-    dlBlob(await response.blob(), (projects.find(p => p.id === project)?.title || 'project') + '.zip')
+    if (!docProject) { if (await flushTab() && await flushTpl()) await expServer('zip', {}); return }
+    await downloadProjectZip(projects.find(p => p.id === docProject) || { id: docProject, title: '' })
   } catch (e) { toast(e.message) }
 }

@@ -19,7 +19,7 @@ async function formatDoc(quiet) { // whole doc, one undo step; never throws (sav
   const cur = getT(), doc = docId, tpl = tplName, key = activeFile, epoch = openN
   if (!cur.trim()) return false // blank stays blank (typstyle would add a newline)
   if (/\.json$/i.test(tplName || tabName(activeFile))) {
-    try { const out = JSON.stringify(JSON.parse(cur), null, 2) + '\n'; if (out !== cur) cm.dispatch({ changes: { from: 0, to: cur.length, insert: out }, userEvent: 'input' }); return true } catch (e) { toast(t('editor.formatFail', { msg: e.message })); return false }
+    try { const out = JSON.stringify(JSON.parse(cur), null, 2) + '\n'; if (out !== cur) cm.dispatch({ changes: minimalChanges(cur, out), userEvent: 'input' }); return true } catch (e) { toast(t('editor.formatFail', { msg: e.message })); return false }
   }
   let bg
   try { bg = await fmtLoad() } catch (e) { if (!quiet) toast(t('editor.formatFail', { msg: e.message })); return false }
@@ -27,9 +27,7 @@ async function formatDoc(quiet) { // whole doc, one undo step; never throws (sav
   let out
   try { out = bg.format(cur, {}) } catch (e) { if (!quiet) toast(t('editor.formatFail', { msg: e.message })); return false }
   if (out === cur) { if (!quiet) toast(t('editor.formatClean')); return true }
-  const m = diffMap(cur, out), sel = cm.state.selection.main // cursor follows its text (same mapper as remote sync)
-  cm.dispatch({ changes: { from: 0, to: cur.length, insert: out }, userEvent: 'input',
-    selection: { anchor: Math.min(m(sel.anchor, false), out.length), head: Math.min(m(sel.head, true), out.length) } })
+  cm.dispatch({ changes: minimalChanges(cur, out), userEvent: 'input' })
   cm.focus()
   if (!quiet) toast(t('editor.formatDone'))
   return true
@@ -53,6 +51,7 @@ function formatSettingsSec() { // settings group section: format on save (toolba
   const fb = document.createElement('button')
   fb.id = 'fmtDoc'
   fb.setAttribute('aria-label', t('editor.formatDoc')); fb.title = t('editor.formatDocT')
+  fb.dataset.i18nAria = 'editor.formatDoc'; fb.dataset.i18nTitle = 'editor.formatDocT'
   fb.innerHTML = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M5.5 8h8M2.5 12h11"/></svg>'
   fb.onclick = () => formatDoc(false)
   tools.querySelector('.fmt.last').append(fb)
@@ -67,7 +66,7 @@ function formatSettingsSec() { // settings group section: format on save (toolba
   const inner = saveNow // format on save: format first, then the regular save (failure still saves unformatted)
   saveNow = async (force, auto) => {
     const doc = docId, tpl = tplName, key = activeFile, epoch = openN
-    if (fmtSaveOn() && docId && !tplName && !activeFile && docRole !== 'reviewer' && !openedTrashed) {
+    if (fmtSaveOn() && docId && !tplName && !activeFile && docRole !== 'reviewer' && !openedTrashed && !window.suggestionDraft && !window.changeSession) {
       try { await formatDoc(true) } catch (e) {}
     }
     if (doc !== docId || tpl !== tplName || key !== activeFile || epoch !== openN) return false

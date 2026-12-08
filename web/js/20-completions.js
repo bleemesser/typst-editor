@@ -342,7 +342,7 @@ let errTipEl = null // full-line error tooltip: manual div (no aim needed, works
 let errTipHover = null // message under the mouse, or null
 function errTipHide() { if (errTipEl) { errTipEl.remove(); errTipEl = null } }
 function errTipPlace(msg, x, yBottom) {
-  if ($('cmWrap').hidden || !cm.hasFocus || $('pop').style.display !== 'none') { errTipHide(); return }
+  if ($('cmWrap').hidden || $('pop').style.display !== 'none') { errTipHide(); return }
   if (!errTipEl) {
     errTipEl = document.createElement('div')
     errTipEl.className = 'typ-hover err'

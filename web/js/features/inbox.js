@@ -17,9 +17,18 @@ function paintInboxBadge() {
 }
 const ICO_COMMENT = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3h11v7h-5.5L4.5 13v-3H2.5z"/></svg>'
 const ICO_SHARE_IN = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="5" r="2.3"/><path d="M1.8 13c.3-2.2 1.9-3.5 3.7-3.5s3.4 1.3 3.7 3.5"/><path d="M11.5 5.2v4M9.5 7.2h4"/></svg>'
+const REVIEW_VERDICTS = { // the server stores "<verdict>: <title>" (services/change_packages.py), keyed here by its words
+  accepted: 'inbox.reviewedAccepted', partly_accepted: 'inbox.reviewedPartly', rejected: 'inbox.reviewedRejected',
+  partly_accepted_some_rejected: 'inbox.reviewedPartlyRejected', discarded: 'inbox.reviewedDiscarded',
+}
+function reviewedText(it) {
+  const cut = (it.text || '').indexOf(': '), key = cut > 0 && REVIEW_VERDICTS[it.text.slice(0, cut).split(/[ ,]+/).join('_')]
+  return key ? t(key, { actor: it.actor, project: it.project_title || '', title: it.text.slice(cut + 2) }) : it.text
+}
 function inboxText(it) {
   const v = { actor: it.actor, project: it.project_title || '', title: it.text }
-  return it.type === 'mention' ? t('inbox.mention', v)
+  return it.type === 'reviewed' ? reviewedText(it)
+    : it.type === 'mention' ? t('inbox.mention', v)
     : it.type === 'comment' ? t('inbox.comment', v)
     : it.type === 'share' ? t('inbox.share', v)
     : it.type === 'joined' ? t('inbox.joined', v)
@@ -132,9 +141,10 @@ async function openProjectChanges(pid, name = '') { // everything that changed s
 // --- watch level per project: bell on the project row, small check-mark menu (like GitHub "Watch") ---
 let watchLevels = {} // project id -> 'mentions' | 'proposals' | 'all' (missing = default)
 const WATCH_DEFAULT = 'proposals'
-const ICO_BELL = svgI('<path d="M8 2.2a4 4 0 0 0-4 4c0 3-1.5 4.3-1.5 4.3h11S12 9.2 12 6.2a4 4 0 0 0-4-4z"/><path d="M6.5 13a1.5 1.5 0 0 0 3 0"/>')
-const ICO_BELL_ALL = svgI('<path d="M8 2.2a4 4 0 0 0-4 4c0 3-1.5 4.3-1.5 4.3h11S12 9.2 12 6.2a4 4 0 0 0-4-4z" fill="currentColor"/><path d="M6.5 13a1.5 1.5 0 0 0 3 0"/>')
-const ICO_BELL_OFF = svgI('<path d="M8 2.2a4 4 0 0 0-4 4c0 3-1.5 4.3-1.5 4.3h11S12 9.2 12 6.2a4 4 0 0 0-4-4z"/><path d="M6.5 13a1.5 1.5 0 0 0 3 0"/><path d="M2 2l12 12"/>')
+const BELL = '<path d="M8 2.2a4 4 0 0 0-4 4c0 3-1.5 4.3-1.5 4.3h11S12 9.2 12 6.2a4 4 0 0 0-4-4z"', BELL_CLAPPER = '<path d="M6.5 13a1.5 1.5 0 0 0 3 0"/>'
+const ICO_BELL = svgI(`${BELL}/>${BELL_CLAPPER}`)
+const ICO_BELL_ALL = svgI(`${BELL} fill="currentColor"/>${BELL_CLAPPER}`)
+const ICO_BELL_OFF = svgI(`${BELL}/>${BELL_CLAPPER}<path d="M2 2l12 12"/>`)
 const watchIcon = l => l === 'all' ? ICO_BELL_ALL : l === 'mentions' ? ICO_BELL_OFF : ICO_BELL
 const watchLabel = l => l === 'all' ? t('inbox.lvlAll') : l === 'mentions' ? t('inbox.lvlMentions') : t('inbox.lvlProposals')
 const watchSub = l => l === 'all' ? t('inbox.lvlAllSub') : l === 'mentions' ? t('inbox.lvlMentionsSub') : t('inbox.lvlProposalsSub')
@@ -198,7 +208,14 @@ function openWatchBox(p, btn) {
     if (bell && bell.dataset && 'watchBtn' in bell.dataset) return // the bell's click toggles; pointerdown must not pre-close
     if (!box.contains(e.target)) closeWatchBox()
   }
-  const esc = e => { if (e.key === 'Escape') { e.stopPropagation(); closeWatchBox(true) } }
+  const esc = e => {
+    if (e.key === 'Escape') { e.stopPropagation(); closeWatchBox(true); return }
+    const items = [...box.querySelectorAll('.wItem')], at = items.indexOf(document.activeElement)
+    if (at < 0 || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    e.preventDefault(); e.stopPropagation() // menu keys: roving focus over the three levels
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : (at + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+    items[next].focus()
+  }
   box._watchCleanup = () => {
     document.removeEventListener('pointerdown', off, true)
     document.removeEventListener('keydown', esc, true)

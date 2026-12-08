@@ -32,7 +32,7 @@ function loadZoteroStatus(force = false) {
 function projectZoteroLink(projectId, path) {
   if (!projectId || !path || typeof projects === 'undefined') return null
   const p = projects.find(x => x.id === projectId)
-  return p?.files?.find(f => f.path === path)?.zotero || null
+  return p ? projectEntries(p).files.find(f => f.path === path)?.zotero || null : null
 }
 window.projectZoteroLink = projectZoteroLink
 
@@ -41,7 +41,6 @@ function zoteroLinkLabel(link) { // personal or group library at a glance, then 
   const lib = link.library_type === 'group' ? t('zotero.groupLibrary', { name: link.library_name }) : link.linked_by === user ? t('zotero.myLibrary') : t('zotero.personalLibrary', { name: link.linked_by })
   return link.collection_name ? `${lib} / ${link.collection_name}` : lib
 }
-window.zoteroLinkLabel = zoteroLinkLabel
 const zoteroError = link => link?.last_error === 'local_changes' ? t('zotero.errLocalChanges') : link?.last_error || ''
 function zoteroLinkTitle(link) { // source, last sync and the error of a linked file: sidebar badge and toolbar button
   const parts = [t('zotero.linkedBadge', { source: zoteroLinkLabel(link) })]
@@ -181,7 +180,6 @@ function zoteroSettingsView() {
   sec.appendChild(form)
   return wrap
 }
-window.zoteroSettingsView = zoteroSettingsView
 
 function openZoteroModal(title, contentEl, opts = {}) {
   const prev = document.activeElement
@@ -212,16 +210,24 @@ function openZoteroModal(title, contentEl, opts = {}) {
     if (prev && document.contains(prev)) prev.focus?.()
     opts.onClose?.()
   }
+  const focusables = () => [...card.querySelectorAll('button,input,select,textarea,a[href],[tabindex]:not([tabindex="-1"])')].filter(x => !x.disabled && x.getClientRects().length)
   const onKey = e => {
-    if (e.key === 'Escape' && $('modal')?.style.display === 'none') {
+    if ($('modal')?.style.display !== 'none') return
+    if (e.key === 'Escape') {
       e.preventDefault()
       e.stopPropagation()
       close()
+    } else if (e.key === 'Tab') { // focus stays inside the dialog
+      const f = focusables(), i = f.indexOf(document.activeElement)
+      if (!f.length) return
+      if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus() }
+      else if (!e.shiftKey && (i < 0 || i === f.length - 1)) { e.preventDefault(); f[0].focus() }
     }
   }
   addEventListener('keydown', onKey, true)
   closeBtn.onclick = close
   overlay.onclick = e => { if (e.target === overlay) close() }
+  setTimeout(() => { if (!closed && !card.contains(document.activeElement)) (focusables().find(x => x !== closeBtn) || closeBtn).focus() }, 0)
   return { overlay, card, close }
 }
 
@@ -359,7 +365,7 @@ async function syncZoteroFile(projectId, path, replace = false) { // replace: Zo
     const confirmed = async (head, version) => await ask(head, { noInput: true, danger: true, ok: t('zotero.overwrite') }) ? send({ force: true, version }) : null
     let res
     if (replace) { // the server only replaces the version the user saw when confirming
-      const readVer = () => (docProject === projectId && lastFiles.find(f => f.path === path)?.version) || projects.find(p => p.id === projectId)?.files?.find(f => f.path === path)?.version || ''
+      const readVer = () => (docProject === projectId && lastFiles.find(f => f.path === path)?.version) || (x => x && projectEntries(x).files.find(f => f.path === path)?.version)(projects.find(p => p.id === projectId)) || ''
       let version = readVer()
       if (!version) { await sidebarFresh().catch(() => {}); version = readVer() }
       res = await confirmed(t('zotero.forceConfirm', { path }), version)
@@ -411,7 +417,6 @@ async function unlinkZoteroFile(projectId, path) {
     toast(e.message, null, null, 5000, 'error')
   }
 }
-window.unlinkZoteroFile = unlinkZoteroFile
 
 async function openZoteroSyncSettings(projectId, path) { // how one linked file syncs: only the member whose key it uses may change it
   const link = projectZoteroLink(projectId, path)
@@ -451,7 +456,6 @@ async function openZoteroSyncSettings(projectId, path) { // how one linked file 
     toast(t('zotero.settingsSaved'))
   } catch (e) { toast(e.message, null, null, 5000, 'error') }
 }
-window.openZoteroSyncSettings = openZoteroSyncSettings
 window.zoteroMenuItems = (projectId, path) => { // the Zotero actions of a linked file besides the sync itself (its own button)
   const link = projectZoteroLink(projectId, path)
   return link ? [

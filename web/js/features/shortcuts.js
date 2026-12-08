@@ -40,11 +40,13 @@ const scTyping = (target = document.activeElement) => scInField(target) || !!(ta
 const scAltGr = e => !!(e.getModifierState && e.getModifierState('AltGraph')) // AltGr types characters; never record or match it
 const scPlain = e => !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey // no modifier at all
 const scModalOpen = () => { const m = $('modal'); return !!m && m.style.display !== 'none' } // shared helper: keeps .style. off the registry lines (the i18n scan skips those whole lines)
+let scEscTab = false // Escape in the editor: the next Tab or Shift+Tab moves focus instead of indenting
 
 const SC_ACTIONS = [
   // General: app-wide navigation and dialogs
   { id: 'nextTab', cat: 'general', label: 'shortcuts.nextTab', def: 'mod+alt+pagedown', run: () => { if (!scAppOn()) return false; cycleTab(1); return true } },
   { id: 'prevTab', cat: 'general', label: 'shortcuts.prevTab', def: 'mod+alt+pageup', run: () => { if (!scAppOn()) return false; cycleTab(-1); return true } },
+  { id: 'quickOpen', cat: 'general', label: 'nav.quickOpen', def: 'mod+p', typing: true, run: () => { if (!scAppOn() || scModalOpen()) return false; openQuickOpen(); return true } },
   { id: 'openHelp', cat: 'general', label: 'shortcuts.openHelp', def: '?', when: () => scAppOn() && !scInField() && !cm.hasFocus && !scModalOpen() && !$('keySecret'), run: () => { openHelp(); return true } },
   { id: 'closeLayer', cat: 'general', label: 'shortcuts.closeLayer', def: 'escape', typing: true, run: () => scCloseLayer() },
   // Editor: documents, find and formatting
@@ -61,12 +63,7 @@ const SC_ACTIONS = [
   { id: 'dedent', cat: 'editor', label: 'shortcuts.dedent', def: 'shift+tab', typing: true, when: () => cm.hasFocus && !cm.state.readOnly, run: () => prevSnippetField(cm) || indentLess(cm) },
   { id: 'zoomIn', cat: 'preview', label: 'shortcuts.zoomIn', def: 'mod+plus', run: () => { if (!scAppOn()) return false; stepPv(PV_STEP); return true } },
   { id: 'zoomOut', cat: 'preview', label: 'shortcuts.zoomOut', def: 'mod+minus', run: () => { if (!scAppOn()) return false; stepPv(-PV_STEP); return true } },
-  { id: 'zoomReset', cat: 'preview', label: 'shortcuts.zoomReset', def: 'mod+0', run: () => {
-    if (!scAppOn()) return false
-    if (typeof pvModeSet === 'function') pvModeSet('pct')
-    pvZoom = 110; applyPv(); saveSet()
-    return true
-  } },
+  { id: 'zoomReset', cat: 'preview', label: 'shortcuts.zoomReset', def: 'mod+0', run: () => { if (!scAppOn()) return false; pvZoomReset(); return true } },
 ]
 
 const SC_RESERVED = new Set((SC_MAC
@@ -469,7 +466,7 @@ function scEditorTab(combo) { // editor keeps Tab/Shift-Tab when the registry bi
 }
 
 function scCloseLayer() {
-  if ($('keySecret')) return true // the one-time key dialog deliberately swallows Escape
+  if ($('keySecret')) { $('keySecret').querySelector('.keySecretClose')?.click(); return true }
   const search = $('setPop').querySelector('[data-shortcut-search]')
   if (search && document.activeElement === search && search.value) { // Esc clears the filter before closing settings
     search.value = ''
@@ -667,7 +664,10 @@ function shortcutSettingsView() {
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.isComposing) return
   if (scAltGr(e)) return // AltGr types characters, never fire a shortcut
-  if ($('keySecret')) return // the one-time key dialog owns the modal layer, including Escape
+  if ($('keySecret')) { // the one-time key dialog owns the modal layer: only Escape closes it
+    if (scPlain(e) && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); $('keySecret').querySelector('.keySecretClose')?.click() }
+    return
+  }
   const help = $('helpOverlay')
   if (help && help.style.display !== 'none') { // help is modal: only a bare Escape leaves it
     if (scPlain(e) && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeHelp() }
@@ -690,10 +690,18 @@ document.addEventListener('keydown', e => {
     if (e.ctrlKey || e.altKey || e.metaKey) return // the search input owns modified combos
     if (e.key !== 'Escape') return // plain keys are text and caret input, never shortcuts
   }
+  const escTab = scEscTab
+  scEscTab = false
+  if (scModalOpen() || document.querySelector('.zoteroOverlay')) { // a dialog owns the keyboard: only Escape closes it
+    if (scPlain(e) && e.key === 'Escape' && scCloseLayer()) { e.preventDefault(); e.stopPropagation() }
+    return
+  }
   if (scPlain(e) && e.key === 'Escape' && scCloseLayer()) { // Esc is a reserved escape hatch, even if closeLayer is rebound or cleared
     e.preventDefault(); e.stopPropagation()
     return
   }
+  if (e.key === 'Escape' && cm.hasFocus) scEscTab = true
+  if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey && cm.hasFocus && escTab) return
   for (const a of SC_ACTIONS) {
     const combo = scBinding(a.id)
     if (!combo || !scMatch(e, combo)) continue

@@ -1,3 +1,4 @@
+let sugStashT = 0, sugRestoreOffered = '', sugHintShown = '', sugPointedEditor = false
 function visibleChange(text) { // whitespace-only changes would render as an empty line
   return text.trim() ? text : text.replace(/ /g, '·').replace(/\t/g, '→').replace(/\n/g, '↵\n')
 }
@@ -128,6 +129,7 @@ function recordSuggestionEdit(changes, oldLen) {
   for (const range of draft.commentRanges.values()) { range.from = changes.mapPos(Math.max(0, Math.min(range.from, len)), -1); range.to = changes.mapPos(Math.max(0, Math.min(range.to, len)), 1) }
   closePop(true); queueRender(); paintOutline()
   queueMicrotask(() => { if (window.suggestionDraft === draft) { paintDraftSuggestions(); gutter(); paintSuggestionControls() } })
+  clearTimeout(sugStashT); sugStashT = setTimeout(() => { if (window.suggestionDraft === draft) stashSuggestionDraft() }, 400)
 }
 function openSuggestionBox(node) {
   const draft = window.suggestionDraft
@@ -243,11 +245,24 @@ function stashSuggestionDraft() {
   if (!draft) return true
   if (!draft.changed) { try { localStorage.removeItem(draftStashKey()) } catch (e) {}; try { delete (window.suggestionDraftMemory || {})[draftStashKey()] } catch (e) {}; return true }
   const snap = { base: draft.base, content: draft.view.state.doc.toString() }
-  try { localStorage.setItem(draftStashKey(), JSON.stringify(snap)); return true }
+  try { localStorage.setItem(draftStashKey(), JSON.stringify(snap)); draft.stashFailed = false; return true }
   catch (e) {
     try { (window.suggestionDraftMemory ||= {})[draftStashKey()] = snap } catch (e2) {}
-    toast(t('comments.draftSaveFailed')); return true
+    if (!draft.stashFailed) toast(t('comments.draftSaveFailed'))
+    draft.stashFailed = true; return true
   }
+}
+function hasSuggestionStash() {
+  try { const saved = JSON.parse(localStorage.getItem(draftStashKey()) || 'null'); return !!saved && typeof saved.base === 'string' && saved.base !== saved.content } catch (e) { return false }
+}
+const suggestionUsesProject = () => !!docProject && (docRole === 'owner' || projects.some(p => p.id === docProject && p.role !== 'guest')) // same choice as the pencil
+async function offerDraftRestore() { // a draft left unsent by a reload or a closed tab comes back when its document opens
+  const tag = docId + ':' + openN
+  if (!user || !docId || !synced || sugRestoreOffered === tag || activeFile || tplName || openedTrashed || window.suggestionDraft || window.changeSession || sessionStarting) return
+  sugRestoreOffered = tag
+  if (!suggestionUsesProject()) { if (hasSuggestionStash()) startSuggestionDraft(); return }
+  const saved = await readSessionDraft({ project: docProject, package: null }).catch(() => null)
+  if ((saved?.files?.length || saved?.comments?.length) && !saved.package && tag === docId + ':' + openN && !window.changeSession) startChangeSession().catch(e => toast(e.message))
 }
 async function startSuggestionDraft() {
   if (sessionStarting || window.changeSession || window.suggestionDraft || !docId || activeFile || tplName || openedTrashed) return
@@ -331,6 +346,7 @@ async function leaveSuggestionDraft() {
 }
 function paintSuggestionControls() {
   const toggle = $('suggestionToggle'), draft = window.suggestionDraft
+  if (docId && synced && sugRestoreOffered !== docId + ':' + openN) setTimeout(offerDraftRestore, 0)
   toggle.hidden = !docId || !!activeFile || !!tplName || openedTrashed
   toggle.classList.toggle('on', !!draft); toggle.setAttribute('aria-pressed', String(!!draft))
   toggle.disabled = !!draft?.busy || !!docId && !synced && !draft
@@ -356,3 +372,14 @@ function paintSuggestionControls() {
   }
 }
 addEventListener('pagehide', stashSuggestionDraft)
+document.addEventListener('pointerdown', e => { sugPointedEditor = cm.dom.contains(e.target) }, true)
+document.addEventListener('keydown', e => { // a reviewer typing into the read-only text: offer suggestion mode once per opened document
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.key.length !== 1 && !/^(Enter|Backspace|Delete)$/.test(e.key)) return
+  if (!cm.dom.contains(e.target) && !(e.target === document.body && sugPointedEditor)) return
+  if (!docId || activeFile || tplName || openedTrashed || docRole !== 'reviewer' || window.suggestionDraft || window.changeSession || cm.state.facet(EditorView.editable)) return
+  const toggle = $('suggestionToggle'), tag = docId + ':' + openN
+  if (sugHintShown === tag || toggle.hidden || toggle.disabled) return
+  sugHintShown = tag
+  toast(t('comments.reviewerTyped'), () => toggle.click(), t('comments.suggestStart'), 10000)
+})

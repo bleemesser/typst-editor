@@ -21,6 +21,8 @@
 #tools #fontBtn .aa .small { font-size: 10px; }
 #tools #imgBtn, #tools #tplBtn, #tools #symBtn, #tools #citeLibrary, #tools #colWrap { display: none !important; }
 #tools #fmtDoc { display: none; }
+#tools #suggestionToggle { gap: 5px; padding: 0 8px; }
+#tools #suggestionToggle .toolLbl { font-size: 12.5px; }
 #tools .colBtn { position: relative; width: 30px; height: 30px; flex: none; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; border-radius: var(--r-sm); color: var(--text); cursor: pointer; transition: background-color .12s ease; }
 #tools .colBtn:hover { background: var(--hover); }
 #tools .colBtn:active { background: var(--press); }

@@ -43,23 +43,26 @@ function paintFind(sel) { // hits blue, current orange; sel = also jump
   const q = $('fQ').value
   $('fN').textContent = findHits.length ? (findI >= 0 ? (findI + 1) + '/' + findHits.length : '' + findHits.length) : (q ? '0' : '')
 }
+const FIND_PAINT_CAP = 500
+function findScan(q, cap) { // [{a,b}], null for a bad regex. Literal search also runs as a regex over the original text, so offsets stay exact
+  let re
+  try { re = new RegExp(findRe ? q : q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), findCase ? 'g' : 'gi') } catch (e) { return null }
+  const hits = []
+  try {
+    for (const m of getT().matchAll(re)) {
+      if (hits.length >= cap) break
+      if (m[0].length) hits.push({ a: m.index, b: m.index + m[0].length })
+    } // zero-length matches skipped (matchAll steps on by itself, no hang)
+  } catch (e) { return null }
+  return hits
+}
 function markFind(sel = true) { // sel=false: recount only, never steal selection/scroll (typing beside an open find)
   findHits = []; findI = -1
   const q = $('fQ').value
   if (!q) { paintFind(false); return }
-  if (findRe) { // F10 regex: invalid pattern shows 'bad regex', never throws
-    let re
-    try { re = new RegExp(q, findCase ? 'g' : 'gi') } catch (e) { cm.dispatch({ effects: setFind.of(RangeSet.of([])) }); $('fN').textContent = t('find.badRegex'); return }
-    try {
-      for (const m of getT().matchAll(re)) {
-        if (m[0].length && findHits.length < 500) findHits.push({ a: m.index, b: m.index + m[0].length })
-      } // zero-length matches skipped (matchAll steps on by itself, no hang)
-    } catch (e) { $('fN').textContent = t('find.badRegex'); return }
-  } else {
-    const t = findCase ? getT() : getT().toLowerCase(), n = findCase ? q : q.toLowerCase()
-    let p = 0, hit
-    while ((hit = t.indexOf(n, p)) >= 0 && findHits.length < 500) { findHits.push({ a: hit, b: hit + q.length }); p = hit + q.length } // no overlap: else replace-all breaks transaction
-  }
+  const hits = findScan(q, FIND_PAINT_CAP)
+  if (!hits) { cm.dispatch({ effects: setFind.of(RangeSet.of([])) }); $('fN').textContent = t('find.badRegex'); return }
+  findHits = hits
   if (!findHits.length) { paintFind(false); return }
   if (!sel) { paintFind(false); return } // all blue, none current: cursor stays where the user works
   findI = findHits.findIndex(h => h.a >= cm.state.selection.main.head)
@@ -77,16 +80,17 @@ function doRep(all) {
   const q = $('fQ').value, r = $('fR').value
   if (!q || !findHits.length) return
   if (findI < 0 || findI >= findHits.length) { const hd = cm.state.selection.main.head; findI = findHits.findIndex(h => hd >= h.a && hd <= h.b); if (findI < 0) findI = findHits.findIndex(h => h.a >= hd); if (findI < 0) findI = 0 } // deselected by click: hit under cursor first, else nearest ahead
+  const hits = all ? findScan(q, Infinity) || [] : findHits // the painted list is capped, Replace All is not
   if (findRe) { // F10: regex replace, $1 groups supported (lookbehind across hit edges unsupported: silent no-op)
     let one
     try { one = new RegExp('^(?:' + q + ')$', (findCase ? '' : 'i') + 's') } catch (e) { return }
     const t = getT(), rep = h => t.slice(h.a, h.b).replace(one, r)
-    if (all) cm.dispatch({ changes: findHits.map(h => ({ from: h.a, to: h.b, insert: rep(h) })) })
+    if (all) cm.dispatch({ changes: hits.map(h => ({ from: h.a, to: h.b, insert: rep(h) })) })
     else { const h = findHits[findI], ins = rep(h); cm.dispatch({ changes: { from: h.a, to: h.b, insert: ins }, selection: { anchor: h.a + ins.length } }) }
   } else {
     const h = findHits[findI]
     cm.dispatch(all
-      ? { changes: findHits.map(x => ({ from: x.a, to: x.b, insert: r })) }
+      ? { changes: hits.map(x => ({ from: x.a, to: x.b, insert: r })) }
       : { changes: { from: h.a, to: h.b, insert: r }, selection: { anchor: h.a + r.length } })
   }
   markFind() // onEdit recounts anyway, here at once for counter
