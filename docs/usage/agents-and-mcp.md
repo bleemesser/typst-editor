@@ -33,7 +33,7 @@ Keys can be revoked at any time. The app keeps a log of the last 500 tool calls 
 | `direct` | Edits apply directly wherever the key's role allows it. |
 | `propose` | Changes to documents and files always become proposals. |
 
-Reviewer keys always create proposals. Creating projects, folders and personal templates is never turned into a proposal.
+Reviewer keys always create proposals. Creating projects, folders and snippets is never turned into a proposal.
 
 A key cannot create or switch to a key with more rights or a freer mode than its own.
 
@@ -96,9 +96,9 @@ The server describes its tools to the client. Overview:
 
 Agents address everything by path:
 
-- `/Project/Folder/Document` for a document (a document is its title).
+- `/Project/Folder/Title.typ` for a document. The path without `.typ` works too. `ls` marks the main document with `main: true`.
 - `/Project/img/logo.png` for a file.
-- `/Project/.proposals/` for proposal packages, `/.templates/` for personal templates, `/.trash/` for deleted items.
+- `/Project/.proposals/` for proposal packages, `/.templates/` for your snippets (personal modules), `/.trash/` for deleted items.
 - `Title@owner` for projects shared with you by another user.
 
 ## Limits

@@ -30,10 +30,10 @@
 Typst Editor is a browser-based workspace for Typst documents that several people work on at once. Edits sync live, and the PDF is compiled in your own browser with Typst as WebAssembly, so there is no compile service to run or trust. On the server it is a single process: FastAPI for the API, Yjs for sync, SQLite for storage, and no Node at runtime.
 
 - **Live editing and preview.** Everyone sees changes as they are typed, with presence indicators. The PDF rebuilds locally in each browser.
-- **Projects, not loose files.** A project is one file tree: several documents that compile independently from their folder, next to the modules, bibliographies, images and other files they use. Versions let you compare and roll back, and can be mirrored to a Git repository.
+- **Projects, not loose files.** A project is one file tree of `.typ` files, bibliographies, images and other files. The main document opens first, and other `.typ` files can have their own preview. The sidebar shows one project at a time: a project switcher, the file tree, and panels for search, snippets, shared projects and the trash. Versions let you compare and roll back, and can be mirrored to a Git repository.
 - **Roles and review.** Owners, editors and reviewers. Reviewers read, comment on lines, @-mention people and propose changes; owners and editors decide what gets accepted. Mentions and proposals arrive in an inbox.
 - **Export.** Each document as `.typ`, PDF, SVG or PNG, or a whole project as ZIP.
-- **Agent access.** API keys with their own role and mode (direct, proposal or automatic) and an MCP endpoint for Claude Code, OpenCode and similar clients. Agents work on paths like `/Project/Folder/Document`, edit the live text without disturbing people typing, hand in changes as proposal packages that humans accept hunk by hunk, and move big files through one-time curl links. A short skill lives in `skills/typst-editor`.
+- **Agent access.** API keys with their own role and mode (direct, proposal or automatic) and an MCP endpoint for Claude Code, OpenCode and similar clients. Agents work on paths like `/Project/Folder/Chapter.typ`, edit the live text without disturbing people typing, hand in changes as proposal packages that humans accept hunk by hunk, and move big files through one-time curl links. A short skill lives in `skills/typst-editor`.
 - **Built for self-hosting.** Invite-only signup, per-user quotas and per-endpoint rate limits.
 
 ## Installation
