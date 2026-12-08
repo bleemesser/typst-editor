@@ -1,10 +1,10 @@
-// --- Typst preview: main file + uploads as shadow files in compiler ---
-let renderN = 0, shownN = 0, pvMetaGen = 0, renderT = 0, pvTexts = [] // renderN: newest request, shownN: newest result on screen, pvMetaGen: render that owns the page state (text anchors below)
-let pvLinks = [], pvOutline = [], pvOutlineGen = -1 // link boxes per page (viewport units) + outline with pages + render generation it belongs to
+// --- Typst preview: the engine runs in a worker, project files are mirrored into it ---
+let renderN = 0, shownN = 0, renderT = 0, pvTexts = [] // renderN: newest request, shownN: newest render whose result (pages or errors) is applied
+let pvLinks = [], pvOutline = [] // link boxes per page (viewport units) + outline with pages, both from render shownN
 let pvImgs = [] // image boxes per page
 let cmpWarns = [] // compiler warnings of the last good render (shown as yellow marks, never block)
-let cmpWait = 0, lastInfra = false // compiler missing / last render infra error (watchdog heals)
-const typstReady = () => pvWorkerOk // the engine lives in the worker: exports and preview share it
+let lastInfra = false // last render failed for a non-content reason (watchdog retries)
+const typstReady = () => pvWorkerOk
 const PV_ENGINE_JS = '@@typst-editor-wasm@@' // typst-editor-wasm glue (wasm/ in this repo), built from the Typst crates
 const PV_ENGINE_WASM = '@@typst-editor-wasm-bg@@'
 const PV_WORKER_SRC = `
@@ -15,17 +15,20 @@ function diagOut(d) { // engine diagnostic -> the shape paintErr and diagRange r
     package: p && p.charAt(0) === '@' ? p.split('/')[0] + '/' + p.split('/')[1] : undefined,
     range: r ? r[0] + ':' + r[1] + '-' + r[2] + ':' + r[3] : null }
 }
+var netFailAt = new Map() // url -> time of its last network failure
 function fetchPackage(url) { // sync XHR: the compiler asks for a package in the middle of a compile. A number is the failed status (0: no response)
+  var failed = netFailAt.get(url)
+  if (failed && Date.now() - failed < 30000) return 0
   try {
     var x = new XMLHttpRequest()
     x.open('GET', url, false)
-    x.overrideMimeType('text/plain;charset=x-user-defined')
+    x.responseType = 'arraybuffer'
+    x.timeout = 60000
     x.send(null)
-    if (x.status !== 200) return x.status || 0
-    var t = x.responseText, b = new Uint8Array(t.length)
-    for (var i = 0; i < t.length; i++) b[i] = t.charCodeAt(i) & 255
-    return b
-  } catch (e) { return 0 }
+    if (x.status === 200) { netFailAt.delete(url); return new Uint8Array(x.response) }
+    if (!x.status || x.status === 429 || x.status >= 500) netFailAt.set(url, Date.now())
+    return x.status || 0
+  } catch (e) { netFailAt.set(url, Date.now()); return 0 }
 }
 function applyFonts(j) {
   if (j.fontSig === loadedFontSig) return
@@ -33,16 +36,14 @@ function applyFonts(j) {
   E.set_fonts(all)
   loadedFontSig = j.fontSig
 }
-function load(j) { // fonts, files (full remap only when the file set changed) and the document text
-  applyFonts(j)
-  if (j.full) {
-    E.clear_files()
-    var fs = j.files || []
-    for (var k = 0; k < fs.length; k++) E.set_file(fs[k].name, new Uint8Array(fs[k].bytes))
-  }
+function load(j) { // file changes since the last job (all files after a reset) and the document text
+  if (j.reset) E.clear_files()
+  var drop = j.drop || [], fs = j.files || []
+  for (var d = 0; d < drop.length; d++) E.remove_file(drop[d])
+  for (var k = 0; k < fs.length; k++) E.set_file(fs[k].name, fs[k].bytes)
   E.set_main(j.mainPath.replace(/^\\//, ''), j.main)
 }
-function compileNow(j) {
+function compileNow() {
   var r = E.compile()
   pages = r.pages || []
   return { ok: !!r.ok, diags: (r.diagnostics || []).map(diagOut) }
@@ -87,10 +88,9 @@ onmessage = function (e) {
     var mapped = false, fontsApplied = false
     try {
       if (j.cmd === 'work' || j.cmd === 'export') {
-        mapped = !j.full
         applyFonts(j); fontsApplied = true
         load(j); mapped = true
-        var c = compileNow(j)
+        var c = compileNow()
         if (j.cmd === 'export') {
           if (!c.ok) { postMessage({ kind: 'done', id: j.id, fail: (c.diags[0] && c.diags[0].message) || 'content', diags: c.diags, mapped: mapped, fontsApplied: fontsApplied }); return }
           if (j.fmt === 'svg') { postMessage({ kind: 'done', id: j.id, svg: E.svg_merged(), mapped: mapped, fontsApplied: fontsApplied }); return }
@@ -112,13 +112,12 @@ onmessage = function (e) {
         postMessage({ kind: 'done', id: j.id, meta: m2, pages: pages })
         return
       }
-      if (j.cmd === 'jump') { postMessage({ kind: 'done', id: j.id, jump: E.jump_from_click(j.page, j.x, j.y) || null }); return }
-      if (j.cmd === 'cursor') { postMessage({ kind: 'done', id: j.id, spots: E.jump_from_cursor(j.path, j.offset) || [] }); return }
-      if (j.cmd === 'standalone') { // a text without project files (read view): compile it apart, the next preview job remaps
-        E.clear_files()
+      if (j.cmd === 'jump') { postMessage({ kind: 'done', id: j.id, jump: E.click(j.page, j.x, j.y) || null }); return }
+      if (j.cmd === 'cursor') { postMessage({ kind: 'done', id: j.id, spots: E.locate(j.path, j.offset) || [] }); return }
+      if (j.cmd === 'standalone') { // a text with its own files (read view): the next preview job remaps
         applyFonts(j)
-        E.set_main('main.typ', j.main)
-        var cs = compileNow(j)
+        load(j)
+        var cs = compileNow()
         if (!cs.ok) { postMessage({ kind: 'done', id: j.id, fail: 'content', diags: cs.diags }); return }
         var sp = E.pdf()
         postMessage({ kind: 'done', id: j.id, pdf: sp, pages: pages }, [sp.buffer])
@@ -132,14 +131,18 @@ onmessage = function (e) {
   })()
 }
 `
-let pvWorker = null, pvWorkerOk = false, pvWorkerFail = false, pvJobN = 0 // compile worker: null until first render, Fail sticks (the preview shows the engine error)
-let pvMapped = false, pvSentSig = '', pvBibSig = '' // worker file state: remap only on change
+let pvWorker = null, pvWorkerOk = false, pvWorkerFail = false, pvJobN = 0, pvCrashes = 0 // compile worker: null until first render, Fail sticks (the preview shows the engine error)
+let pvMapped = false, pvBibSig = '' // pvMapped: pvWorkerFiles mirrors the files inside the worker
+const pvWorkerFiles = new Map() // path -> file sig the worker holds
+let pvSentSig = '' // empty: the next compile remaps every file (change sessions clear it with the file cache)
 const FONT_EXT = /\.(ttf|otf|ttc|otc)$/i
 const typstStr = s => '"' + s.replace(/[\\"]/g, '\\$&') + '"' // Typst string literal: font names may contain quotes or backslashes
 const BUILTIN_FONTS = ['DejaVu Sans Mono', 'Libertinus Serif', 'New Computer Modern', 'New Computer Modern Math']
 const SERVER_FONT_EAGER_FILES = 25, SERVER_FONT_EAGER_BYTES = 25 * 1024 * 1024
 let serverFonts = [], serverFontFamilies = [] // catalog from GET /api/fonts
 const serverFontBytes = new Map() // id -> Uint8Array
+const serverFontFailAt = new Map() // id -> time of the last failed fetch
+const SERVER_FONT_RETRY_MS = 60000, SERVER_FONT_TIMEOUT_MS = 15000
 let projectFontByPath = new Map(), projectFontFamilies = [], pvFontMetaSig = ''
 function isValidFontBytes(b) {
   if (!b || b.length < 12) return false
@@ -242,33 +245,55 @@ async function loadServerFonts() { // catalog on boot/login: powers autocomplete
     if (docId) queueRender()
   } catch (e) {} // offline/error: built-in + project fonts still work
 }
-function selectServerFontCatalog(main) {
-  if (!serverFonts.length) return []
-  const totalBytes = serverFonts.reduce((s, f) => s + (f.size || 0), 0)
-  if (serverFonts.length <= SERVER_FONT_EAGER_FILES && totalBytes <= SERVER_FONT_EAGER_BYTES) return serverFonts
-  const refs = new Set()
-  const scan = txt => {
-    for (const m of String(txt || '').matchAll(/"([^"\n]{1,120})"/g)) refs.add(m[1].trim().toLowerCase())
-  }
-  scan(main)
-  const dec = new TextDecoder()
-  for (const [n, c] of fileCache) {
-    if (!/\.typ$/i.test(n) || !c?.bytes || c.bytes.length > 262144) continue
-    try { scan(dec.decode(c.bytes)) } catch (e) {}
-  }
-  return serverFonts.filter(f => Array.isArray(f.families) && f.families.some(fam => refs.has(fam.toLowerCase())))
+const pvRefsMemo = new WeakMap() // file bytes -> quoted strings in that file
+function pvQuoted(txt) {
+  const out = new Set()
+  for (const m of String(txt || '').matchAll(/"([^"\n]{1,120})"/g)) out.add(m[1].trim().toLowerCase())
+  return out
 }
-async function collectRenderFonts(main) { // active server fonts (fetched + cached) + valid project fonts + stable fontSig
-  const picked = selectServerFontCatalog(main)
-  await Promise.all(picked.map(async f => {
-    if (serverFontBytes.has(f.id)) return
+function pvFontRefs(main) { // quoted strings of the main text and the project .typ files (font names among them)
+  const refs = pvQuoted(main)
+  for (const [n, c] of fileCache) {
+    if (!/\.typ$/i.test(n) || !c?.bytes || c.bytes.length > PV_TEXT_MAX) continue
+    let r = pvRefsMemo.get(c.bytes)
+    if (!r) { r = pvQuoted(pvText(c.bytes)); pvRefsMemo.set(c.bytes, r) }
+    for (const x of r) refs.add(x)
+  }
+  return refs
+}
+const pvFontUsed = (f, refs) => Array.isArray(f.families) && f.families.some(fam => refs.has(fam.toLowerCase()))
+function selectServerFontCatalog(main) { // { picked, wait }: fonts this compile may use, and the ones it must wait for
+  if (!serverFonts.length) return { picked: [], wait: [] }
+  const totalBytes = serverFonts.reduce((s, f) => s + (f.size || 0), 0)
+  const eager = serverFonts.length <= SERVER_FONT_EAGER_FILES && totalBytes <= SERVER_FONT_EAGER_BYTES
+  const missing = serverFonts.filter(f => !serverFontBytes.has(f.id))
+  if (eager && !missing.length) return { picked: serverFonts, wait: [] }
+  const refs = pvFontRefs(main)
+  const used = serverFonts.filter(f => pvFontUsed(f, refs))
+  return { picked: eager ? serverFonts : used, wait: used }
+}
+function fetchServerFont(f) { // cached bytes, or one fetch with a timeout. A failure waits SERVER_FONT_RETRY_MS before the next try
+  if (serverFontBytes.has(f.id)) return Promise.resolve()
+  if (Date.now() - (serverFontFailAt.get(f.id) || 0) < SERVER_FONT_RETRY_MS) return Promise.resolve()
+  if (fetchServerFont.flight.has(f.id)) return fetchServerFont.flight.get(f.id)
+  const p = (async () => {
     try {
-      const r = await fetch(f.url)
-      if (!r.ok) return
-      const b = new Uint8Array(await r.arrayBuffer())
-      if (isValidFontBytes(b)) serverFontBytes.set(f.id, b)
-    } catch (e) {}
-  }))
+      const r = await fetch(f.url, { signal: AbortSignal.timeout(SERVER_FONT_TIMEOUT_MS) })
+      const b = r.ok ? new Uint8Array(await r.arrayBuffer()) : null
+      if (b && isValidFontBytes(b)) serverFontBytes.set(f.id, b)
+      else serverFontFailAt.set(f.id, Date.now())
+    } catch (e) { serverFontFailAt.set(f.id, Date.now()) }
+    finally { fetchServerFont.flight.delete(f.id) }
+  })()
+  fetchServerFont.flight.set(f.id, p)
+  return p
+}
+fetchServerFont.flight = new Map()
+async function collectRenderFonts(main) { // active server fonts (fetched + cached) + valid project fonts + stable fontSig
+  const { picked, wait } = selectServerFontCatalog(main)
+  const late = picked.filter(f => !serverFontBytes.has(f.id) && !wait.includes(f))
+  if (late.length) Promise.all(late.map(fetchServerFont)).then(() => { if (late.some(f => serverFontBytes.has(f.id)) && docId) queueRender() }) // fonts the text does not name: the next compile picks them up
+  await Promise.all(wait.map(fetchServerFont))
   const sFonts = picked.filter(f => serverFontBytes.has(f.id)).sort((a, b) => a.id.localeCompare(b.id))
     .map(f => ({ id: f.id, bytes: serverFontBytes.get(f.id) }))
   const pFonts = [...fileCache].filter(([n, c]) => FONT_EXT.test(n) && isValidFontBytes(c?.bytes))
@@ -278,20 +303,24 @@ async function collectRenderFonts(main) { // active server fonts (fetched + cach
   return { serverFonts: sFonts, projectFonts: pFonts, fontSig }
 }
 let pvTextDone = [] // per-page text index state: filled from the engine after each compile
-const PV_HASH_MAX = 262144 // hash files up to 256KB: live same-length edits change the sig, big binaries use mtime+length only
-function pvHash(b) { // FNV-1a over bytes: cheap change detector for text files (no crypto needed)
-  let h = 2166136261
-  for (let i = 0; i < b.length; i++) { h ^= b[i]; h = Math.imul(h, 16777619) }
-  return (h >>> 0).toString(36)
+const PV_TEXT_MAX = 262144 // text files up to this size are decoded for anchors, font names and bib keys
+const pvBytesIds = new WeakMap()
+let pvBytesN = 0
+function pvBytesId(b) { // every cached Uint8Array gets its own id: new bytes (a fetch, a live edit) always change the sig
+  let id = pvBytesIds.get(b)
+  if (id == null) { id = ++pvBytesN; pvBytesIds.set(b, id) }
+  return id
 }
-const pvHashMemo = new WeakMap() // bytes -> hash: a render per keystroke must not rehash every project file
-function pvBytesHash(b) { let h = pvHashMemo.get(b); if (h == null) { h = pvHash(b); pvHashMemo.set(b, h) } return h }
-const pvFileSig = (n, c) => n + ':' + c.version + ':' + c.bytes.length + (c.bytes.length <= PV_HASH_MAX ? ':' + pvBytesHash(c.bytes) : '')
+const pvFileSig = (n, c) => n + ':' + c.version + ':' + pvBytesId(c.bytes)
+const pvDecoded = new WeakMap() // bytes -> decoded text
+function pvText(b) {
+  let text = pvDecoded.get(b)
+  if (text == null) { text = new TextDecoder().decode(b); pvDecoded.set(b, text) }
+  return text
+}
 const pvJobs = new Map() // worker round-trips by job id
 let pvScale = 2, pvPageSize = null, pvSlots = [], pvObs = null // virtual list: one slot per page, only visible ones rasterized
 let pvZoomMode = 'page' // pct | width | page (persisted below; page is the calm default for a fresh browser)
-let typstPm = null // compiler loads async: UI stays clickable while WASM loads
-let typstWarned = false // max 1 warning: no endless retry on blocked CDN
 const typstFonts = [ // self-hosted default text set (see vendor/manifest.json): replaces the bundle's remote default
   '/vendor/font-DejaVuSansMono-Bold-bce60f1b4421.ttf', '/vendor/font-DejaVuSansMono-BoldOblique-91713a71d550.ttf',
   '/vendor/font-DejaVuSansMono-Oblique-742097840c54.ttf', '/vendor/font-DejaVuSansMono-b4a6c3e4faab.ttf',
@@ -304,41 +333,31 @@ const typstFonts = [ // self-hosted default text set (see vendor/manifest.json):
   '/vendor/font-NewCMMath-Regular-bfd2f9b22caa.otf']
 function ensureTypst() { // engine boot for callers that need it before the first render (read view, exports)
   if (pvWorkerOk) return Promise.resolve()
-  if (typstPm) return typstPm
-  if (!pvEnsureWorker()) return Promise.reject(new Error(t('downloads.compilerLoading')))
-  typstPm = new Promise((ok, bad) => {
+  if (!pvEnsureWorker()) return Promise.reject(new Error(t('preview.engineFailed')))
+  return new Promise((ok, bad) => {
     const t0 = Date.now()
     const tick = () => {
-      if (pvWorkerOk) { typstPm = null; ok(); return }
-      if (pvWorkerFail || Date.now() - t0 > 60000) {
-        typstPm = null
-        if (!typstWarned) { typstWarned = true; console.warn(t('downloads.compilerLoading')) }
-        bad(new Error(t('downloads.compilerLoading')))
-        return
-      }
-      setTimeout(tick, 100)
+      if (pvWorkerOk) ok()
+      else if (pvWorkerFail || Date.now() - t0 > 60000) bad(new Error(t('preview.engineFailed')))
+      else setTimeout(tick, 100)
     }
     tick()
   })
-  return typstPm
 }
-setTimeout(() => {
-  if (!typstReady()) $('cdnLine').style.display = 'block'
-  else $('cdnLine').style.display = 'none'
-}, 5000)
 function updExports() {
   const r = typstReady(), tip = r ? '' : t('preview.stillLoading')
   for (const id of ['dlPdf', 'dlSvg']) { const b = $(id); if (!b) continue; b.disabled = !r; b.title = r ? b.getAttribute('aria-label') : tip }
 }
-const updExportsT = setInterval(() => { updExports(); if (typstReady()) clearInterval(updExportsT) }, 2000)
-function pvEnsureWorker() { // compile worker (Blob URL: no shell/backend change needed, CSP allows worker-src blob:)
+const PV_WORKER_URL = URL.createObjectURL(new Blob([PV_WORKER_SRC], { type: 'text/javascript' }))
+function pvEnsureWorker() { // compile worker (CSP allows worker-src blob:)
   if (pvWorker || pvWorkerFail) return pvWorker
   let w = null
   try {
-    w = new Worker(URL.createObjectURL(new Blob([PV_WORKER_SRC], { type: 'text/javascript' })), { type: 'module' })
+    w = new Worker(PV_WORKER_URL, { type: 'module' })
   } catch (e) { pvWorkerFail = true; return null } // no Worker (exotic browser): render shows the error
   pvWorker = w
   w.onmessage = e => {
+    if (w !== pvWorker) return
     const m = e.data || {}
     if (m.kind === 'ready') {
       if (m.fail) { // engine blocked (adblock, old browser): give up, render shows the error
@@ -347,8 +366,8 @@ function pvEnsureWorker() { // compile worker (Blob URL: no shell/backend change
         pvWorker = null; pvMapped = false
         for (const [, j] of pvJobs) j.bad(Object.assign(new Error(m.fail), { diags: m.diags }))
         pvJobs.clear()
+        if (docId) render()
       } else { pvWorkerOk = true; $('cdnLine').style.display = 'none'; updExports(); if (docId) render() }
-      if (m.fail && docId) render() // worker dead on arrival: show the error without waiting for the watchdog
       return
     }
     if (m.kind !== 'done') return
@@ -358,9 +377,9 @@ function pvEnsureWorker() { // compile worker (Blob URL: no shell/backend change
     if (m.fail) j.bad(Object.assign(new Error(m.fail), { diags: m.diags, mapped: !!m.mapped, fontsApplied: !!m.fontsApplied }))
     else j.ok(m)
   }
-  w.onerror = () => { // worker died: pending jobs fail into the error path. The first crashes get a fresh worker, repeated ones give up
-    pvEnsureWorker.crashes = (pvEnsureWorker.crashes || 0) + 1
-    if (pvEnsureWorker.crashes >= 3) pvWorkerFail = true
+  w.onerror = () => { // worker died: pending jobs fail into the error path. A fresh worker follows unless it keeps crashing
+    if (w !== pvWorker) return
+    if (++pvCrashes >= 3) pvWorkerFail = true
     try { w.terminate() } catch (_) {}
     pvWorker = null; pvWorkerOk = false; pvMapped = false; pvSentFontSig = '|'
     for (const [, j] of pvJobs) j.bad(new Error(t('preview.compileFailed')))
@@ -371,35 +390,43 @@ function pvEnsureWorker() { // compile worker (Blob URL: no shell/backend change
   catch (e) { pvWorkerFail = true; try { w.terminate() } catch (_) {} pvWorker = null; return null }
   return pvWorker
 }
+function pvRetryEngine() { pvWorkerFail = false; pvCrashes = 0; render() }
 function pvKill(w) { // a job that never answers (wasm trap, hung package fetch) must not block every later one: fresh worker on the next render
   try { w.terminate() } catch (_) {}
   if (pvWorker === w) { pvWorker = null; pvWorkerOk = false }
   pvMapped = false; pvSentFontSig = '|'
   if (docId) setTimeout(() => render(), 0)
 }
-let pvTail = Promise.resolve() // compile queue: one worker round-trip at a time (parallel resetShadow/compile races corrupt the shadow)
+let pvTail = Promise.resolve() // worker queue: one round-trip at a time, in order
 let pvSentFontSig = '|' // font signature last applied inside the worker (rebuilt only on change)
+function pvFileDiff(files) { // files the worker lacks or holds in another version, and paths it must drop
+  if (!pvMapped || !pvSentSig) return { reset: true, files, drop: [] }
+  const want = new Set(files.map(f => f.name))
+  return { reset: false, files: files.filter(f => pvWorkerFiles.get(f.name) !== f.sig), drop: [...pvWorkerFiles.keys()].filter(n => !want.has(n)) }
+}
+function pvMirror(files) { pvWorkerFiles.clear(); for (const f of files) pvWorkerFiles.set(f.name, f.sig); pvMapped = true; pvSentSig = 'mapped' }
 function pvCall(job, id) { // one compile round-trip (rejects into the render error path, keeps last good preview)
   return new Promise((ok, bad) => {
     pvTail = pvTail.then(() => new Promise(done => {
       if (id != null && id !== renderN) { done(); ok({ skip: true }); return } // stale: newer render queued, spare the worker (exports pass no id)
       const w = pvEnsureWorker()
       if (!w || pvWorkerFail || !pvWorkerOk) { done(); bad(new Error(t('preview.compileFailed'))); return }
-      const message = { ...job, full: job.sig !== pvSentSig || !pvMapped }
-      if (!message.full) delete message.files
+      const message = { ...job, ...(job.cmd === 'standalone' ? { reset: true, drop: [] } : pvFileDiff(job.files)) }
       if (job.fontSig === pvSentFontSig) { delete message.serverFonts; delete message.projectFonts }
       let hang = 0
+      const after = (mapped, fontsApplied) => {
+        clearTimeout(hang)
+        if (mapped) pvMirror(job.files); else pvMapped = false
+        if (fontsApplied && job.fontSig != null) pvSentFontSig = job.fontSig
+        if (job.cmd === 'standalone') { pvMapped = false; pvSentFontSig = '|' } // the next preview job maps its own files again
+        done()
+      }
       pvJobs.set(job.id, {
-        ok: m => { clearTimeout(hang); pvSentSig = job.sig; pvMapped = true; if (m.fontsApplied && job.fontSig != null) pvSentFontSig = job.fontSig; done(); ok(m) },
-        bad: e => { // worker mapped the files before the content error: no full resend next keystroke
-          clearTimeout(hang)
-          if (e && e.mapped) { pvSentSig = job.sig; pvMapped = true } else pvMapped = false
-          if (e && e.fontsApplied && job.fontSig != null) pvSentFontSig = job.fontSig
-          done(); bad(e)
-        }
+        ok: m => { after(true, m.fontsApplied); ok(m) },
+        bad: e => { after(e && e.mapped, e && e.fontsApplied); bad(e) },
       })
       hang = setTimeout(() => { if (pvJobs.has(job.id)) { pvJobs.delete(job.id); pvKill(w); done(); bad(new Error(t('preview.compileFailed'))) } }, 90000)
-      try { w.postMessage(message) } catch (e) { clearTimeout(hang); pvJobs.delete(job.id); pvMapped = false; done(); bad(e) }
+      try { w.postMessage(message) } catch (e) { pvJobs.delete(job.id); after(false, false); bad(e) }
     }))
   })
 }
@@ -417,35 +444,30 @@ function pvJob(msg, live) { // one non-compile round-trip (render, anchors, jump
     }))
   })
 }
-async function pvExport(fmt) { // the open document as 'pdf' bytes or 'svg' text, from the same engine as the preview
+const pvJobFiles = () => { const own = docMain().slice(1); return [...fileCache].filter(([n]) => n !== own).map(([n, c]) => ({ name: n, bytes: c.bytes, sig: pvFileSig(n, c) })) } // the document is the main text, never a file beside it
+const pvCompileText = () => window.changeSession ? sessionMainText() : activeFile ? shadow : getT() // file tab: the preview still compiles the document text
+async function pvExport(fmt) { // the open document as 'pdf' bytes or 'svg' text, from the same engine and text as the preview
   await ensureTypst()
-  const main = activeFile ? shadow : getT()
+  const main = pvCompileText()
   const pf = await pvFiles()
   if (!pf) throw new Error(t('preview.compileFailed'))
   const rf = await collectRenderFonts(main)
-  const m = await pvCall({ cmd: 'export', fmt, id: ++pvJobN, main, mainPath: docMain(), sig: pf.sig,
-    files: [...fileCache].map(([n, c]) => ({ name: n, bytes: c.bytes })),
-    fontSig: rf.fontSig, serverFonts: rf.serverFonts, projectFonts: rf.projectFonts }, null)
-  return fmt === 'svg' ? m.svg : m.pdf
-}
-async function pvStandalone(text) { // a text without project files (read view), base fonts only: { pdf, pages }. Later render jobs draw its pages
-  await ensureTypst()
   try {
-    const m = await pvJob({ cmd: 'standalone', main: String(text || ''), fontSig: 'standalone', serverFonts: [], projectFonts: [] })
-    return m && { pdf: m.pdf, pages: m.pages }
-  } finally { pvMapped = false; pvSentFontSig = '|' } // the worker dropped the project files and fonts: the next preview job maps them again
+    const m = await pvCall({ cmd: 'export', fmt, id: ++pvJobN, main, mainPath: docMain(), files: pvJobFiles(),
+      fontSig: rf.fontSig, serverFonts: rf.serverFonts, projectFonts: rf.projectFonts }, null)
+    return fmt === 'svg' ? m.svg : m.pdf
+  } finally { pvLastKey = ''; if (docId) queueRender() } // the engine now holds the export compile: draws need the preview compile back
 }
-let typstT0 = 0 // load start: hint only on real stall, not on slow net
-function noteCompiler(preview) { // hint instead of endless rendering note (only on stall)
-  if (!typstT0) typstT0 = Date.now()
-  $('cdnLine').style.display = 'block'
-  if (++cmpWait >= 8 && Date.now() - typstT0 > 25000 && !preview.querySelector('.pvPage[data-done], canvas')) {
-    preview.innerHTML = '<p class="empty">' + t('preview.needsInternet') + ' <button>' + t('preview.tryAgain') + '</button></p>'
-    preview.querySelector('button').onclick = () => render()
-  }
+async function pvStandalone(text, files, mainPath) { // a text with its own files (read view), base fonts only: { pdf, pages }. Later render jobs draw its pages
+  await ensureTypst()
+  const list = (files || []).map(f => ({ name: f.name, bytes: f.bytes, sig: '' }))
+  const fonts = list.filter(f => FONT_EXT.test(f.name) && isValidFontBytes(f.bytes))
+  const m = await pvCall({ cmd: 'standalone', id: ++pvJobN, main: String(text || ''), mainPath: mainPath || '/main.typ', files: list,
+    fontSig: 'standalone|' + fonts.map(f => f.name).join(','), serverFonts: [], projectFonts: fonts }, null)
+  return m && { pdf: m.pdf, pages: m.pages }
 }
 setInterval(() => { // watchdog: dead render (init race, dropped retry) heals itself
-  if (docId && !tplName && lastInfra && !$('preview').querySelector('.pvPage[data-done], canvas')) render()
+  if (docId && !tplName && lastInfra && !$('preview').querySelector('.pvPage[data-done]')) render()
 }, 3000)
 const fileCache = new Map() // project path -> {version, bytes}: reload only on change
 function queueRender() { clearTimeout(renderT); renderT = setTimeout(render, RENDER_MS) } // short debounce: incremental compiles are cheap, stale ones are skipped in pvCall
@@ -458,17 +480,18 @@ async function pvFiles() { // stale list after a co-editor deleted a file: refre
   }
 }
 async function loadProjectFiles(force) { // the project file list (compile root of the open document); false = superseded
-  if (!docId || !docProject) return true
+  if (!docProject || tplName) return true
   if (!force && !filesDirty && Date.now() - filesAt < FILES_TTL) return true // list only when changed/stale, not per keystroke
-  const id = docId, epoch = openN, n = ++filesLoadN
-  let r
-  try { r = await api('GET', `/api/projects/${docProject}/files`) }
-  catch (e) { console.warn('file list stale, using cache', e); return id === docId && epoch === openN } // 429/offline: reuse lastFiles, no wipe
-  if (id !== docId || epoch !== openN || n !== filesLoadN) return false
-  lastFiles = r.files; docResReadonly = r.readonly !== false
+  const id = tabHost(), epoch = openN, n = ++filesLoadN
+  let r, reach
+  try { [r, reach] = await Promise.all([api('GET', `/api/projects/${docProject}/files`), docId ? api('GET', `/api/docs/${docId}/resources`).catch(() => null) : null]) }
+  catch (e) { console.warn('file list stale, using cache', e); return id === tabHost() && epoch === openN } // 429/offline: reuse lastFiles, no wipe
+  if (id !== tabHost() || epoch !== openN || n !== filesLoadN) return false
+  if (reach?.entry) docEntryAt = { doc: docId, title: docTitle, folder: docFolder, path: reach.entry }
+  lastFiles = [...r.files, ...(reach?.files || []).filter(f => f.doc_id && f.doc_id !== docId)]; docResReadonly = r.readonly !== false // other documents it includes compile at their paths
   filesDirty = false; filesAt = Date.now()
   const sig = docResReadonly + '|' + lastFiles.map(f => f.path + ':' + f.version).join('|')
-  if (sig !== lastMedia) { lastMedia = sig; renderMediaChips(lastFiles); tabSig = ''; queueTabs(); globalThis.zoteroFollowTab?.() } // manager chips and tabs only on change
+  if (sig !== filesSig) { filesSig = sig; filesChanged(lastFiles); tabSig = ''; queueTabs(); globalThis.zoteroFollowTab?.() } // tabs only on change
   return true
 }
 let filesLoadN = 0
@@ -517,36 +540,17 @@ async function pvFilesOnce() { // file list + bytes + bib keys (no compiler mapp
           if (!bibSeen.has(m[1])) { bibSeen.add(m[1]); bibKeys.push(m[1]) }
       } catch (e) {}
     }
-    const dec = new TextDecoder()
     for (const [n, c] of fileCache) {
       if (!/\.bib$/i.test(n)) continue
-      try { collect(dec.decode(c.bytes)) } catch (e) {}
+      try { collect(pvText(c.bytes)) } catch (e) {}
     }
   }
   updateProjectFontMeta()
   return { sig, doc: myDoc }
 }
 const pvStale = (id, myDoc, myTplName) => id < shownN || myDoc !== docId || myTplName !== tplName // a newer result is on screen: drop older work
-const pvDecoded = new WeakMap() // bytes -> decoded text
-function pvSrcList() { // live source texts for honest cross-file anchors: [{key, text}]
-  const out = []
-  try {
-    out.push({ key: '', text: activeFile ? shadow : getT() })
-    const dec = new TextDecoder()
-    for (const [n, c] of fileCache) {
-      if (!/\.(typ|bib|csv)$/i.test(n) || n === activeFile) continue
-      if (!c || !c.bytes || c.bytes.length > 262144) continue
-      try {
-        let text = pvDecoded.get(c.bytes) // decoded once per cached file: sync asks for every source several times per cursor move
-        if (text == null) { text = dec.decode(c.bytes); pvDecoded.set(c.bytes, text) }
-        out.push({ key: n, text })
-      } catch (e) {}
-    }
-    if (activeFile && !out.some(s => s.key === activeFile)) out.push({ key: activeFile, text: getT() })
-  } catch (e) {}
-  return out
-}
-let pvPageInfo = [], pvSessGen = 0 // pages of the document on screen ({w, h, hash} in points) and the render that owns them
+let pvPageInfo = [] // pages of the document on screen ({w, h, hash} in points)
+let pvLastKey = '' // inputs of the result on screen: a render with the same inputs has nothing to do
 const pvMetaByHash = new Map() // page hash -> anchors from the engine (points, page-relative)
 let pvMetaVer = 0 // bumped whenever page anchors change (span sync memos)
 let pvSrcFresh = [] // per page: its source offsets come from the latest compile (unchanged pages keep older offsets until the idle refresh)
@@ -554,26 +558,63 @@ const pvSameLayout = info => pvSlots.length === info.length && pvSlots[0] && pvS
   info.every((v, k) => +pvSlots[k].dataset.w === v.w && Math.abs(+pvSlots[k].dataset.r - v.h / v.w) < 1e-9)
 const pvKey = (hash, ppp) => hash + '@' + ppp
 window.__pvTexts = () => pvTexts // test hook: engine anchors of the pages on screen
-function pvEngineDown(preview) { // no worker or no engine: say so instead of a blank pane
-  lastInfra = true
-  if (preview.querySelector('.pvPage[data-done]')) return
-  preview.innerHTML = '<p class="empty">' + t('preview.engineFailed') + ' <button>' + t('preview.tryAgain') + '</button></p>'
-  preview.querySelector('button').onclick = () => { pvWorkerFail = false; pvEnsureWorker.crashes = 0; render() }
+function pvMsg(text, act) { // centered message in an empty preview, with an optional Try again button
+  const p = el('p', 'empty')
+  p.append(document.createTextNode(text))
+  if (act) { const b = el('button', null, t('preview.tryAgain')); b.onclick = act; p.appendChild(b) }
+  return p
 }
-function pvVisibleNeeds(margin) { // connected slots near the viewport -> render requests (the worker skips pages whose hash still matches)
-  const pv = $('preview'), out = []
-  if (!pv || !pvSlots.length || !pvSlots[0].isConnected) return out
-  const pr = pv.getBoundingClientRect(), pad = (margin || 0) * pr.height
-  pvSlots.forEach((sl, i) => {
-    const r = sl.getBoundingClientRect(), info = pvPageInfo[i]
-    if (!info || r.bottom < pr.top - pad || r.top > pr.bottom + pad) return
+let pvNoteEl = null, pvNoteT = 0
+function pvNote(text, act, delay) { // message over the top of the preview: drawn pages stay readable below it
+  clearTimeout(pvNoteT)
+  const show = () => {
+    const host = $('rightCol')
+    if (!host) return
+    if (!pvNoteEl) {
+      pvNoteEl = el('div')
+      pvNoteEl.id = 'pvNote'
+      pvNoteEl.setAttribute('role', 'status')
+      host.appendChild(pvNoteEl)
+    }
+    const msg = el('span', null, text)
+    pvNoteEl.replaceChildren(msg)
+    if (act) { const b = el('button', null, act.label); b.type = 'button'; b.onclick = act.run; pvNoteEl.appendChild(b) }
+    pvNoteEl.hidden = false
+  }
+  if (delay) pvNoteT = setTimeout(show, delay); else show()
+}
+function pvNoteHide() { clearTimeout(pvNoteT); if (pvNoteEl) pvNoteEl.hidden = true }
+function pvEngineDown(preview) { // no worker or no engine: say so instead of a blank or frozen pane
+  lastInfra = true
+  if (preview.querySelector('.pvPage[data-done]')) { pvNote(t('preview.engineFailed'), { label: t('preview.tryAgain'), run: pvRetryEngine }); return }
+  if (pvObs) pvObs.disconnect()
+  pvSlots = []; pvPageSize = null
+  preview.replaceChildren(pvMsg(t('preview.engineFailed'), pvRetryEngine))
+}
+function pvVisibleRange(margin) { // [first, last] index of the slots within margin viewports of the preview (slots stack top to bottom)
+  const pv = $('preview'), slots = pvSlots
+  if (!pv || !pv.clientHeight || !slots.length || !slots[0].isConnected) return null // hidden preview: nothing is in view
+  const pr = pv.getBoundingClientRect(), pad = (margin || 0) * pr.height, top = pr.top - pad, bot = pr.bottom + pad
+  let lo = 0, hi = slots.length - 1
+  while (lo < hi) { const m = (lo + hi) >> 1; if (slots[m].getBoundingClientRect().bottom < top) lo = m + 1; else hi = m }
+  if (slots[lo].getBoundingClientRect().top > bot) return null
+  let last = lo
+  while (last + 1 < slots.length && slots[last + 1].getBoundingClientRect().top <= bot) last++
+  return [lo, last]
+}
+function pvVisibleNeeds() { // slots in view -> render requests (the worker skips pages whose hash still matches)
+  const out = [], r = pvVisibleRange(0)
+  if (!r) return out
+  for (let i = r[0]; i <= r[1]; i++) {
+    const sl = pvSlots[i], info = pvPageInfo[i]
+    if (!info) continue
     const ppp = pvRaster(info), key = sl.dataset.key || ''
     out.push({ i, ppp, have: sl.dataset.done && key.endsWith('@' + ppp) ? key.slice(0, key.lastIndexOf('@')) : '' })
-  })
+  }
   return out
 }
-function pvApplyBitmap(b) { // one rendered page -> its slot (same backing size: paint over, else swap a new canvas)
-  const sl = pvSlots[b.i], info = pvPageInfo[b.i]
+function pvApplyBitmap(b, slots = pvSlots, infos = pvPageInfo, zoom = pvZoom) { // one rendered page -> its slot (same backing size: paint over, else swap a new canvas)
+  const sl = slots[b.i], info = infos[b.i]
   if (!sl || !info || info.hash !== b.hash) { try { b.bmp.close() } catch (e) {} return false } // a newer compile changed this page
   const old = sl.firstChild
   if (sl.dataset.done && old && old.width === b.bmp.width && old.height === b.bmp.height) {
@@ -588,7 +629,7 @@ function pvApplyBitmap(b) { // one rendered page -> its slot (same backing size:
     c.getContext('2d').drawImage(b.bmp, 0, 0)
     c.dataset.s = b.ppp
     c.setAttribute('role', 'img'); c.setAttribute('aria-label', t('preview.pageLabel', { n: b.i + 1 }))
-    pvFitCanvas(c) // CSS size only, not canvas.width
+    pvFitCanvas(c, zoom) // CSS size only, not canvas.width
     if (old) sl.replaceChild(c, old); else sl.prepend(c)
   }
   try { b.bmp.close() } catch (e) {}
@@ -609,9 +650,9 @@ function pvConvMeta(raw, i) { // engine anchors (points) -> the viewport-unit sh
     const box = { x0: L.x0 * S, y0: L.y0 * S, x1: L.x1 * S, y1: L.y1 * S, vw, vh }
     if (box.x1 - box.x0 < 1 || box.y1 - box.y0 < 1) continue // invisible/degenerate: never a click target
     if (L.url && PV_LINK_SCHEME.test(L.url)) links.push({ ...box, url: L.url })
-    else if (L.dest) { const dh = (pvPageInfo[L.dest.page] || info).h; links.push({ ...box, dest: { page: L.dest.page, top: dh - L.dest.y, left: L.dest.x } }) } // top: points from the page bottom, like a PDF destination
+    else if (L.dest) { const dh = (pvPageInfo[L.dest.page] || info).h; links.push({ ...box, dest: { page: L.dest.page, top: dh - L.dest.y, left: L.dest.x, src: L.src ? { key: keyForPath('/' + L.src[0]), at: L.src[1] } : null } }) } // top: points from the page bottom, like a PDF destination
   }
-  const imgs = (raw.images || []).map(m => ({ x0: m.x0 * S, y0: m.y0 * S, x1: m.x1 * S, y1: m.y1 * S, w: (m.x1 - m.x0) * S, h: (m.y1 - m.y0) * S, id: String(m.id), sig: String(m.id), vw, vh }))
+  const imgs = (raw.images || []).map(m => ({ x0: m.x0 * S, y0: m.y0 * S, x1: m.x1 * S, y1: m.y1 * S, w: (m.x1 - m.x0) * S, h: (m.y1 - m.y0) * S, id: String(m.id), sig: String(m.id), vw, vh, src: m.src ? { key: keyForPath('/' + m.src[0]), at: m.src[1] } : null }))
   return { texts, links, imgs }
 }
 function pvSetMeta(i, raw, fresh) {
@@ -638,11 +679,10 @@ function pvApplyMeta(prev, scaleChanged, fresh) { // anchors for every page righ
   const keep = new Set(pvPageInfo.map(p => p.hash))
   for (const k of [...pvMetaByHash.keys()]) if (!keep.has(k)) pvMetaByHash.delete(k)
 }
-function pvApplyOutline(list, id) { // headings with their page and height, straight from the compiler
+function pvApplyOutline(list) { // headings with their page and height, straight from the compiler
   const min = Math.min(...(list || []).map(o => o.depth || 0))
   pvOutline = (list || []).map(o => ({ title: String(o.title || ''), page: o.page, depth: (o.depth || 0) - (isFinite(min) ? min : 0),
     top: ((pvPageInfo[o.page] || {}).h || 0) - o.y, src: o.src ? { key: keyForPath('/' + o.src[0]), at: o.src[1] } : null }))
-  pvOutlineGen = id
   try { paintOutline() } catch (e) {}
 }
 const PV_META_MS = 300 // quiet time before unchanged pages get fresh source offsets
@@ -650,12 +690,12 @@ let pvMetaT = 0
 function pvMetaSoon(id) {
   clearTimeout(pvMetaT)
   pvMetaT = setTimeout(async () => {
-    if (id !== shownN || id !== renderN) return
+    if (id !== shownN) return
     const want = []
     for (let i = 0; i < pvPageInfo.length; i++) if (!pvSrcFresh[i] || !pvTextDone[i]) want.push(i)
     if (!want.length) return
     let m = null
-    try { m = await pvJob({ cmd: 'meta', pages: want }, () => id === shownN && id === renderN) } catch (e) { return }
+    try { m = await pvJob({ cmd: 'meta', pages: want }, () => id === shownN) } catch (e) { return }
     if (!m || id !== shownN) return
     for (const k in m.meta) {
       const i = +k, h = m.pages[i] && m.pages[i].hash
@@ -671,110 +711,119 @@ async function render() {
   const id = ++renderN, preview = $('preview'), myDoc = docId, myTplName = tplName, myEpoch = openN
   const mySynced = !!window.__docSynced // read before the text: a render of the empty pre-sync buffer must not use up the saved scroll spot
   if (!myDoc || myTplName) return
-  pvBar() // zoom pill extras once (needs consts from later files)
+  pvBar()
   if (pvWorkerFail || !pvEnsureWorker()) { pvEngineDown(preview); return }
-  if (!pvWorkerOk) { noteCompiler(preview); lastInfra = true; return } // worker boots: ready-handler re-renders
-  cmpWait = 0; typstT0 = 0; $('cdnLine').style.display = 'none'
+  if (!pvWorkerOk) { $('cdnLine').style.display = 'block'; lastInfra = true; return } // worker boots: ready-handler re-renders
+  $('cdnLine').style.display = 'none'
   let wDiags = null
   try {
-    const main = window.changeSession ? sessionMainText() : activeFile ? shadow : getT() // file tab: preview still compiles the document text
+    const main = pvCompileText()
     const pf = await pvFiles()
     if (!pf) { if (myEpoch === openN && myDoc === docId) queueRender(); return } // a resource poll superseded the list load: retry, no other render would
-    if (pvStale(id, myDoc, myTplName)) return // stale: skip wasted compile
+    if (pvStale(id, myDoc, myTplName)) return
     const rf = await collectRenderFonts(main)
     if (pvStale(id, myDoc, myTplName)) return
-    const job = { cmd: 'work', id: ++pvJobN, main, mainPath: docMain(), sig: pf.sig,
-      files: [...fileCache].map(([n, c]) => ({ name: n, bytes: c.bytes })),
+    const key = main + '\u0001' + docMain() + '\u0001' + pf.sig + '\u0001' + rf.fontSig
+    if (key === pvLastKey && pvMapped && id === renderN) { if (mySynced) scrollApplyPreview(); return } // same inputs as the result on screen
+    const job = { cmd: 'work', id: ++pvJobN, main, mainPath: docMain(), files: pvJobFiles(),
       fontSig: rf.fontSig, serverFonts: rf.serverFonts, projectFonts: rf.projectFonts,
-      known: [...pvMetaByHash.keys()], render: pvVisibleNeeds(0) } // visible pages ride along: one round-trip per keystroke
-    const m = await pvCall(job, id) // compile and draw off the main thread: typing stays fluid
+      known: [...pvMetaByHash.keys()], render: pvVisibleNeeds() } // visible pages ride along: one round-trip per keystroke
+    const m = await pvCall(job, id)
     if (!m || m.skip) return
     wDiags = m.diags
     const info = m.pages || []
-    for (const k in m.meta || {}) if (info[k]) pvMetaByHash.set(info[k].hash, m.meta[k])
     if (pvStale(id, myDoc, myTplName)) { for (const b of m.bitmaps || []) try { b.bmp.close() } catch (e) {} return }
+    for (const k in m.meta || {}) if (info[k]) pvMetaByHash.set(info[k].hash, m.meta[k])
     const n = info.length
     if (!n) throw new Error(t('preview.compileFailed'))
-    const oldScale = pvScale
-    pvScale = n > 60 ? 1 : n > 25 ? 1.4 : 2 // layout scale of the text anchors (viewport units)
-    const prev = pvPageInfo
-    pvPageInfo = info
+    pvCrashes = 0
+    const scale = n > 60 ? 1 : n > 25 ? 1.4 : 2 // layout scale of the text anchors (viewport units)
     if (pvSameLayout(info)) { // same pages: repaint in place, unchanged pages keep their pixels
-      shownN = id; pvSessGen = id
-      pvApplyMeta(prev, oldScale !== pvScale, m.meta)
+      shownN = id
+      const prev = pvPageInfo, scaleChanged = scale !== pvScale
+      pvScale = scale; pvPageInfo = info
+      pvApplyMeta(prev, scaleChanged, m.meta)
+      pvApplyOutline(m.outline)
       for (const b of m.bitmaps || []) pvApplyBitmap(b)
-      pvWatch(null, id, myDoc, myTplName)
-      for (const sl of pvSlots) if (sl.dataset.done) pvDraw(sl, id).catch(() => {})
+      for (const sl of pvSlots) if (sl.dataset.done) pvDraw(sl).catch(() => {})
       if (mySynced) scrollApplyPreview() // the first synced render may keep the layout of the empty pre-sync one
-    } else {
-      pvMetaGen = id
-      pvPageSize = { width: info[0].w, height: info[0].h }
-      pvModeApply() // width/page zoom follows current layout
-      pvTexts = []; pvTextDone = []; pvLinks = []; pvImgs = []; pvSrcFresh = []
-      pvSlots = info.map((v, k) => {
+    } else { // new layout: build it apart, draw the pages that will be in view, then swap in one step
+      const size = { width: info[0].w, height: info[0].h }, zoom = pvFitZoom(size)
+      const slots = info.map((v, k) => {
         const sl = document.createElement('div')
         sl.className = 'pvPage'; sl.dataset.page = k + 1; sl.dataset.r = v.h / v.w; sl.dataset.w = v.w
-        sl.style.width = pvCssW(v.w) + 'px'; sl.style.height = pvCssW(v.h) + 'px'
+        sl.style.width = pvCssW(v.w, zoom) + 'px'; sl.style.height = pvCssW(v.h, zoom) + 'px'
         const c = document.createElement('canvas')
         c.width = 16; c.height = 16 // blank until rasterized: slot keeps layout, backing stays tiny
         pvBlank(c)
         sl.appendChild(c)
         return sl
       })
-      pvSessGen = id
-      pvApplyMeta(null, true, m.meta)
-      for (const b of m.bitmaps || []) pvApplyBitmap(b) // pages drawn for the old layout still fit when their hash and size match
+      for (const b of m.bitmaps || []) if (b.ppp === pvRaster(info[b.i], zoom)) pvApplyBitmap(b, slots, info, zoom); else try { b.bmp.close() } catch (e) {}
       const a0 = pvAnchorRead(preview) // rough anchor: which pages will be in view after the swap
-      const first = a0.page >= 0 ? Math.min(a0.page, n - 1) : 0, hv = Math.max(1, Math.ceil(preview.clientHeight / Math.max(1, parseFloat(pvSlots[0].style.height) || 600)) + 1)
-      const pre = []
-      for (let k = first; k < Math.min(n, first + hv + 1); k++) pre.push(pvDraw(pvSlots[k], id, true).catch(() => {})) // no blank flash: visible pages are ready before the old ones go
-      await Promise.all(pre)
-      if (pvStale(id, myDoc, myTplName) || id !== pvSessGen) return
-      const anchor = pvAnchorRead(preview)
+      const first = a0.page >= 0 ? Math.min(a0.page, n - 1) : 0, hv = Math.max(1, Math.ceil(preview.clientHeight / Math.max(1, pvCssW(info[first].h, zoom))) + 1)
+      const req = []
+      for (let k = first; k < Math.min(n, first + hv + 1); k++) if (!slots[k].dataset.done) req.push({ i: k, ppp: pvRaster(info[k], zoom) })
+      if (req.length) { // no blank flash: visible pages are ready before the old ones go
+        const r = await pvJob({ cmd: 'render', pages: req }, () => !pvStale(id, myDoc, myTplName)).catch(() => null)
+        for (const b of (r && r.bitmaps) || []) pvApplyBitmap(b, slots, info, zoom)
+      }
+      if (pvStale(id, myDoc, myTplName)) return
       shownN = id
-      preview.replaceChildren(...pvSlots)
+      const anchor = pvAnchorRead(preview)
+      pvScale = scale; pvPageInfo = info; pvSlots = slots; pvPageSize = size
+      pvTexts = []; pvTextDone = []; pvLinks = []; pvImgs = []; pvSrcFresh = []
+      pvApplyMeta(null, true, m.meta)
+      pvApplyOutline(m.outline)
+      if (zoom !== pvZoom) { pvZoom = zoom; applyPv(); saveSet() }
+      pvModePaint()
+      preview.replaceChildren(...slots)
       pvAnchorBack(preview, anchor)
       if (mySynced) scrollApplyPreview() // first synced render of a reopened doc: back to its saved page + offset (a pre-sync render shows the empty buffer)
-      pvWatch(null, id, myDoc, myTplName) // visible pages (+ buffer) rasterize, far ones evict
+      pvWatch(slots) // visible pages (+ buffer) rasterize, far ones evict
     }
-    pvApplyOutline(m.outline, id)
     preview.dataset.shown = String(id) // render generation on screen (slots persist across renders)
-    clearErr() // running again: clear marks
+    clearErr()
+    pvNoteHide()
     cmpWarns = (wDiags || []).filter(d => d && d.severity === 'warning'); if (cmpWarns.length) paintErr()
+    pvLastKey = key
     lastInfra = false
     if (syncMiss) queueSyncPv()
     pvMetaSoon(id)
   } catch (e) {
-    if (!pvStale(id, myDoc, myTplName) && id >= pvMetaGen) { // error: keep last render, red lines, never wrong empty text
-      cmpDiags = ((e && e.diags) || wDiags || []).filter(d => d && d.severity === 'error'); paintErr()
-      const firstMsg = (errLines[0] && errLines[0].msg || '').split('\n')[0].slice(0, 200)
-      const lined = errLines.some(e => e.line)
-      if (!$('preview').querySelector('.pvPage[data-done]')) {
-        const p = el('p', 'empty') // real message, not generic: package errors live in other files
-        p.append(document.createTextNode(firstMsg ? t('preview.couldNotRender', { msg: firstMsg }) : t('preview.couldNotRenderBare')))
-        const btn = el('button', null, t('preview.tryAgain')); btn.onclick = () => render(); p.appendChild(btn)
-        if (pvObs) pvObs.disconnect()
-        pvSlots = []; pvPageSize = null
-        $('preview').replaceChildren(p)
-        if (firstMsg) { if (navigator.onLine !== false) toast(t('preview.typstError', { msg: firstMsg.slice(0, 140) })) } // offline: inline message suffices, no toast spam
-        else if (navigator.onLine !== false) toast(t('preview.loadFailed'), () => render())
-      } else if (errLines.length && !lined && errKey !== lastErrToast && navigator.onLine !== false) { lastErrToast = errKey; toast(t('preview.typstError', { msg: firstMsg.slice(0, 140) })) } // line errors: red marks + badge suffice, no toast per keystroke
-      lastInfra = !errLines.length && !$('preview').querySelector('.pvPage[data-done]') // infra (not content): watchdog retries
+    if (pvStale(id, myDoc, myTplName)) return
+    shownN = id // the errors are the newest result: an older render still drawing must not clear them
+    pvLastKey = ''
+    cmpDiags = ((e && e.diags) || wDiags || []).filter(d => d && d.severity === 'error'); paintErr()
+    const firstMsg = (errLines[0] && errLines[0].msg || '').split('\n')[0].slice(0, 200)
+    const lined = errLines.some(e => e.line)
+    const text = firstMsg ? t('preview.couldNotRender', { msg: firstMsg }) : t('preview.couldNotRenderBare').trim()
+    if (!preview.querySelector('.pvPage[data-done]')) {
+      if (pvObs) pvObs.disconnect()
+      pvSlots = []; pvPageSize = null; pvLastKey = ''
+      preview.replaceChildren(pvMsg(text, () => render())) // real message, not generic: package errors live in other files
+      pvNoteHide()
+    } else {
+      pvNote(t('preview.staleNote', { msg: text }), errLines.length ? { label: t('preview.errBadgeStatic'), run: showErrList } : { label: t('preview.tryAgain'), run: () => render() }, PV_NOTE_MS)
+      if (errLines.length && !lined && errKey !== lastErrToast && navigator.onLine !== false) { lastErrToast = errKey; toast(t('preview.typstError', { msg: firstMsg.slice(0, 140) })) } // line errors: red marks + badge suffice, no toast per keystroke
     }
+    lastInfra = !errLines.length && !preview.querySelector('.pvPage[data-done]') // infra (not content): watchdog retries
   }
 }
-function pvCssW(w) { return w * pvZoom / 100 } // css px at current zoom (backing/pvScale = true size)
+const PV_NOTE_MS = 900 // an error that outlives typing gets the note, a passing one while typing does not
+function pvCssW(w, zoom = pvZoom) { return w * zoom / 100 } // css px at a zoom (backing/pvScale = true size)
 function pvBlank(c) { c.style.width = '100%'; c.style.height = '100%' } // unrasterized: fill the slot (white page look)
-function pvFitCanvas(c) { // CSS size from zoom, scale-aware (sizeCanvas in 90-settings assumes scale 2)
-  const s = +c.dataset.s || pvScale
-  c.style.width = (c.width / s * pvZoom / 100) + 'px'
+function pvFitCanvas(c, zoom = pvZoom) { // CSS size from zoom and the raster scale the canvas was drawn at
+  const s = +c.dataset.s
+  if (!s) return
+  c.style.width = (c.width / s * zoom / 100) + 'px'
   c.style.maxWidth = 'none' // none: zoom may exceed container, preview scrolls
   c.style.height = 'auto'
 }
 const PV_RASTER_MAX_PX = 12e6 // backing pixels per page canvas
-function pvRaster(v) { // device pixels per point: zoom times devicePixelRatio, capped per page (rounded: equal requests share a cache key)
+function pvRaster(v, zoom = pvZoom) { // device pixels per point: zoom times devicePixelRatio, capped per page (rounded: equal requests share a cache key)
   const w = v.w != null ? v.w : v.width, h = v.h != null ? v.h : v.height
-  const want = pvZoom / 100 * (window.devicePixelRatio || 1)
+  const want = zoom / 100 * (window.devicePixelRatio || 1)
   const cap = Math.sqrt(PV_RASTER_MAX_PX / Math.max(1, w * h))
   return Math.round(Math.max(0.5, Math.min(want, cap)) * 100) / 100
 }
@@ -782,11 +831,12 @@ const pvDrawQ = new Map() // slot index -> resolvers of draws waiting for the ne
 function pvDropPages() { // leaving a document: no page state, queued draw or late bitmap may reach the next one
   for (const q of pvDrawQ.values()) for (const r of q) r.ok()
   pvDrawQ.clear(); pvMetaByHash.clear()
-  pvPageInfo = []; pvSrcFresh = []; pvImgs = []; pvSessGen = -1
+  pvPageInfo = []; pvSrcFresh = []; pvImgs = []; pvLastKey = ''
+  pvNoteHide()
 }
 let pvDrawFlushing = false
-function pvDraw(slot, id, detached) { // queue one slot for the next render job (visible pages go in one batch)
-  if ((!detached && !slot.isConnected) || id !== pvSessGen) return Promise.resolve()
+function pvDraw(slot) { // queue one slot for the next render job (visible pages go in one batch)
+  if (!slot.isConnected) return Promise.resolve()
   const i = +slot.dataset.page - 1, info = pvPageInfo[i]
   if (!info || pvSlots[i] !== slot) return Promise.resolve()
   if (slot.dataset.done && slot.dataset.key === pvKey(info.hash, pvRaster(info))) return Promise.resolve() // same page at the same scale: nothing to do
@@ -799,19 +849,23 @@ function pvDraw(slot, id, detached) { // queue one slot for the next render job 
 }
 async function pvFlushDraws() {
   pvDrawFlushing = false
-  const gen = pvSessGen, batch = [...pvDrawQ]
+  const slots = pvSlots, batch = [...pvDrawQ], req = []
   pvDrawQ.clear()
   if (!batch.length) return
-  const req = []
-  for (const [i] of batch) { const info = pvPageInfo[i]; if (info) { req.push({ i, ppp: pvRaster(info) }); if (pvSlots[i]) pvSlots[i].dataset.busy = '1' } }
+  for (const [i] of batch) { const info = pvPageInfo[i]; if (info) { req.push({ i, ppp: pvRaster(info) }); if (slots[i]) slots[i].dataset.busy = '1' } }
+  let ok = false
   try {
-    const m = await pvJob({ cmd: 'render', pages: req }, () => gen === pvSessGen)
-    for (const b of (m && m.bitmaps) || []) { if (gen === pvSessGen) pvApplyBitmap(b); else try { b.bmp.close() } catch (e) {} }
+    const m = await pvJob({ cmd: 'render', pages: req }, () => pvSlots === slots)
+    for (const b of (m && m.bitmaps) || []) { if (pvSlots === slots) pvApplyBitmap(b); else try { b.bmp.close() } catch (e) {} }
     for (const [, q] of batch) for (const r of q) r.ok()
+    ok = true
   } catch (e) {
     for (const [, q] of batch) for (const r of q) r.bad(e)
   } finally {
-    for (const [i] of batch) { const sl = pvSlots[i]; if (sl) { delete sl.dataset.busy; if (sl.isConnected) pvSweep() } }
+    let sweep = false
+    for (const [i] of batch) { const sl = slots[i]; if (sl) { delete sl.dataset.busy; sweep = sweep || sl.isConnected } }
+    if (ok && pvSlots === slots) for (const q of req) { const info = pvPageInfo[q.i]; if (info && q.ppp !== pvRaster(info)) pvDraw(slots[q.i]).catch(() => {}) } // zoom changed while this draw was in flight
+    if (sweep) pvSweep()
   }
 }
 function pvEvict(slot) { // free backing of far pages (slot keeps layout, text anchors stay for sync)
@@ -831,32 +885,14 @@ function pvSweep() {
     if (r.bottom < pr.top - pad || r.top > pr.bottom + pad) pvEvict(s)
   }
 }
-function pvWatch(doc, id, myDoc, myTplName) { // draw on scroll into view (+2 viewports buffer), sweep the rest
+function pvWatch(slots) { // one observer per layout: draw on scroll into view (+2 viewports buffer), sweep the rest
   if (pvObs) pvObs.disconnect()
   pvObs = new IntersectionObserver(es => {
-    if (id !== pvSessGen || (myDoc !== undefined && (myDoc !== docId || myTplName !== tplName))) return
-    for (const en of es) if (en.isIntersecting) pvDraw(en.target, id).catch(() => {})
+    if (pvSlots !== slots) return
+    for (const en of es) if (en.isIntersecting) pvDraw(en.target).catch(() => {})
     pvSweep()
   }, { root: $('preview'), rootMargin: '200% 0' + 'px' }) // string split: one literal with space+letters trips check_i18n
-  for (const s of pvSlots) pvObs.observe(s)
-}
-function pvImgBoxes() { // stable images in reading order: a logo repeated at the same spot on many pages is decoration
-  const out = []
-  for (let pi = 0; pi < pvImgs.length; pi++) for (const b of pvImgs[pi] || []) {
-    if (!b.id || pvImgRepeat(pi, b)) continue
-    out.push({ ...b, page: pi })
-  }
-  out.sort((a, b) => a.page - b.page || a.y0 - b.y0 || a.x0 - b.x0)
-  return out
-}
-function pvImgRepeat(pi, b) { // same size and spot on another page: header/footer decoration (ids differ per page)
-  for (let k = 0; k < pvImgs.length; k++) {
-    if (k === pi) continue
-    const hit = (pvImgs[k] || []).some(o => (!b.sig || !o.sig || b.sig === o.sig) // content equal; no fingerprint: geometry only
-      && Math.abs(o.x0 - b.x0) <= 2 && Math.abs(o.y0 - b.y0) <= 2 && Math.abs(o.w - b.w) <= 2 && Math.abs(o.h - b.h) <= 2)
-    if (hit) return true
-  }
-  return false
+  for (const s of slots) pvObs.observe(s)
 }
 const PV_LINK_SCHEME = /^(https?|mailto):/i // only schemes a browser tab may open safely from a PDF
 function pvPaintLinks(slot, pi) { // percent boxes: zoom and relayout need no update, browser does hit testing
@@ -967,12 +1003,7 @@ function pvGotoTarget(target) { // internal jump: destination page, refined by i
     let y = 0
     if (target.top != null && hPt > 0 && cssH > 0) y = Math.max(0, Math.min(cssH, cssH * (1 - target.top / hPt))) // dest.top and hPt are both PDF points (slots come from a scale-1 viewport)
     pvScrollTo(pv, pv.scrollTop + sr.top - pr.top + y - pv.clientHeight * 0.12)
-    return
   }
-  const cv = pvCanvasList()[target.page] // fallback path: bare canvases, page top only
-  if (!cv) return
-  const pr = pv.getBoundingClientRect(), cr = cv.getBoundingClientRect()
-  pvScrollTo(pv, pv.scrollTop + cr.top - pr.top - pv.clientHeight * 0.12)
 }
 function srcMask(t) { // document with raw blocks, URLs and comments blanked (newlines kept): structure regexes only see real markup
   const s = String(t), n = s.length, out = [], urlRe = /https?:\/\/[^\s`<]*/y // one pass, left to right: whatever opens first wins (a "/*" inside `raw` or a URL is no comment)
@@ -1025,8 +1056,8 @@ function srcHeadings(t) { // source headings outside raw blocks/comments (line, 
 }
 function pvOlNorm(s) { return syncPlain(String(s)).replace(/^\d+(?:\s+\d+)*\s+/, '') } // heading text: no labels/markup, no "1.2 "
 function pvOlBare(s) { return pvOlNorm(s).replace(/^(?:\d+(?:\s+\d+)*|[a-z]|[ivxlcdm]+)\s+/, '') } // also letters/roman: template numbering
-function pvOlMatch(text, from, anyGen) { // PDF bookmark index for a source heading, in document order; -1: not in the outline
-  if (!pvOutline.length || (!anyGen && pvOutlineGen !== shownN)) return -1
+function pvOlMatch(text, from) { // PDF bookmark index for a source heading, in document order; -1: not in the outline
+  if (!pvOutline.length) return -1
   const want = pvOlNorm(text)
   if (!want) return -1
   for (let k = from; k < pvOutline.length; k++) if (pvOlNorm(pvOutline[k].title) === want) return k
@@ -1034,11 +1065,10 @@ function pvOlMatch(text, from, anyGen) { // PDF bookmark index for a source head
   for (let k = from; k < pvOutline.length; k++) if (bare && pvOlBare(pvOutline[k].title) === bare) return k
   return -1
 }
-let pvSecMemo = null // { doc, outline, gen, out }
+let pvSecMemo = null // { doc, outline, out }
 function pvSections() { // source heading line -> PDF page, in document order (the anchor chain)
-  if (pvOutlineGen !== shownN) return [] // outline of an older render: no pages it could honestly give
   const doc = typeof cm !== 'undefined' && cm && cm.state ? cm.state.doc : null // the same text, outline and render: the cursor and image/formula lookups ask many times per move
-  if (doc && pvSecMemo && pvSecMemo.doc === doc && pvSecMemo.outline === pvOutline && pvSecMemo.gen === pvOutlineGen) return pvSecMemo.out
+  if (doc && pvSecMemo && pvSecMemo.doc === doc && pvSecMemo.outline === pvOutline) return pvSecMemo.out
   const out = []
   let at = 0
   for (const h of srcHeadings(getT())) {
@@ -1047,7 +1077,7 @@ function pvSections() { // source heading line -> PDF page, in document order (t
     at = k + 1
     out.push({ line: h.line, page: pvOutline[k].page, title: h.title })
   }
-  if (doc) pvSecMemo = { doc, outline: pvOutline, gen: pvOutlineGen, out }
+  if (doc) pvSecMemo = { doc, outline: pvOutline, out }
   return out
 }
 function pvSecAtLine(line) { // source line -> its section with inclusive page and line bounds
@@ -1160,7 +1190,7 @@ function scrollApplyPreview() { // page + offset survive new page sizes and zoom
   if (!r || r.doc !== docId || r.epoch !== openN || r.pv || window.suggestionDraft || window.changeSession) return
   const pv = $('preview')
   if (!pv.clientHeight) return // editor-only view: setView retries once the preview is visible
-  const pages = pv.querySelectorAll('.pvPage').length ? pv.querySelectorAll('.pvPage') : pv.querySelectorAll('canvas')
+  const pages = pv.querySelectorAll('.pvPage')
   if (r.p >= 0) {
     if (!pages.length) return // first render still pending: keep the saved page for the next call
     const node = pages[Math.min(r.p, pages.length - 1)], nr = node.getBoundingClientRect(), pr = pv.getBoundingClientRect()
@@ -1178,8 +1208,8 @@ let errKey = '', errLines = [], cmpDiags = [] // compiler errors: lint renders r
 function keyForPath(path) { // compiler path -> tab key (null: package or unknown file, nowhere to jump)
   const n = String(path || '').replace(/^\//, '')
   if (!n) return null
-  if (/(^|\/)__doc__\.typ$/.test(n)) return ''
-  return lastFiles.some(x => x.path === n) ? n : null
+  if ('/' + n === docMain()) return ''
+  return lastFiles.some(x => x.path === n && !x.doc_id) ? n : null
 }
 function clearErr() { errKey = ''; errLines = []; cmpDiags = []; errTipHide(); cm.dispatch({ effects: setErrLine.of(RangeSet.of([])) }); cm.dispatch(setDiagnostics(cm.state, [])); updErrBadge() }
 // <diagRange>
@@ -1243,7 +1273,7 @@ function paintErr() { // compile errors via lint (F1): every column range render
       diags.push({ from: r.from, to: r.to, severity: 'error', message: msg + (d.hints && d.hints.length ? '\n' + d.hints.map(h => '→ ' + h).join('\n') : ''), source: 'typst' })
       if (!byLine.has(r.line)) byLine.set(r.line, { line: r.line, col: r.explicit ? r.col : 0, from: r.from, to: r.to, raw: msg, msg: msg + t('preview.lineSuffix', { line: r.line, col: r.explicit ? ':' + r.col : '' }) })
     } else { // foreign file (package) or no position: no mark possible, but never drop it
-      let where = (d && d.package ? d.package + ' ' : '') + (d && d.path && !/(^|\/)__doc__\.typ$/.test(d.path) ? d.path : '')
+      let where = (d && d.package ? d.package + ' ' : '') + (d && d.path && '/' + String(d.path).replace(/^\//, '') !== docMain() ? d.path : '')
       const at = String((d && (d.range || d.span || d.location)) || '').match(/(\d+)/)
       if (where && at) where += ':' + (+at[1] + 1)
       const full = (where ? where + ' · ' : '') + msg
@@ -1315,47 +1345,74 @@ function showErrList() { // click badge: list errors, click row jumps to the exa
   box.style.display = 'block'; paintCardView()
 }
 document.addEventListener('pointerdown', e => { const p = $('pop'); if (p.classList.contains('errs') && p.style.display !== 'none' && !p.contains(e.target) && !e.target.closest('#eBadge')) closePop(true) }) // error list: x or outside click
+const PV_DEFAULT_MODE = 'page' // the view a fresh browser starts with, and the target of Reset zoom
+const PV_ZOOM_PRESETS = [50, 75, 100, 125, 150, 200, 300]
 try {
   const m = localStorage.getItem('typst_pv_mode')
   if (m === 'width' || m === 'page') pvZoomMode = m
   else if (m === 'pct' || localStorage.getItem('typst_pv') !== null) pvZoomMode = 'pct' // an explicit zoom wins over the page default
 } catch (e) {}
-function pvModeSet(m) { pvZoomMode = m; lsSet('typst_pv_mode', m); pvModePaint() } // explicit % (stepPv/Ctrl+0) always leaves fit modes
+function pvModeSet(m) { pvZoomMode = m; lsSet('typst_pv_mode', m); pvModePaint() } // explicit % (stepPv) always leaves fit modes
 function pvModePaint() {
   const w = $('fitBtn'), p = $('fitPageBtn')
-  if (w) w.classList.toggle('on', pvZoomMode === 'width')
+  if (w) { w.classList.toggle('on', pvZoomMode === 'width'); w.setAttribute('aria-pressed', pvZoomMode === 'width' ? 'true' : 'false') }
   if (p) { p.classList.toggle('on', pvZoomMode === 'page'); p.setAttribute('aria-pressed', pvZoomMode === 'page' ? 'true' : 'false') }
+}
+function pvFitZoom(size) { // zoom the current fit mode gives a page of this size (% mode keeps pvZoom)
+  const pv = $('preview')
+  if (pvZoomMode === 'pct' || !size || !pv) return pvZoom
+  const width = pv.clientWidth - 32
+  if (pvZoomMode === 'width') return width > 0 ? Math.max(PV_MIN, Math.min(PV_MAX, Math.round(width / size.width * 100))) : pvZoom
+  const avail = pv.clientHeight - 92 // page fills the space above the zoom pill
+  return avail > 0 && width > 0 ? Math.max(PV_MIN, Math.min(PV_MAX, Math.floor(Math.min(avail / size.height, width / size.width) * 100))) : pvZoom
 }
 function pvModeApply() { // width/page zoom follows layout (render + resize); % mode keeps pvZoom
   if (pvZoomMode === 'pct' || !pvPageSize) { pvModePaint(); return }
-  const pv = $('preview')
-  if (!pv) return
-  if (pvZoomMode === 'width') {
-    const avail = pv.clientWidth - 32
-    if (avail > 0) pvZoom = Math.max(PV_MIN, Math.min(PV_MAX, Math.round(avail / pvPageSize.width * 100)))
-  } else {
-    const avail = pv.clientHeight - 92, width = pv.clientWidth - 32 // page fills the space above the zoom pill
-    if (avail > 0 && width > 0) pvZoom = Math.max(PV_MIN, Math.min(PV_MAX, Math.floor(Math.min(avail / pvPageSize.height, width / pvPageSize.width) * 100)))
-  }
+  pvZoom = pvFitZoom(pvPageSize)
   applyPv(); saveSet(); pvModePaint()
 }
-function pvRelayout() {
-  if (window.Present?.isOn()) return // any zoom change (pill, settings, Ctrl+0): slots follow, done canvases rescale
-  if (!pvSlots.length || !pvPageSize) return
+function pvFitMode(m) { pvModeSet(m); pvModeApply(); pvRelayout() }
+function pvZoomReset() { pvFitMode(PV_DEFAULT_MODE) } // Reset zoom (Ctrl+0): back to the view a fresh browser starts with
+function pvZoomTo(z, at) { // explicit zoom in percent, kept around a client point (default: the preview center)
+  const v = Math.max(PV_MIN, Math.min(PV_MAX, Math.round(z)))
+  if (pvZoomMode !== 'pct') pvModeSet('pct')
+  if (v === pvZoom) return
+  pvZoom = v
+  pvRelayout(at)
+  applyPv(); saveSet()
+}
+function pvSlotAt(y) { // index of the slot at a client y (nearest one above or below)
+  let lo = 0, hi = pvSlots.length - 1
+  while (lo < hi) { const m = (lo + hi) >> 1; if (pvSlots[m].getBoundingClientRect().bottom < y) lo = m + 1; else hi = m }
+  return lo
+}
+function pvRelayout(at) { // any zoom change: slots follow, done canvases rescale, the point under at (default: the center) stays put
+  if (window.Present?.isOn()) return
+  if (!pvSlots.length || !pvPageSize || !pvSlots[0].isConnected) return
+  const w0 = pvCssW(+pvSlots[0].dataset.w || pvPageSize.width)
+  if (Math.abs(parseFloat(pvSlots[0].style.width) - w0) < 0.01) return // nothing changed (the zoom label echo)
+  const pv = $('preview'), pr = pv.getBoundingClientRect()
+  const ax = at ? at.x : pr.left + pv.clientWidth / 2, ay = at ? at.y : pr.top + pv.clientHeight / 2
+  const k = pvSlotAt(ay), r0 = pvSlots[k].getBoundingClientRect()
+  const fx = (ax - r0.left) / (r0.width || 1), fy = (ay - r0.top) / (r0.height || 1)
   for (const s of pvSlots) {
     const w = pvCssW(+s.dataset.w || pvPageSize.width)
     s.style.width = w + 'px'; s.style.height = (w * +s.dataset.r) + 'px'
     const c = s.firstChild
-    if (c && s.dataset.done) pvFitCanvas(c) // sizeCanvas above assumed scale 2: corrected here
+    if (c && s.dataset.done) pvFitCanvas(c)
   }
+  smoothStop(pv)
+  const r1 = pvSlots[k].getBoundingClientRect()
+  pv.scrollTop += r1.top + fy * r1.height - ay
+  pv.scrollLeft += r1.left + fx * r1.width - ax
+  pvSelfWrite(pv)
   pvRerasterSoon()
 }
 let pvRerasterT = 0
 function pvRerasterSoon() { // after zoom or DPR changes settle, redraw visible pages whose raster is too coarse or too large
   clearTimeout(pvRerasterT)
   pvRerasterT = setTimeout(() => {
-    const id = pvSessGen
-    if (!pvPageInfo.length || id !== shownN) return
+    if (!pvPageInfo.length) return
     const pv = $('preview'), pr = pv.getBoundingClientRect()
     for (const s of pvSlots) {
       const c = s.firstChild
@@ -1363,31 +1420,77 @@ function pvRerasterSoon() { // after zoom or DPR changes settle, redraw visible 
       const r = s.getBoundingClientRect()
       if (r.bottom < pr.top - pr.height || r.top > pr.bottom + pr.height) { pvEvict(s); continue } // offscreen: redraws on scroll at the new scale
       const want = pvRaster({ width: +s.dataset.w, height: +s.dataset.w * +s.dataset.r }), have = +c.dataset.s || 0
-      if (have !== want) pvDraw(s, id).catch(() => {}) // a larger raster shrunk by the browser looks soft too
+      if (have !== want) pvDraw(s).catch(() => {}) // a larger raster shrunk by the browser looks soft too
     }
   }, 150)
 }
+let pvZoomMenuEl = null, pvWheelZ = null
+function pvZoomMenuClose() { if (pvZoomMenuEl) { pvZoomMenuEl.remove(); pvZoomMenuEl = null; $('zoomV')?.setAttribute('aria-expanded', 'false') } }
+function pvZoomMenu() { // zoom value menu: a typed percentage, presets and the two fit modes
+  if (pvZoomMenuEl) { pvZoomMenuClose(); return }
+  const box = el('div'), zv = $('zoomV')
+  box.id = 'pvZoomMenu'
+  box.setAttribute('role', 'menu')
+  const inp = el('input')
+  inp.type = 'number'; inp.min = PV_MIN; inp.max = PV_MAX; inp.step = PV_STEP; inp.value = pvZoom
+  inp.setAttribute('aria-label', t('preview.zoomInput'))
+  inp.onkeydown = e => {
+    if (e.key === 'Enter') { const v = +inp.value; if (Number.isFinite(v) && v > 0) pvZoomTo(v); pvZoomMenuClose(); zv?.focus() }
+    else if (e.key === 'Escape') { pvZoomMenuClose(); zv?.focus() }
+    e.stopPropagation()
+  }
+  box.appendChild(inp)
+  const item = (label, run, on) => {
+    const b = el('button', on ? 'on' : null, label)
+    b.type = 'button'; b.setAttribute('role', 'menuitem')
+    b.onclick = () => { run(); pvZoomMenuClose() }
+    box.appendChild(b)
+  }
+  for (const z of PV_ZOOM_PRESETS) item(z + '%', () => pvZoomTo(z), pvZoomMode === 'pct' && pvZoom === z)
+  item(t('preview.zoomFitWidth'), () => pvFitMode('width'), pvZoomMode === 'width')
+  item(t('preview.zoomPage'), () => pvFitMode('page'), pvZoomMode === 'page')
+  item(t('shortcuts.zoomReset'), pvZoomReset, false)
+  $('pvTools').appendChild(box)
+  pvZoomMenuEl = box
+  zv?.setAttribute('aria-expanded', 'true')
+  inp.focus(); inp.select()
+}
+document.addEventListener('pointerdown', e => { if (pvZoomMenuEl && !pvZoomMenuEl.contains(e.target) && e.target !== $('zoomV')) pvZoomMenuClose() })
 let pvBarDone = false
-function pvBar() { // page-fit button next to fit-width (shell untouched: button built here)
+function pvBar() { // page-fit button, zoom menu and fit-width handler (shell untouched: built here)
   if (pvBarDone) return
   pvBarDone = true
-  const f = $('fitBtn')
+  const f = $('fitBtn'), zv = $('zoomV')
   if (!f) return
   const b = document.createElement('button')
   b.id = 'fitPageBtn'
   b.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="2" width="7" height="12" rx="1"/><path d="M1.5 5.5v5M1.5 5.5l1.3 1.3M1.5 5.5L.2 6.8M14.5 10.5v-5M14.5 10.5l1.3-1.3M14.5 10.5l-1.3-1.3"/></svg>'
   const tip = t('preview.zoomPage')
   b.title = tip; b.setAttribute('aria-label', tip); b.setAttribute('aria-pressed', 'false')
-  b.setAttribute('data-i18n-title', 'preview.zoomPage'); b.setAttribute('data-i18n-aria', 'preview.zoomPage') // future language switch picks it up via applyI18n
-  b.onclick = () => { pvModeSet('page'); pvModeApply(); pvRelayout() }
+  b.setAttribute('data-i18n-title', 'preview.zoomPage'); b.setAttribute('data-i18n-aria', 'preview.zoomPage')
+  b.onclick = () => pvFitMode('page')
   f.after(b)
-  f.onclick = () => { pvModeSet('width'); pvModeApply(); pvRelayout() } // replaces scale-2 fitPv: exact at any pvScale, immediate (no wait for next render)
-  $('zMinus').addEventListener('click', () => pvModeSet('pct'))
-  $('zPlus').addEventListener('click', () => pvModeSet('pct'))
+  f.onclick = () => pvFitMode('width')
+  if (zv) {
+    zv.setAttribute('role', 'button'); zv.tabIndex = 0
+    zv.setAttribute('aria-haspopup', 'menu'); zv.setAttribute('aria-expanded', 'false')
+    zv.title = t('preview.zoomMenu'); zv.setAttribute('aria-label', t('preview.zoomMenu'))
+    zv.onclick = pvZoomMenu
+    zv.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pvZoomMenu() } }
+  }
   pvModePaint()
 }
+setTimeout(pvBar) // after the boot code of later files assigned their zoom handlers
 const zoomV0 = $('zoomV') // guarded: a missing node must never kill the rest of the module (boot)
 if (zoomV0) new MutationObserver(() => pvRelayout()).observe(zoomV0, { childList: true, characterData: true, subtree: true }) // any zoom change relayouts slots
+if (pvBox0 && pvBox0.addEventListener) pvBox0.addEventListener('wheel', e => { // Ctrl+wheel and trackpad pinch: zoom around the pointer
+  if (!e.ctrlKey || window.Present?.isOn() || !pvSlots.length) return
+  e.preventDefault()
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY
+  if (pvWheelZ == null || Math.round(pvWheelZ) !== pvZoom) pvWheelZ = pvZoom
+  pvWheelZ = Math.max(PV_MIN, Math.min(PV_MAX, pvWheelZ * Math.exp(-dy * 0.002))) // fractional: small pinch steps add up
+  pvZoomTo(pvWheelZ, { x: e.clientX, y: e.clientY })
+}, { passive: false })
 addEventListener('resize', () => { if (!window.Present?.isOn() && pvZoomMode !== 'pct' && pvPageSize) { pvModeApply(); pvRelayout() } })
 function pvWatchDpr() { // moving the window to another display changes devicePixelRatio without a zoom change
   try { matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)').addEventListener('change', () => { pvRerasterSoon(); pvWatchDpr() }, { once: true }) } catch (e) {}

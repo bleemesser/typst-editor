@@ -2,7 +2,7 @@ async function paintImageFile(name) {
   let imageFile = $('imageFile')
   if (!imageFile) { imageFile = el('div', 'imageFile'); imageFile.id = 'imageFile'; $('editWrap').appendChild(imageFile) }
   const pdf = /\.pdf$/i.test(name), font = FONT_EXT.test(name)
-  const on = !!docId && !!activeFile && !tplName && (pdf || font || /\.(png|jpe?g|gif|webp|svg|avif|bmp|ico)$/i.test(name))
+  const on = !!tabHost() && !!activeFile && !tplName && (pdf || font || /\.(png|jpe?g|gif|webp|svg|avif|bmp|ico)$/i.test(name))
   imageFile.hidden = !on
   const clear = () => {
     if (imageFile.dataset.url) URL.revokeObjectURL(imageFile.dataset.url)
@@ -33,7 +33,8 @@ async function paintImageFile(name) {
   try {
     const staged = proposed ? sessionBytes(proposed, session.original || proposed.action === 'delete') : null
     if (proposed && staged == null) { toast(t('packages.fileAbsent')); view.onerror(); return }
-    const response = staged ? new Response(staged) : await fetch(fileUrl(name))
+    const cached = !staged && version != null ? fileCache.get(name) : null // the preview already holds these bytes
+    const response = staged ? new Response(staged) : cached && cached.version === version ? new Response(cached.bytes) : await fetch(fileUrl(name))
     if (!response.ok) throw Error(response.status)
     const bytes = await response.arrayBuffer()
     if (imageFile.dataset.key !== key) return

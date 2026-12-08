@@ -22,7 +22,20 @@ body.read #preview { padding-top: 24px; }
 #pvTools button.on { background: var(--sel); color: var(--text); }
 #pvTools button.on:hover { background: var(--sel); color: var(--text); filter: brightness(.97); }
 #pvTools .grp { display: flex; align-items: center; gap: 2px; font-size: 0; color: var(--sub); margin-left: 2px; padding-left: 4px; border-left: 1px solid var(--line); }
-#pvTools #zoomV { min-width: 46px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
+#pvTools #zoomV { min-width: 46px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; cursor: pointer; border-radius: 6px; padding: 5px 0; }
+#pvTools #zoomV:hover, #pvTools #zoomV[aria-expanded="true"] { background: var(--sel); }
+#pvTools #zoomV:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
+#pvZoomMenu { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 2px; min-width: 150px; padding: 4px; background: var(--card); border: 1px solid var(--line-2); border-radius: 10px; box-shadow: var(--sh-pop); }
+#pvZoomMenu input { width: 100%; box-sizing: border-box; height: 28px; margin-bottom: 2px; font-size: 13px; }
+#pvZoomMenu button { justify-content: flex-start; text-align: left; font-size: 13px; height: 28px; }
+#pvZoomMenu button.on { background: var(--sel); }
+
+/* Compile error or engine problem while drawn pages stay on screen */
+#pvNote { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 12; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 32px); padding: 7px 8px 7px 13px; font-size: 12.5px; line-height: 1.4; color: var(--text); background: var(--card); border: 1px solid var(--line-2); border-left: 3px solid var(--danger); border-radius: 10px; box-shadow: var(--sh-pop); }
+#pvNote[hidden] { display: none; }
+#pvNote span { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+#pvNote button { flex: none; height: 26px; font-size: 12px; }
+body.present #pvNote { display: none; }
 
 /* Virtual pages: one slot per page, only visible ones rasterized */
 .pvPage { position: relative; margin: 0 auto 16px; background: #fff; border-radius: 2px; box-shadow: 0 0 0 1px rgba(15, 17, 22, .07), 0 1px 3px rgba(15, 17, 22, .10), 0 12px 32px rgba(15, 17, 22, .10); overflow: hidden; }

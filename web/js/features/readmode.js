@@ -65,11 +65,14 @@ async function openReadView(token) {
       try { b.bmp.close() } catch (e) {}
     }
   }
-  zm.onclick = () => { scale = Math.max(0.6, +(scale - 0.15).toFixed(2)); paintPages() }
-  zp.onclick = () => { scale = Math.min(2.5, +(scale + 0.15).toFixed(2)); paintPages() }
+  zm.onclick = () => { scale = Math.max(0.6, +(scale - 0.15).toFixed(2)); paintPages().catch(() => {}) }
+  zp.onclick = () => { scale = Math.min(2.5, +(scale + 0.15).toFixed(2)); paintPages().catch(() => {}) }
 
   try {
-    const doc = await pvStandalone(data.content || '')
+    const files = await readFiles(token, data.files)
+    const stem = String(data.title || '').replace(/[\\/]+/g, '_').replace(/\.typ$/i, '').trim() || '__doc__'
+    const mainPath = '/' + (data.entry || (data.folder ? data.folder + '/' : '') + stem + '.typ') // the document compiles at its own path
+    const doc = await pvStandalone(data.content || '', files, mainPath)
     if (!doc || !doc.pdf || !doc.pages?.length) throw new Error('pdf')
     pdfBytes = doc.pdf; pages = doc.pages
     dl.disabled = false
@@ -79,4 +82,15 @@ async function openReadView(token) {
     wrap.append(el('p', null, t('share.readFallback')), el('pre', 'readSrc', data.content || ''))
     body.replaceChildren(wrap)
   }
+}
+async function readFiles(token, list) { // project files the shared document may read: [{name, bytes}], missing ones left out
+  if (!Array.isArray(list) || !list.length) return []
+  const base = '/api/r/' + encodeURIComponent(token) + '/files/'
+  const got = await Promise.all(list.map(async f => {
+    try {
+      const r = await fetch(base + String(f.path).split('/').map(encodeURIComponent).join('/'))
+      return r.ok ? { name: f.path, bytes: new Uint8Array(await r.arrayBuffer()) } : null
+    } catch (e) { return null }
+  }))
+  return got.filter(Boolean)
 }

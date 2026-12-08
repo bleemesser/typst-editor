@@ -15,8 +15,7 @@
   const pages = () => {
     const pv = $('preview')
     if (!pv) return []
-    const slots = pv.querySelectorAll('.pvPage')
-    return slots.length ? [...slots] : [...pv.querySelectorAll('canvas')]
+    return [...pv.querySelectorAll('.pvPage')]
   }
   const paintCount = n => { if (count) count.textContent = t('presentation.counter', { page: idx + 1, pages: n }) }
   function show(i, announce) {

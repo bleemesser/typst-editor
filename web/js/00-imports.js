@@ -1,10 +1,8 @@
 import * as Y from '/vendor/yjs-13.6.27-232b4982bc3f.js'
 import { WebsocketProvider } from '/vendor/y-websocket-1.5.0-8a98fc0aad78.js'
 import * as CMV from './vendor-cm.js?v=7' // bundled locally: single instance, no CDN risk
-const { EditorView, minimalSetup, Compartment, EditorState, StateField, StateEffect, RangeSet, Prec, hoverTooltip, keymap, Decoration, WidgetType, lineNumbers, gutterLineClass, GutterMarker, autocompletion, startCompletion, acceptCompletion, currentCompletions, closeCompletion, moveCompletionSelection, closeBrackets, snippetCompletion, nextSnippetField, prevSnippetField, indentMore, indentLess, foldGutter, foldKeymap, bracketMatching, indentUnit, typst_lezer, typstBuiltinSignatures, typstGlobalCompletions, typstMathCompletions, typstParser, typstTags, syntaxHighlighting, HighlightStyle, tags, linter, setDiagnostics, forEachDiagnostic } = CMV // must match vendor build (cache-busted via ?v=6)
+const { EditorView, minimalSetup, Compartment, EditorState, StateField, StateEffect, RangeSet, Prec, hoverTooltip, keymap, Decoration, WidgetType, lineNumbers, gutterLineClass, GutterMarker, autocompletion, startCompletion, acceptCompletion, currentCompletions, closeCompletion, moveCompletionSelection, closeBrackets, snippetCompletion, nextSnippetField, prevSnippetField, indentMore, indentLess, foldGutter, foldKeymap, bracketMatching, indentUnit, typst_lezer, typstBuiltinSignatures, typstGlobalCompletions, typstMathCompletions, typstParser, typstTags, syntaxHighlighting, HighlightStyle, tags, linter, setDiagnostics, forEachDiagnostic } = CMV // must match the vendor build (cache-busted via the ?v= query)
 // self-hosted vendor bundle (see vendor/manifest.json): versions pinned, no SRI overhead
-// TODO(modules/): split this inline script into modules/ (api.js, sidebar.js, comments.js, preview.js, dialogs.js)
-//   once the backend refactor lands — kept inline + unminified for reviewability in this run.
 
 const $ = id => document.getElementById(id)
 let toastT = 0

@@ -109,3 +109,24 @@ function pullRemote(ev) {
   scrollApplyEditor() // first sync of an opened doc: restore its saved editor spot
   queueRender()
 }
+const Y_MSG_QUOTA = 4 // server message: [4][state], 1 while the owner is over quota and saves are blocked
+let saveBlocked = false
+function yReadVarUint(d) { // lib0 varuint from a y-websocket decoder
+  let n = 0, m = 1
+  for (;;) { const r = d.arr[d.pos++]; n += (r & 127) * m; m *= 128; if (r < 128 || d.pos >= d.arr.length) return n }
+}
+function watchSaveQuota(pp) { // the save status says so while the server cannot store this document
+  pp.messageHandlers[Y_MSG_QUOTA] = (_enc, dec) => {
+    const blocked = yReadVarUint(dec) === 1
+    if (prov !== pp || blocked === saveBlocked) return
+    saveBlocked = blocked
+    paintSaveBlocked()
+  }
+}
+function paintSaveBlocked() {
+  const sv = $('save')
+  if (!sv) return
+  sv.classList.toggle('is-blocked', saveBlocked)
+  if (saveBlocked) { sv.textContent = t('docs.saveBlockedQuota'); sv.title = t('docs.saveBlockedQuota') }
+  else if (sv.textContent === t('docs.saveBlockedQuota')) { sv.textContent = t('docs.saved'); sv.title = '' }
+}
