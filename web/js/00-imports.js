@@ -27,15 +27,9 @@ async function api(m, url, body, tries = 3) { // Error carries .status/.detail; 
   }
   throw lastErr || new Error(t('common.requestFailed'))
 }
-function lsSet(k, v) { // quota: drop oldest pending stash, retry once, else smaller stash + toast (never silent)
+function lsSet(k, v) { // full storage: say so, never make room by dropping another document's draft
   try { localStorage.setItem(k, v); return true }
   catch (e) {
-    try {
-      const olds = []
-      for (let i = 0; i < localStorage.length; i++) { const kk = localStorage.key(i); if (kk && kk.startsWith('typst-pending-')) olds.push(kk) }
-      olds.slice(0, Math.max(1, olds.length - 1)).forEach(kk => localStorage.removeItem(kk)) // keep newest draft only
-      localStorage.setItem(k, v); return true
-    } catch (e2) {}
     try { toast(t('common.storageFull')) } catch (_) {}
     return false
   }

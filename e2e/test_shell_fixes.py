@@ -94,7 +94,7 @@ def test_api_key_dialog_closes_with_escape(page):
     expect(row).to_be_visible()
     page.wait_for_timeout(600)
     row.locator("input").fill("esc")
-    row.locator("button").click()
+    row.locator(".keyCreateBtn").click()
     expect(page.locator("#keySecret")).to_be_visible()
     page.keyboard.press("Escape")
     expect(page.locator("#keySecret")).to_have_count(0)

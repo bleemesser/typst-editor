@@ -25,7 +25,7 @@ function deferred() {
 function context(extra = {}) {
   const elements = new Map()
   const c = vm.createContext({ tplName: '', 
-    window: {},
+    window: {}, user: 'ann', ytext: null, stashFileLive: () => true, addEventListener() {},
     docId: 'document-a', docRole: 'owner', activeFile: 'chapter.typ', openN: 1,
     tplName: '', tplDirty: false, tabDirty: true, tabSaveFlight: null,
     tabVersions: new Map(), fileCache: new Map(), text: 'Draft', navigator: { onLine: true },
@@ -39,6 +39,7 @@ function context(extra = {}) {
     ...extra,
   })
   c.getT = () => c.text
+  vm.runInContext(readFileSync(resolve(root, 'web/js/features/drafts.js'), 'utf8'), c)
   return c
 }
 const saveSource = part('web/js/80-files-images.js', 'async function flushTab(', 'function tabLive()')
@@ -97,7 +98,7 @@ test('a file read does not change the active buffer before it finishes', async (
   const pending = deferred()
   const c = context({ activeFile: '', tabDirty: false, tabSeq: 0, TEXT_EXT: /\.(typ|bib|csv|tsv|json|yaml|yml|toml|xml|txt|csl)$/i,
     lastFiles: [{ path: 'chapter.typ', version: 'v1' }], loadProjectFiles: async () => true, fileRead: () => pending.promise,
-    flushTab: async () => true, tabSaveState: () => {}, setT: () => { throw new Error('must not replace dirty text') },
+    flushTab: async () => true, stashFileLive: () => true, tabSaveState: () => {}, setT: () => { throw new Error('must not replace dirty text') },
   })
   vm.runInContext(part('web/js/80-files-images.js', 'async function switchTab(', 'function offerFileStash('), c)
   const switching = c.switchTab('chapter.typ')
@@ -114,7 +115,7 @@ test('a file opened before the file list knows it saves against the version it w
   let shown = ''
   const c = context({ activeFile: '', tabDirty: false, tabSeq: 0, TEXT_EXT: /\.(typ|bib|csv|tsv|json|yaml|yml|toml|xml|txt|csl)$/i,
     lastFiles: [], loadProjectFiles: async () => false, fileRead: async () => ({ text: 'New file', version: 'v-read' }),
-    flushTab: async () => true, tabSaveState: () => {}, setT: text => { shown = text },
+    flushTab: async () => true, stashFileLive: () => true, tabSaveState: () => {}, setT: text => { shown = text },
     cm: { dispatch: () => {} }, editableComp: { reconfigure: () => {} }, editMode: () => {},
     paintTabs: () => {}, paintOwn: () => {}, paintShared: () => {}, lastShared: [], gutter: () => {}, closePop: () => {}, paintOutline: () => {},
     tabRestoreState: () => {}, scrollApplyEditor: () => {}, paintErr: () => {}, queueRender: () => {}, reanchor: () => {}, refreshHl: () => {},
@@ -173,7 +174,7 @@ test('opening a module right after a create asks the server when the list refres
   const calls = [], els = new Map()
   const c = context({
     myTpl: [], tplName: '', tplVer: '', tplDirty: false, tplOpenN: 0,
-    flushTpl: async () => true, flushTab: async () => true,
+    flushTpl: async () => true, flushTab: async () => true, stashRooms: () => true,
     tplCached: name => c.myTpl.find(x => x.name === name),
     api: async (method, url) => { calls.push([method, url]); return { name: 'numbers.csv', content: 'a,b', version: 'v1' } },
     autoCloseDrawer: () => {}, leaveDoc: () => {}, hidePops: () => {}, setView: () => {},
@@ -379,28 +380,4 @@ test('readonly navigation keeps latest draft locally only with consent and worki
       assert.ok(Date.now() - draft.t < 1000)
     }
   }
-})
-
-
-test('file draft recovery retains the local copy until a successful save', () => {
-  for (const text of ['Draft', 'Server text']) {
-    const saved = new Map([['document-achapter.typ', JSON.stringify({ t: Date.now(), c: 'Draft', version: 'v1' })]])
-    const c = context({ text, localStorage: { getItem: k => saved.get(k), removeItem: k => saved.delete(k) } })
-    vm.runInContext(part('web/js/80-files-images.js', 'function offerFileStash(', 'async function flushTab('), c)
-    c.offerFileStash('document-a', 'chapter.typ')
-    assert.ok(saved.has('document-achapter.typ'))
-  }
-})
-
-test('file draft recovery expires old copies and tolerates unavailable storage', () => {
-  let removed = false, offered = false
-  const c = context({ toast: () => { offered = true }, localStorage: {
-    getItem: () => JSON.stringify({ t: Date.now() - 86400001, c: 'Old draft' }), removeItem: () => { removed = true },
-  } })
-  vm.runInContext(part('web/js/80-files-images.js', 'function offerFileStash(', 'async function flushTab('), c)
-  c.offerFileStash('document-a', 'chapter.typ')
-  assert.equal(removed, true)
-  assert.equal(offered, false)
-  c.localStorage.getItem = () => { throw Error('unavailable') }
-  assert.doesNotThrow(() => c.offerFileStash('document-a', 'chapter.typ'))
 })

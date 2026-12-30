@@ -72,6 +72,8 @@ async function login(u, p) {
     $('p').value = ''; $('inv').value = ''
     try { const who = user, me = await api('GET', '/api/me'); avatarV = me.hasAvatar ? 1 : 0; hasPassword = me.has_password !== false; loadSpell(me.spell_language, who); loadAccountLang(me.ui_language, who) } catch (e) {} // avatar must show without reload
     $('login').style.display = 'none'; $('app').classList.add('on')
+    if ($('q')) { $('q').disabled = false; $('q').value = '' }
+    if ($('treeFilter')) $('treeFilter').value = ''
     cm.measure() // built hidden (login): remeasure sync now, else cursor/clicks off
     paintMe()
     const hadJoin = !!new URLSearchParams(location.search).get('join')
@@ -314,17 +316,17 @@ const unsafeState = () => { // edits that may not have reached the server yet
   const s = $('save').textContent || ''
   if (!docId && !tplName) return false
   if (openedTrashed || docRole === 'reviewer') return false
+  if (ytext && mainEdited && !roomFits(ytext)) return true
   const dirtyMark = [t('docs.offlineRetry'), t('docs.saveError', { msg: '' })]
   if (!dirtyMark.some(m => m && s.startsWith(m))) return false
   return !(prov && prov.wsconnected && synced && !activeFile && !tplName) // live the document text: Yjs already carried it
 }
 addEventListener('beforeunload', e => { if (unsafeState()) { e.preventDefault(); e.returnValue = '' } }) // offline/failed save: browser asks before closing
 addEventListener('pagehide', () => { // stash latest edits, 2s save may still be pending
-  const live = !!(prov && prov.wsconnected), unsent = (prov?.ws?.bufferedAmount || 0) > 0 // typed but still in the socket's buffer: dies with the tab
-  if (!tplDirty && !tabDirty && !fileLive?.dirty && !unsent && $('save').textContent.startsWith(t('docs.saved'))) return // nothing new to stash; an existing copy is cleared by the recovery offer on open (matching text, restore or expiry), never here
-  try { if (docId && ytext && docRole !== 'reviewer' && !openedTrashed && (!live || !synced || unsent)) { const c = ytext.toString(); if (c || unsent) lsSet('typst-pending-' + docId, JSON.stringify({ t: Date.now(), c })) } } catch (e) {} // live-but-unsynced too: WS bytes in flight die with the tab, keepalive below only runs when synced (openDoc offers restore, drops silently if converged)
+  stashMain()
   try { // file/template tab with unsaved edits: stash a copy (keepalive below may fail, switchTab offers restore)
-    if (docId && activeFile && tabDirty && typeof fileStashKey === 'function') lsSet(fileStashKey(docId, activeFile), JSON.stringify({ t: Date.now(), c: getT() }))
+    const host = typeof tabHost === 'function' ? tabHost() : docId
+    if (host && activeFile && tabDirty && typeof fileStashKey === 'function') lsSet(fileStashKey(host, activeFile), JSON.stringify({ t: Date.now(), user, c: getT() }))
     stashFileLive(fileLive)
   } catch (e) {}
   const head = { 'Content-Type': 'application/json' }
@@ -423,6 +425,8 @@ if (readTok) {
   bootSession().then(async d => { // session via cookie only (HttpOnly)
     user = d.user; avatarV = d.hasAvatar ? 1 : 0; hasPassword = d.has_password !== false; loadSpell(d.spell_language); loadAccountLang(d.ui_language, user) // persist avatar across reloads
     $('login').style.display = 'none'; $('app').classList.add('on')
+    if ($('q')) { $('q').disabled = false; $('q').value = '' }
+    if ($('treeFilter')) $('treeFilter').value = ''
     cm.measure() // see above: built hidden -> remeasure sync
     paintMe()
     const hadJoin = !!new URLSearchParams(location.search).get('join')

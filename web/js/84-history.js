@@ -190,15 +190,14 @@ async function versionSettings(project, draft = null) { // owner: rules for auto
   const grid = into => { const g = el('div', 'vsRow'); into.appendChild(g); return g }
   const secret = (into, key, value, saved, fallbackPh = '') => { // the saved token never comes back: the placeholder says so, typing replaces it, X removes it
     const c = el('div'), lb = el('label', null, t(key)), wrap = el('div', 'vsSecret'), inp = el('input'), tools = el('span', 'vsTools')
-    inp.type = 'password'; inp.value = value; inp.autocomplete = 'off'; inp.maxLength = 500; lb.htmlFor = inp.id = 'vs-' + key.split('.').pop()
+    inp.value = value; inp.maxLength = 500; lb.htmlFor = inp.id = 'vs-' + key.split('.').pop()
     const eye = icoBtn('vsEye', ICO_EYE), clear = icoBtn('vsClear', ICO_X); eye.type = clear.type = 'button'
     clear.title = t('history.tokenClear'); clear.setAttribute('aria-label', clear.title)
-    const show = on => { inp.type = on ? 'text' : 'password'; eye.innerHTML = on ? ICO_EYE_OFF : ICO_EYE; eye.title = t(on ? 'history.tokenHide' : 'history.tokenShow'); eye.setAttribute('aria-label', eye.title); eye.setAttribute('aria-pressed', String(on)) }
+    const show = tokenVisibility(inp, eye, 'history.tokenShow', 'history.tokenHide')
     const paint = () => { eye.hidden = !inp.value; clear.hidden = !inp.value && !saved; inp.placeholder = saved ? t('history.setTokenKept') : fallbackPh }
-    eye.onclick = () => { show(inp.type === 'password'); inp.focus() }
     clear.onclick = () => { inp.forget = saved || inp.forget; saved = false; inp.value = ''; show(false); paint(); inp.focus() }
     inp.oninput = paint
-    show(false); paint()
+    paint()
     tools.append(eye, clear); wrap.append(inp, tools); c.append(lb, wrap); into.appendChild(c); return inp
   }
   box.appendChild(el('div', 'mLabel', t('history.setAuto')))

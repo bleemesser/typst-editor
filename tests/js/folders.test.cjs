@@ -225,7 +225,7 @@ test('open tab keys are stable across documents', () => {
 test('closing a tab hides it and activates the left neighbour; the last tab closes the view', async () => {
   let closed = 0
   const c = tabsCtx({ projects: [{ id: 'p', entries: { documents: [{ id: 'd' }], files: [{ path: 'a.typ' }, { path: 'b.typ' }] } }],
-    flushTab: async () => true, closeView: () => { closed++ } })
+    flushTab: async () => true, stashRooms: () => true, closeView: () => { closed++ } })
   vm.runInContext("openTabs = ['d:d', 'f:a.typ', 'f:b.typ', 'r:old-module.typ']; openTabsScope = 'p'; activeFile = 'b.typ'", c)
   assert.deepEqual(Array.from(c.tabItems()), ['', 'a.typ', 'b.typ']) // stale keys of the old model drop out
   const switched = []

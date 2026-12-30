@@ -57,7 +57,7 @@ def test_shared_project_edits_become_one_package_with_hunks_folders_and_moves(sh
     got = a("read", path=f"/Report/.proposals/{pkg_id}")
     by_path = {f["path"]: f for f in got["files"]}
     assert len(by_path["/Report/Intro.typ"]["changes"]) == 2  # ONE and TEN stay separate hunks
-    assert by_path["/Report/Kapitel/New"]["action"] == "add" and by_path["/Report/Archiv/Old"]["action"] == "rename"
+    assert by_path["/Report/Kapitel/New.typ"]["action"] == "add" and by_path["/Report/Archiv/Old.typ"]["action"] == "rename"
     assert by_path["/Report/Gone.typ"]["action"] == "delete"
     # nothing changed yet
     assert a("read", path="/Report/Intro")["content"].startswith("one\n")

@@ -75,8 +75,9 @@ def create_folder(project_id: str, b: FolderPath, req: Request, user: str = Depe
         # parents are implied, but an explicit row keeps an empty chain visible
         if con.execute("SELECT COUNT(*) FROM project_folders WHERE project_id=?", (project_id,)).fetchone()[0] >= ROWS_MAX:
             raise HTTPException(400, "Too many folders in this project")
-        parts = path.split("/")
-        for i in range(1, len(parts) + 1):
+        parts, floor = path.split("/"), getattr(req.state, "folder_floor", "")
+        start = floor.count("/") + 2 if floor and path.startswith(floor + "/") else 1
+        for i in range(start, len(parts) + 1):
             con.execute("INSERT OR IGNORE INTO project_folders VALUES (?,?,?)", (project_id, "/".join(parts[:i]), db.now_iso()))
     projects.notify(project_id)
     return {"path": path}
@@ -91,7 +92,7 @@ async def rename_folder(project_id: str, b: FolderRename, req: Request, user: st
         return {"path": new, "updated_references": 0}
     if _within(new, old):
         raise HTTPException(400, "A folder cannot move into itself")
-    docs, paths, moves = await asyncio.to_thread(_rename_folder, project_id, old, new, user, b.fix_refs)
+    docs, paths, moves = await asyncio.to_thread(_rename_folder, project_id, old, new, user, b.fix_refs, getattr(req.state, "folder_floor", ""))
     changed = await project_files.relocate_docs(docs, moves, paths, "folder move")
     # notify() -> auto() -> prepared() takes the files lock; call it after release.
     await asyncio.to_thread(projects.notify, project_id)
@@ -120,7 +121,8 @@ def rename_folder_preview(project_id: str, b: FolderRename, req: Request, user: 
         con.close()
 
 
-def _rename_folder(project_id: str, old: str, new: str, user: str, fix_refs: bool = True) -> tuple[list[tuple[str, str, str]], set[str], dict[str, str]]:
+def _rename_folder(project_id: str, old: str, new: str, user: str, fix_refs: bool = True,
+                   floor: str = "") -> tuple[list[tuple[str, str, str]], set[str], dict[str, str]]:
     backups: project_files.Backups = {}
     docs: list[tuple[str, str, str]] = []
     with project_files.lock(project_id):
@@ -156,7 +158,8 @@ def _rename_folder(project_id: str, old: str, new: str, user: str, fix_refs: boo
                         con.execute("DELETE FROM project_folders WHERE project_id=? AND path=?", (project_id, p))
                 parts = new.split("/")
                 for p in ["/".join(parts[:i]) for i in range(1, len(parts) + 1)] + [_moved_depth(p, old, new, folder=True) for p in rows if _within(p, old)]:
-                    con.execute("INSERT OR IGNORE INTO project_folders VALUES (?,?,?)", (project_id, p, now))
+                    if not floor or p.startswith(floor + "/"):
+                        con.execute("INSERT OR IGNORE INTO project_folders VALUES (?,?,?)", (project_id, p, now))
                 owner = project_files.owner_of(con, project_id)
                 quota.check_quota(owner, 0, con)  # rewritten references can grow many files, like a single move
         except Exception:

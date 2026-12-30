@@ -14,15 +14,17 @@ log = logging.getLogger("typst.main")
 # --- API keys (MCP/agent access, M1) ---
 KEY_RE = re.compile(r"^tpe_[0-9a-f]{8}_[0-9a-f]{32}$")
 
-KEY_ROLES = ("editor", "reviewer")
+KEY_ROLES = ("reader", "reviewer", "editor", "manager")
 
-_ROLE_RANK = {"reviewer": 1, "editor": 2, "owner": 3}
+_ROLE_RANK = {"reader": 0, "reviewer": 1, "editor": 2, "manager": 3, "owner": 4}
 
 
 def cap_min(cap: str, role: str) -> str:
     # Effective rights = minimum of key sort and doc_role(); session cap
     # "owner" never restricts. Admin stays human UI: keys max out at editor.
-    if cap == "owner":
+    if cap == "manager":
+        cap = "editor"
+    if cap == "owner" or not role or role == "guest":
         return role
     return role if _ROLE_RANK.get(role, 0) < _ROLE_RANK.get(cap, 0) else cap
 
@@ -38,7 +40,9 @@ def verify_api_key(key: str) -> dict | None:
         return None
     con = db.connect()
     try:
-        r = con.execute("SELECT id, username, name, role, mode, expires_at, revoked FROM api_keys WHERE key_hash=?",
+        r = con.execute("SELECT k.id, k.username, COALESCE(a.display_name, k.name) AS name, k.role, k.mode, k.expires_at, "
+                        "k.revoked, k.scope_project, k.scope_folder, k.created_at FROM api_keys k "
+                        "LEFT JOIN agent_profiles a ON k.id=a.key_id WHERE k.key_hash=?",
                         (auth.sha(key),)).fetchone()
         if not r or r["revoked"]:
             return None
@@ -59,6 +63,7 @@ def verify_api_key(key: str) -> dict | None:
         except Exception as e:
             log.warning("api key last_used failed: %s", e)
         return {"id": r["id"], "user": r["username"], "role": r["role"], "mode": r["mode"], "key_name": r["name"] or "",
-                "expires_at": r["expires_at"] or ""}
+                "expires_at": r["expires_at"] or "", "scope_project": r["scope_project"], "scope_folder": r["scope_folder"],
+                "created_at": r["created_at"]}
     finally:
         con.close()

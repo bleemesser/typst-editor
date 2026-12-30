@@ -170,10 +170,13 @@ class AvatarSet(BaseModel):
 
 
 class KeyCreate(BaseModel):
+    agent_name: str = Field(default="", max_length=40, pattern=r"^[^\[\]\r\n]*$")
+    webhook: str = Field(default="", max_length=2048)
     name: str = Field(default="", max_length=40, min_length=1)
     role: str = Field(default="editor", max_length=20)
     mode: str = Field(default="auto", pattern="^(auto|direct|propose)$")
     expires_in_days: int | None = Field(default=None, ge=1, le=365)
+    scope: str = Field(default="", max_length=300)  # /Project or /Project/Folder; '' = all projects
 
 
 class KeyUpdate(BaseModel):

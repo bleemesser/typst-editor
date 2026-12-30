@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
+import socket
 import sqlite3
 from urllib.parse import urlsplit
 
@@ -15,6 +17,26 @@ from backend.services.snapshots import prune_snaps
 
 router = APIRouter()
 log = logging.getLogger(__name__)
+
+
+def _origin(u: str) -> str:
+    """Return normalized host:port for token ownership checks, or empty string on invalid URLs."""
+    try:
+        p = urlsplit(u)
+        if not p.hostname:
+            return ""
+        if ":" in p.hostname:
+            host = str(ipaddress.IPv6Address(p.hostname))
+        elif p.hostname[0].isdigit():
+            try:
+                host = str(ipaddress.IPv4Address(socket.inet_aton(p.hostname)))
+            except OSError:
+                host = p.hostname.encode("idna").decode()
+        else:
+            host = p.hostname.encode("idna").decode()
+        return f"{host}:{p.port if p.port is not None else 443}"
+    except (ValueError, UnicodeError, OSError):
+        return ""
 
 
 @router.get("/api/docs/{doc_id}/snapshots")
@@ -362,8 +384,8 @@ def set_versioning(project_id: str, b: VersionSettings, req: Request, user: str 
     with db.tx() as con:
         projects.require(con, project_id, user, owner=True)
         old = project_history.settings(con, project_id)
-        # A token is for its host: a new host never gets the previous one.
-        kept = old["token"] if urlsplit(remote).netloc == urlsplit(old["remote"]).netloc else ""
+        # keep a saved token only when the canonical origin matches the previous remote
+        kept = old["token"] if _origin(remote) == _origin(old["remote"]) else ""
         token = kept if b.token is None else project_git.seal(b.token.strip())
         con.execute("INSERT INTO project_versioning (project_id,auto,auto_minutes,auto_keep,git,remote,branch,token,push) VALUES (?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(project_id) DO UPDATE SET auto=excluded.auto,auto_minutes=excluded.auto_minutes,auto_keep=excluded.auto_keep,git=excluded.git,"

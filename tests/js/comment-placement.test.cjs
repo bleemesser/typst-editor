@@ -395,6 +395,7 @@ test('a proposal line lists every change and comment as its own item', () => {
     threadEditorRange: th => ({ from: th.a, to: th.b }), cm: { state: { doc: { lines: 1, line: () => ({ from: 0, to: 20 }), lineAt: () => ({ number: 1 }) } } },
     popThreadId: null, paintPopItems: list => { items = list }, el: card, icoBtn: card, colOf: () => '', paintAvatar() {}, t: key => key, ICO_TRASH: '',
     threadCard: th => card('th', th.id), visibleChange: text => text })
+  vm.runInContext(source.slice(source.indexOf('function agentLabel'), source.indexOf('function commentProposal')), c)
   vm.runInContext(pkg.slice(pkg.indexOf('function sessionRangeOnLine'), pkg.indexOf('function paintSessionSelection')), c)
   c.sessionCard({ index: 1 })
   assert.equal(JSON.stringify(items.map(item => item.id)), JSON.stringify(['s:0', 's:1', 't:on-change', 't:on-delete', 't:live-suggestion', 't:line-comment']))
@@ -438,7 +439,7 @@ test('a comment card quotes the text its mark covers now, not the text it was wr
   const c = vm.createContext({ mainThreads: null, window: {}, docId: 'd', openN: 1, docRole: 'owner', openedTrashed: false, user: 'u', el: card, icoBtn: tag => card('button', tag), ICO_CHECK: '', ICO_UNDO: '', ICO_EDIT: '', ICO_TRASH: '', ICO_SEND: '',
     t: key => key, ago: () => '', colOf: () => '', paintAvatar() {}, wireMentions() {}, popDrafts: new Map(), richText: text => card('p', 'tx', text),
     threadEditorRange: th => ({ from: th.a, to: th.b }), cm: { state: { doc: { sliceString: (a, b) => 'Dies e Zele wird'.slice(a, b) } } } })
-  vm.runInContext(source.slice(source.indexOf('function commentProposal'), source.indexOf('function invalidateCommentCache')), c)
+  vm.runInContext(source.slice(source.indexOf('function agentLabel'), source.indexOf('function invalidateCommentCache')), c)
   const walk = node => [node, ...(node.children || []).flatMap(walk)]
   const quote = th => walk(c.threadCard({ id: 'c', username: 'u', created_at: '', replies: [], text: 'note', ...th })).find(n => n.className === 'qt').textContent
   assert.equal(quote({ quote: 'Diese Zeile wird', a: 0, b: 16 }), '"Dies e Zele wird"')
@@ -495,7 +496,7 @@ test('a reviewer acts on the live comment under a proposal overlay', () => {
     window: { changeSession: { original: false, package: { id: 'p', author: 'bob', open: true } } },
     t: key => key, ago: () => '', colOf: () => '', paintAvatar() {}, wireMentions() {}, popDrafts: new Map(), richText: text => card('p', 'tx', text),
     api: (method, url, body) => { calls.push([method, url, body]); return Promise.resolve({}) }, refresh: () => Promise.resolve(), toast() {} })
-  vm.runInContext(source.slice(source.indexOf('function commentProposal'), source.indexOf('function invalidateCommentCache')), c)
+  vm.runInContext(source.slice(source.indexOf('function agentLabel'), source.indexOf('function invalidateCommentCache')), c)
   const th = { id: 'c', username: 'alice', created_at: '', replies: [], text: 'proposed', resolved: 1, _live: { text: 'live', resolved: false },
     _proposedEdit: true, _proposedResolve: true, _changeId: 'x', _changeUser: 'bob' }
   const buttons = c.threadCard(th).children[0].children[2].children

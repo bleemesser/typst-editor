@@ -153,7 +153,7 @@ async function openProjectOnly(pid, path = '', opts = {}) {
     return ok
   }
   if (window.suggestionDraft && !await leaveSuggestionDraft()) return false
-  if (!(await flushTpl()) || !await flushTab(true)) return false
+  if (!(await flushTpl()) || !await flushTab(true) || !stashRooms()) return false
   navState().landing = pid
   if (docId || tplName || docProject || !welcomeOn()) closeView()
   else { paintOwn(); paintWelcome() }

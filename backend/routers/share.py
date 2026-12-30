@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from backend import auth, db, deps, sync
 from backend.constants import INVITE_SECONDS
 from backend.schemas import InviteNew, JoinBody, Share
-from backend.services import notifications, project_files, projects
+from backend.services import agents, notifications, project_files, projects
 from backend.services.sidebar import notify_sidebar
 
 router = APIRouter()
@@ -266,6 +266,7 @@ def list_members(doc_id: str, req: Request, user: str = Depends(deps.me)) -> dic
         if d["owner"] != user and not con.execute("SELECT 1 FROM project_members WHERE project_id=? AND username=?", (project_id, user)).fetchone():
             project_id = None
         rows = con.execute("SELECT username FROM shares WHERE doc_id=? UNION SELECT username FROM project_members WHERE project_id=? ORDER BY username", (doc_id, project_id)).fetchall()
-        return {"members": [d["owner"], *[r["username"] for r in rows if r["username"] != d["owner"]]]}
+        return {"members": [d["owner"], *[r["username"] for r in rows if r["username"] != d["owner"]]],
+                "agents": [a for a in agents.members(con, project_id) if a["owner"] == user] if project_id else []}
     finally:
         con.close()

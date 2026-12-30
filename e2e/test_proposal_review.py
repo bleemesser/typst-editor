@@ -81,3 +81,46 @@ def test_pending_proposals_show_on_the_review_button_and_changes_can_be_stepped_
     page.locator('#sugDiscard').click()
     page.locator('#sugSend').wait_for(state='hidden')
     assert page.request.get(f'/api/docs/{did}').json()['content'] == 'alpha one\nbeta two\nGAMMA three\n'
+
+
+def test_empty_project_proposal_creating_first_document_can_be_reviewed_and_accepted(page):
+    register(page, 'review_empty_proj')
+    project = page.request.post('/api/projects', data={'title': 'Empty Target'}).json()['id']
+    new_doc_id = 'd_createdbyagent01'
+    package = page.request.post(f'/api/projects/{project}/proposals', data={
+        'title': 'Add first document',
+        'files': [{
+            'kind': 'document',
+            'doc_id': new_doc_id,
+            'action': 'add',
+            'target': 'report',
+            'content': '= Agent Report\n\nCreated without a scratch document.\n',
+        }],
+    }).json()
+    page.reload()
+    page.locator('#welcome .wProj', has_text='Empty Target').click()
+    # Empty project landing shows the open proposal directly, and the sidebar badge is clickable
+    prop_row = page.locator('#welcome .wRow', has_text='Add first document')
+    expect(prop_row).to_be_visible()
+    expect(page.locator('#own button.proposal-count')).to_have_text('1')
+    # Open via landing page row, then close back to landing page
+    prop_row.click()
+    expect(page.locator('#sugBar')).to_contain_text('Add first document')
+    expect(page.locator('.cm-content')).to_contain_text('Agent Report')
+    page.locator('#sugDiscard').click()
+    expect(page.locator('#welcome .wRow', has_text='Add first document')).to_be_visible()
+    # Open directly via openTopPackage (same entry point as inbox notifications)
+    page.evaluate('a => window.openTopPackage({ project: a[0], id: a[1] })', [project, package['id']])
+    expect(page.locator('#sugBar')).to_contain_text('Add first document')
+    page.locator('#sugDiscard').click()
+    expect(page.locator('#welcome .wRow', has_text='Add first document')).to_be_visible()
+    # Open via sidebar proposal badge picker, then accept all changes
+    page.locator('#own button.proposal-count').click()
+    page.locator('#pickPop .pkRow', has_text='Add first document').click()
+    expect(page.locator('#sugBar')).to_contain_text('Add first document')
+    page.locator('#sugSend').click()
+    expect(page.locator('#sugBar')).to_be_hidden()
+    expect(page.locator('#title')).to_have_text('report')
+    expect(page.locator('.cm-content')).to_contain_text('Created without a scratch document.')
+    assert page.request.get(f'/api/docs/{new_doc_id}').json()['content'] == '= Agent Report\n\nCreated without a scratch document.\n'
+    assert not _pending(page, project)

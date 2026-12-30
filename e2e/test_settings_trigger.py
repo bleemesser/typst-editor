@@ -37,3 +37,24 @@ def test_collapsed_rail_avatar_opens_settings(page):
     page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     expect(pop).not_to_be_visible()
     expect(rail).to_have_attribute("aria-expanded", "false")
+
+
+def test_integration_tokens_are_masked_without_login_fields(page):
+    register(page, "e2e_token_fields")
+    page.evaluate("window.openSettingsCategory('integrations')")
+    view = page.locator('#setPop .setView[data-category="integrations"]')
+    expect(view.locator("#zoteroApiKey")).to_be_visible()
+    expect(view.locator('input[type="password"]')).to_have_count(0)
+    expect(view.locator("#gitEmail")).to_have_attribute("autocomplete", "off")
+    for selector in ("#gitToken", "#zoteroApiKey"):
+        field = view.locator(selector)
+        expect(field).to_have_value("")
+        expect(field).to_have_attribute("autocomplete", "off")
+        field.fill("test-token")
+        expect(field).to_have_css("-webkit-text-security", "disc")
+        field.locator("..").locator(".vsEye").click()
+        expect(field).to_have_css("-webkit-text-security", "none")
+        expect(field).to_have_value("test-token")
+        field.locator("..").locator(".vsClear").click()
+        expect(field).to_have_value("")
+        expect(field).to_have_css("-webkit-text-security", "disc")

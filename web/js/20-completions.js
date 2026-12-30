@@ -306,7 +306,7 @@ function commentHover(view, pos) { // full comment view + command docs below, cl
     const div = document.createElement('div'); div.className = 'typ-hover full'
     for (const th of list.slice(0, 3)) {
       const h = document.createElement('div'); h.style.marginBottom = '6px'
-      const nm = document.createElement('b'); nm.textContent = th.author || th.username; nm.style.color = colOf(th.username)
+      const nm = document.createElement('b'); nm.textContent = commentAuthor(th); nm.style.color = colOf(th.username)
       h.appendChild(nm); h.appendChild(document.createTextNode(' · ' + ago(th.created_at)))
       if (th.suggestion_status === 'pending') {
         const span = tokenSafeSpan(th.suggestion_old, diffSpan(th.suggestion_old, th.replacement))

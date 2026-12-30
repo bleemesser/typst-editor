@@ -30,6 +30,7 @@ class Link:
     ctx: Ctx
     expires: float
     path: str = ""  # upload target
+    package: str = ""
     name: str = ""  # download file name
     mime: str = ""
     data: bytes = b""
@@ -58,9 +59,9 @@ def offer_download(ctx: Ctx, name: str, mime: str, data: bytes) -> str:
     return _add(Link(ctx, time.monotonic() + TTL, name=name, mime=mime, data=data))
 
 
-def offer_upload(ctx: Ctx, path: str, key_id: str) -> str:
+def offer_upload(ctx: Ctx, path: str, key_id: str, package: str = "") -> str:
     """Offer a one-shot upload link to `path` with the rights of the API key `key_id`."""
-    return _add(Link(ctx, time.monotonic() + TTL, path=path, key_id=key_id))
+    return _add(Link(ctx, time.monotonic() + TTL, path=path, package=package, key_id=key_id))
 
 
 def _key_live(key_id: str) -> bool:
@@ -104,4 +105,4 @@ async def upload(token: str, req: Request) -> dict:
     body = await deps.read_capped_body(req, UPLOAD_MAX)
     import base64
 
-    return await mcp_fs.write(link.ctx, link.path, content_base64=base64.b64encode(body).decode(), force=True)
+    return await mcp_fs.write(link.ctx, link.path, content_base64=base64.b64encode(body).decode(), force=True, package=link.package)

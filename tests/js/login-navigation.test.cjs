@@ -222,3 +222,43 @@ test('the admin invite-code field stays unless the join link itself admits sign-
   c.joinToken = () => ''; c.paintRegFields()
   assert.equal(fields.regHint.style.display, '')
 })
+
+test('login and session restore enable #q and clear sidebar search inputs', async () => {
+  const mkNodes = () => ({
+    login: { style: {} },
+    app: { classList: { add() {} } },
+    go: { disabled: false, textContent: '' },
+    mode: { disabled: false },
+    p: { value: 'secret123' },
+    inv: { value: '' },
+    q: { disabled: true, value: 'alice' },
+    treeFilter: { disabled: true, value: 'alice' },
+  })
+  const bootNodes = mkNodes()
+  await vm.runInContext(restore, vm.createContext({
+    api: async () => ({ user: 'alice' }), loadSpell() {}, loadAccountLang() {}, paintMe() {},
+    $: id => bootNodes[id] || { style: {}, classList: { add() {} } }, cm: { measure() {} },
+    sidebar: async () => {}, watchSidebar() {}, loadInbox: async () => {}, loadServerFonts: async () => {}, loadTpl: async () => {},
+    checkJoin: async () => false, lastOwn: [], lastShared: [], openDoc() {},
+    bootDoc: null, docId: '', openingDoc: false, tplName: '', URLSearchParams, location: { search: '', hash: '' }, console,
+  }))
+  assert.equal(bootNodes.q.disabled, false)
+  assert.equal(bootNodes.q.value, '')
+  assert.equal(bootNodes.treeFilter.value, '')
+
+  const loginNodes = mkNodes()
+  const loginFn = source.slice(source.indexOf('async function login('), source.indexOf("$('login').onsubmit"))
+  const ctx = vm.createContext({
+    api: async (_m, path) => (path === '/api/me' ? { hasAvatar: false } : { user: 'alice' }),
+    loadSpell() {}, loadAccountLang() {}, paintMe() {}, t: k => k, regMode: false, joinToken: () => '',
+    $: id => loginNodes[id] || { style: {}, classList: { add() {} } }, cm: { measure() {} },
+    sidebar: async () => {}, watchSidebar() {}, loadInbox: async () => {}, loadServerFonts: async () => {}, loadTpl: async () => {},
+    checkJoin: async () => false, openN: 0, docId: '', tplName: '', lastOwn: [], lastShared: [], openDoc() {},
+    URLSearchParams, location: { search: '' },
+  })
+  vm.runInContext(loginFn, ctx)
+  await ctx.login('alice', 'secret123')
+  assert.equal(loginNodes.q.disabled, false)
+  assert.equal(loginNodes.q.value, '')
+  assert.equal(loginNodes.treeFilter.value, '')
+})

@@ -18,8 +18,11 @@ def test_api_key_role_switch_in_place(page, base_url):
     pop = _open_api_settings(page)
     row = pop.locator(".keyCreateRow")
     row.locator("input").fill("e2e-role")
-    row.locator("select").nth(0).select_option("reviewer")
-    row.locator("button").click()
+    role_pick = row.locator('.keyPick[data-setting-field="keyRole"]')
+    role_pick.click()
+    page.locator("#menu button", has_text="only review").click()
+    expect(role_pick).to_have_text("only review")
+    row.locator(".keyCreateBtn").click()
     overlay = page.locator("#keySecret")
     expect(overlay).to_be_visible()
     secret = overlay.locator(".keySecretValue").input_value()
@@ -38,6 +41,22 @@ def test_api_key_role_switch_in_place(page, base_url):
     keys = page.context.request.get(f"{base_url}/api/keys")  # keys are managed by the web session only
     assert keys.ok
     assert next(k for k in keys.json()["keys"] if k["name"] == "e2e-role")["role"] == "editor"
+
+
+def test_failed_key_creation_keeps_the_webhook(page):
+    register(page, "e2e_key_hook")
+    page.click("#railAv")
+    pop = page.locator("#setPop")
+    pop.locator('.setNavItem[data-category="api"]').click()
+    expect(pop.locator(".keyCreateRow")).to_be_visible()
+    page.wait_for_timeout(600)  # key/session fetches re-render the settings view once
+    pop.locator(".keyCreateRow input").fill("hooked")
+    pop.locator(".keyHook").fill("http://127.0.0.1/hook")
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/api/keys")) as resp:
+        pop.locator(".keyCreateBtn").click()
+    assert resp.value.status == 400
+    expect(pop.locator(".keyCreateBtn")).to_be_enabled()
+    expect(pop.locator(".keyHook")).to_have_value("http://127.0.0.1/hook")
 
 
 def test_git_email_saves_with_its_button(page, base_url):

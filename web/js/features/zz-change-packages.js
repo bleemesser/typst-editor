@@ -5,6 +5,17 @@ const sessionKey = f => [f.kind, f.doc_id || '', f.path].join(':')
 const packageOpen = p => !!p?.open
 const sessionCommentChanges = s => s.package ? s.package.comment_changes || 0 : (s.draftComments || []).filter(c => c.replaces_id).length
 const sessionDocumentTab = file => '@proposal-doc/' + file.doc_id + '.typ'
+function sessionTabOf(file) {
+  if (!file) return ''
+  if (file.kind === 'document') return file.action === 'add' ? sessionDocumentTab(file) : file.doc_id === docId ? '' : '@doc/' + file.doc_id
+  return file.path
+}
+function sessionFirstFile(s) {
+  const list = [...(s?.files?.values() || [])]
+  return list.find(f => f.kind === 'document' && f.action === 'add')
+    || list.find(f => f.kind === 'file' && /\.typ$/i.test(f.path))
+    || list[0] || null
+}
 function sessionIdentity(name) {
   const added = [...(window.changeSession?.files.values() || [])].find(f => f.kind === 'document' && f.action === 'add' && sessionDocumentTab(f) === name)
   return added || (name ? { kind: 'file', doc_id: '', path: name } : { kind: 'document', doc_id: docId, path: '' })
@@ -224,6 +235,12 @@ async function sessionActivate(preserveView = false) {
   const s = window.changeSession
   if (!s || s.project !== docProject) return
   const identity = sessionCurrent(), key = sessionKey(identity)
+  if (identity.kind === 'document' && !identity.doc_id) {
+    setT('', preserveView)
+    cm.dispatch({ effects: editableComp.reconfigure(editMode(false)) })
+    paintFileExtras(); paintCsv(); fmtSync(); sessionPaint(); paintSuggestionControls(); paintSessionSidebar()
+    return
+  }
   let item
   try { item = await sessionEnsure(identity) }
   catch (e) { // a package file deleted/failed since the proposal must degrade, never crash the open
@@ -285,6 +302,10 @@ async function startChangeSession(proposal = null, project = docProject) { // pr
     if (project !== docProject || docId !== current || openN !== epoch || window.changeSession || window.suggestionDraft) return
     closePop(true); closeFileLive() // a proposal edits through the session, not the module's room; its comments give way to the document's
     window.changeSession = s
+    if (!docId && (!activeFile || !s.files.has(sessionKey(sessionCurrent())))) {
+      const first = sessionFirstFile(s)
+      if (first) { activeFile = sessionTabOf(first); tabDirty = false; tabSig = '' }
+    }
     await sessionActivate()
     paintOwn(); paintShared(lastShared); paintTabs()
     return window.changeSession === s
@@ -329,7 +350,7 @@ async function submitChangeSession() {
   } catch (e) { toast(e.status === 409 && /^Original (file|passage) changed/.test(e.message) ? t('packages.sourceConflict') : e.message); return false }
   finally { s.busy = false; if (window.changeSession === s) { sessionStash(); await sessionActivate() } paintSuggestionControls() }
 }
-async function endChangeSession(discard = false, preserveView = false, mainText = null) {
+async function endChangeSession(discard = false, preserveView = false, mainText = null, keepHost = false) {
   const s = window.changeSession
   if (!s) return true
   if (s.busy && !discard) return false
@@ -356,24 +377,36 @@ async function endChangeSession(discard = false, preserveView = false, mainText 
     else setT(mainText ?? shadow, preserveView && !addedTab)
     cm.dispatch({ effects: editableComp.reconfigure(editMode(tabCanEdit(activeFile))) })
     paintTabs(); paintFileExtras(); paintOutline(); loadComments().catch(() => {}); reanchor(); gutter(); refreshHl(); queueRender()
+  } else if (key) {
+    activeFile = ''
+    if (await sessionOriginalSwitchTab(key, true, preserveView)) {
+      cm.dispatch({ effects: editableComp.reconfigure(editMode(tabCanEdit(activeFile))) })
+      paintTabs(); paintFileExtras(); paintOutline(); gutter(); refreshHl()
+    }
   }
-  paintSuggestionControls(); await sidebar(); return true
+  paintSuggestionControls(); await sidebar()
+  if (!keepHost && !docId && !activeFile && !window.changeSession && typeof openProjectOnly === 'function' && typeof projects !== 'undefined' && projects.some(p => p.id === s.project)) {
+    await openProjectOnly(s.project)
+  }
+  return true
 }
 function packageSummary(p) {
   const n = p.change_count + p.comment_changes
-  return [p.author_name || p.author, n === 1 ? t('comments.draftCountOne') : n > 1 ? t('comments.draftCountMany', { n }) : '',
+  return [agentLabel(p.author_name, p.author), n === 1 ? t('comments.draftCountOne') : n > 1 ? t('comments.draftCountMany', { n }) : '',
     new Date(p.updated_at).toLocaleString(), !p.open ? t('comments.completedPackage') : p.accepted ? t('packages.partial') : ''].filter(Boolean).join(' · ')
 }
-async function choosePackage() {
+async function choosePackage(targetProject = '', anchor = reviewButton) {
   try {
-    const project = docProject, epoch = ++packageLoad, previous = window.changeSession
+    const project = targetProject || docProject
+    if (!project) return
+    const epoch = ++packageLoad, previous = window.changeSession
     const response = await api('GET', '/api/projects/' + project + '/proposals?include_closed=true')
-    if (project !== docProject || epoch !== packageLoad) return
+    if (epoch !== packageLoad || (!targetProject && project !== docProject)) return
     packageList = response.packages
-    const original = !!previous && !previous.original // already looking at the original: no entry for it
+    const original = !!previous && (!previous.project || previous.project === project) && !previous.original // already looking at the original: no entry for it
     const choice = await pickPop(t('packages.choose'), [...original ? [[t('packages.original'), '']] : [], ...packageList.map(p => [p.title,
-      packageSummary(p)])], reviewButton)
-    if (choice == null || project !== docProject || window.changeSession !== previous) return
+      packageSummary(p)])], anchor)
+    if (choice == null || window.changeSession !== previous || (!targetProject && project !== docProject)) return
     if (original && choice === 0) {
       if (previous?.package) { closePop(true); previous.original = true; await sessionActivate() }
       else await endChangeSession()
@@ -381,6 +414,7 @@ async function choosePackage() {
     }
     const selected = packageList[choice - +original]
     if (!selected) return
+    if (project !== docProject) { await openTopPackage({ project, id: selected.id }); return }
     const stale = previous?.package?.id === selected.id && !previous.dirty && (selected.revision !== previous.package.revision || selected.open !== previous.package.open)
     if (previous?.package?.id === selected.id && !stale) { closePop(true); previous.original = false; await sessionActivate(); return } // changed elsewhere and nothing unsaved here: reopen the current version
     if (previous && !await endChangeSession()) return
@@ -388,25 +422,42 @@ async function choosePackage() {
     await startChangeSession(proposal, project)
   } catch (e) { toast(e.message) }
 }
+window.choosePackage = choosePackage
 // topbar chip opener - entry {project|project_id, title?, id?, author?, updated_at?}
 async function openTopPackage(entry) { // true once the proposal (or, when it is closed, its project) is shown
   const pid = entry?.project ?? entry?.project_id
   if (!pid) return false
   if (entry.id && docProject === pid && window.changeSession?.package?.id === entry.id) return true // this package is already active
   if (window.changeSession && !await endChangeSession()) return // standard save/discard prompts
+  let emptyHost = false
   if (docProject !== pid) {
     const row = [...(lastOwn || []), ...(lastShared || [])].find(x => x.project_id === pid)
-    if (!row) { toast(t('projects.openLinkedDoc')); await sidebar(); return } // no visible document of that project
-    await openDoc(row.id)
-    if (docProject !== pid) return // open failed or raced
+    if (row) {
+      await openDoc(row.id)
+      if (docProject !== pid) return // open failed or raced
+    } else {
+      const proj = (typeof projects !== 'undefined' && projects.find(p => p.id === pid))
+        || (typeof refreshProject === 'function' ? await refreshProject(pid) : null)
+      if (!proj || typeof openFileOnly !== 'function') { toast(t('projects.openLinkedDoc')); await sidebar(); return }
+      if (!await openFileOnly(proj, '')) return
+      if (docProject !== pid) return
+      emptyHost = true
+    }
   }
   try {
     if (!entry.id) { await choosePackage(); return false } // entry without id: fall back to the in-project picker
     const proposal = await api('GET', '/api/projects/' + pid + '/proposals/' + entry.id).catch(e => { if (e.status === 404) return null; throw e })
-    if (!packageOpen(proposal)) return docProject === pid // accepted or discarded meanwhile: the project is enough
+    if (!packageOpen(proposal)) {
+      if (emptyHost && typeof openProjectOnly === 'function') await openProjectOnly(pid)
+      return docProject === pid || emptyHost // accepted or discarded meanwhile: the project is enough
+    }
     await startChangeSession(proposal, pid)
+    if (emptyHost && !window.changeSession && typeof openProjectOnly === 'function') await openProjectOnly(pid)
     return window.changeSession?.package?.id === entry.id
-  } catch (e) { toast(e.message); return false }
+  } catch (e) {
+    if (emptyHost && !window.changeSession && typeof openProjectOnly === 'function') await openProjectOnly(pid)
+    toast(e.message); return false
+  }
 }
 window.openTopPackage = openTopPackage
 async function acceptSessionSelection(fileId = '', changeId = '', cell = null, fieldEdit = null, includeDependencies = false) {
@@ -431,6 +482,9 @@ async function acceptSessionSelection(fileId = '', changeId = '', cell = null, f
     const renamedDocument = [...s.files.values()].find(f => f.kind === 'document' && f.action === 'rename' && f.doc_id === docId && !proposal.files.some(p => p.id === f.id && p.action === 'rename'))
     if (renamedDocument) { docTitle = renamedDocument.target; tabSig = '' }
     const acceptedAddedDocument = [...s.files.values()].find(f => f.kind === 'document' && f.action === 'add' && sessionDocumentTab(f) === activeFile && !proposal.files.some(p => p.id === f.id && p.action === 'add'))
+    const createdDoc = acceptedAddedDocument || acceptedDocuments.find(f => f.action === 'add')
+    const createdFile = [...s.files.values()].find(f => f.kind === 'file' && f.action === 'add' && f.path === activeFile && !proposal.files.some(p => p.id === f.id && p.action === 'add'))
+      || [...s.files.values()].find(f => f.kind === 'file' && f.action === 'add' && !proposal.files.some(p => p.id === f.id && p.action === 'add'))
     if (acceptedAddedDocument) { activeFile = ''; tabDirty = false; tabSig = '' }
     s.package = proposal; s.files = new Map(proposal.files.map(f => [sessionKey(f), sessionRuntime(f)]))
     s.dirty = false
@@ -460,11 +514,26 @@ async function acceptSessionSelection(fileId = '', changeId = '', cell = null, f
     else if (!packageOpen(proposal)) {
       const accepted = acceptedDocuments.find(f => f.doc_id === docId)
       const main = accepted && shadow === accepted.base ? accepted.content : shadow // WS echo may arrive after the accept response
-      s.busy = false; await endChangeSession(true, true, main)
+      s.busy = false
+      if (!docId && (createdDoc || createdFile)) {
+        await endChangeSession(true, true, main, true)
+        if (createdDoc) await openDoc(createdDoc.doc_id)
+        else if (createdFile && typeof projects !== 'undefined' && typeof openFileOnly === 'function') {
+          const proj = projects.find(x => x.id === s.project)
+          if (proj) await openFileOnly(proj, createdFile.path)
+        }
+      } else {
+        await endChangeSession(true, true, main)
+      }
     }
     else {
       s.busy = false
-      if (acceptedAddedDocument) await openDoc(acceptedAddedDocument.doc_id)
+      const openAdded = acceptedAddedDocument || (!docId ? createdDoc : null)
+      if (openAdded) await openDoc(openAdded.doc_id)
+      else if (!docId && !activeFile) {
+        const next = sessionFirstFile(s)
+        if (next) activeFile = sessionTabOf(next)
+      }
       await sessionActivate(true); await sidebar()
     }
   } catch (e) {
@@ -625,11 +694,13 @@ function sessionCard(box) {
   const renderMain = index => {
     const range = ranges[index]
     const card = el('div', 'th'), header = el('div', 'hd')
-    const author = s.package?.author_name || s.package?.author || user || '?'
+    const author = agentLabel(s.package?.author_name, s.package?.author) || user || '?'
     const av = el('span', 'av', author.slice(0, 1).toUpperCase()); av.style.background = colOf(s.package?.author || author); av.setAttribute('aria-hidden', 'true')
     paintAvatar(av, s.package?.author || author, colOf(s.package?.author || author))
     const meta = el('span', 'hdMeta')
-    meta.append(el('b', 'nm', author))
+    const nm = el('b', 'nm', author)
+    if (s.package?.author_name) nm.classList.add('agentName')
+    meta.append(nm)
     const acts = el('span', 'acts')
     const reviewing = s.package && ['owner', 'editor'].includes(docRole)
     const reject = async () => {
@@ -803,11 +874,16 @@ function paintPendingProposals() {
   document.querySelectorAll('.proposal-count').forEach(node => node.remove())
   document.querySelectorAll('.project-group.proposal-pending').forEach(node => node.classList.remove('proposal-pending'))
   for (const group of document.querySelectorAll('#own .project-group, #shared .project-group')) {
-    const n = pendingProposals[group.dataset.projectId]
+    const pid = group.dataset.projectId
+    const n = pendingProposals[pid]
     const head = group.querySelector('.fhd.project')
     if (!n || !head) continue
     group.classList.add('proposal-pending')
-    const badge = el('span', 'proposal-count', String(n)); badge.title = pendingText(n)
+    const badge = el('button', 'proposal-count', String(n))
+    badge.type = 'button'
+    badge.title = t('packages.choose') + ' · ' + pendingText(n)
+    badge.setAttribute('aria-label', badge.title)
+    badge.onclick = e => { e.stopPropagation(); choosePackage(pid, badge) }
     head.insertBefore(badge, head.children[1] || null)
   }
 }
@@ -819,7 +895,9 @@ function refreshPendingProposals() { // debounced: sidebar refreshes come in bur
       const counts = (await api('GET', '/api/proposals/pending')).projects
       if (my !== pendingLoad) return
       pendingProposals = counts
+      if (window.__landingProposals) window.__landingProposals.count = -1
       paintPendingProposals(); paintSuggestionControls()
+      if (typeof welcomeOn === 'function' && welcomeOn() && typeof paintWelcome === 'function') paintWelcome()
     } catch (e) {}
   }, 150)
 }
@@ -836,7 +914,15 @@ async function discardSessionFile(file) {
   if (file.action === 'add') s.files.delete(sessionKey(file))
   else s.files.set(sessionKey(file), sessionRuntime({ ...file, action: 'modify', content: file.base, changes: [], target: undefined }))
   s.dirty = true; s.previewRevision++; sessionStash(); paintSessionSidebar()
-  if (file.action === 'add' && current) await switchTab('')
+  if (file.action === 'add' && current) {
+    if (docId) await switchTab('')
+    else {
+      const next = sessionFirstFile(s)
+      if (next) await switchTab(sessionTabOf(next))
+      else if (typeof lastFiles !== 'undefined' && lastFiles.length) await switchTab(lastFiles[0].path)
+      else { activeFile = ''; await sessionActivate() }
+    }
+  }
   else await sessionActivate()
   paintTabs()
 }
@@ -917,7 +1003,7 @@ packageActions.onclick = async () => {
   if (choice != null && window.changeSession === s && !s.busy) actions[choice]?.click()
 }
 $('tools').insertBefore(reviewTools, $('tools').querySelector('.tsp'))
-reviewButton.onclick = choosePackage
+reviewButton.onclick = () => choosePackage()
 originalButton.onclick = async () => { const s = window.changeSession; if (s && !s.busy) { closePop(true); s.original = !s.original; await sessionActivate() } }
 acceptFileButton.onclick = () => { const f = window.changeSession?.files.get(sessionKey(sessionCurrent())); if (f) acceptSessionSelection(f.id) }
 deletePackageButton.onclick = deleteSelectedPackage

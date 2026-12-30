@@ -11,14 +11,14 @@ RUN cargo install wasm-bindgen-cli --locked --version "$(sed -n '/^name = "wasm-
 COPY wasm/ ./wasm/
 RUN mkdir vendor && wasm/build.sh
 
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS web
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f AS web
 WORKDIR /app
 COPY web/ ./web/
 COPY vendor/manifest.json ./vendor/
 COPY --from=engine /src/vendor/engine.json ./vendor/
 RUN python web/build.py
 
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 ARG TARGETARCH
 ENV TYPST_VERSION=0.15.1
 WORKDIR /app
@@ -52,7 +52,7 @@ ENV DATA_DIR=/app/data
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8978
-RUN groupadd -r -g 999 app && useradd -r -u 999 -g 999 app && mkdir -p /app/data && chown app /app/data
+RUN groupadd -r -g 999 app && useradd -r -u 999 -g 999 app && install -d -o app /app/data /app/compiler-assets /var/cache/typst
 RUN chmod +x ./docker-entrypoint.sh
 USER 999:999
 ENTRYPOINT ["sh", "./docker-entrypoint.sh"]

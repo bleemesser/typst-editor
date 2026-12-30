@@ -211,19 +211,23 @@ def add_comment(doc_id: str, b: CommentNew, req: Request, user: str = Depends(de
             if not pkg:
                 # The inbox renders whole threads: point a live reply mention at the thread root.
                 ref = b.parent_id
-        _need_package(con, doc_id, pkg, user, write=True)
+        proposal = _need_package(con, doc_id, pkg, user, write=True)
+        revision = getattr(req.state, "review_revision", 0)
+        if revision and proposal and packages.get(con, proposal["project_id"], pkg)["revision"] != revision:
+            raise HTTPException(409, "Proposal changed; review again")
+        agent = getattr(req.state, "agent", "")
         q = b.quote[:500]
         anchor = max(1, b.anchor)  # 1-based (UI); 0 = top alias -> line 1
         con.execute(
             "INSERT INTO comments (id, doc_id, username, author, anchor, quote, text, parent_id, package_id, anchor_quote, "
             "anchor_range, path, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (cid, doc_id, user, "", anchor, q if q.strip() else "", text, b.parent_id, pkg,
+            (cid, doc_id, user, agent, anchor, q if q.strip() else "", text, b.parent_id, pkg,
              b.anchor_quote, None if pkg or b.parent_id else b.anchor_range, path, db.now_iso()),
         )
         if path:
             _emit(con, doc_id, user)
-    mentioned = notifications.notify_mentions(doc_id, user, text, ref)
-    notifications.notify_comment(doc_id, user, text, ref, parent_id=b.parent_id, skip=mentioned)
+    mentioned, keys = notifications.notify_mentions(doc_id, user, text, ref, agent=agent)
+    notifications.notify_comment(doc_id, user, text, ref, parent_id=b.parent_id, skip=mentioned, skip_keys=keys, agent=agent)
     if not path:
         emit_doc(doc_id, "comment", exclude=user, guests=not pkg)
     return {"id": cid}

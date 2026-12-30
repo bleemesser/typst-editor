@@ -48,10 +48,12 @@ body:not(.noside) .railTabs [role="tab"][aria-selected="true"]::before { content
 #nav { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; margin: 0 -4px; padding: 0 4px; }
 #nav::-webkit-scrollbar { width: 6px; }
 #nav::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 4px; }
-aside .sideSearch { display: flex; align-items: center; gap: 6px; }
+aside .sideSearch { display: flex; align-items: center; gap: 6px; margin: 0; }
 aside .qBox { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
 aside .qBox .qIco { position: absolute; left: 10px; color: var(--faint); pointer-events: none; }
-aside .sideSearch input { padding: 0 30px; min-height: 32px; background: var(--hover); border-color: transparent; }
+aside .sideSearch input { width: 100%; padding: 0 30px; min-height: 32px; background: var(--hover); border: 1px solid transparent; border-radius: var(--r-sm); appearance: none; }
+aside .sideSearch input::-webkit-search-cancel-button,
+#treeFilter::-webkit-search-cancel-button { display: none; }
 aside .sideSearch input:focus { background: var(--field); border-color: var(--acc); }
 aside .sideSearch input:not(:placeholder-shown) { background: var(--acc-soft); border-color: var(--acc); box-shadow: var(--ring); font-weight: 600; }
 aside .qBox:has(input:not(:placeholder-shown)) .qIco,

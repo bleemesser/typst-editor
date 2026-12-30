@@ -13,7 +13,7 @@ function closeFileLive() {
   renderPeers()
 }
 function dropFileLive(f) { f.prov.destroy(); f.ydoc.destroy() }
-function stashFileLive(f) { if (f?.dirty) lsSet(fileStashKey(f.doc, f.path), JSON.stringify({ t: Date.now(), c: f.ytext.toString() })) } // typed while the room was down: the room dies with the tab, the copy waits for the restore offer
+function stashFileLive(f) { return !f?.edited || !roomUnsent(f.prov, f.ytext, f.path) || stashRoom(fileStashKey(f.doc, f.path), f.ydoc, f.ytext) } // the room dies with the tab, the draft waits for the restore offer
 function fileCommentsOk() { const p = typeof projects !== 'undefined' && projects.find(x => x.id === docProject); return !!docId && !!p && p.role !== 'guest' } // module comments are for project members
 function enterFileComments() { // the module's comments take over the editor; the document's wait in mainThreads
   if (mainThreads === null) mainThreads = threads
@@ -37,7 +37,7 @@ function openFileLive(path) { // resolves with the synced room, null when it is 
   const yd = new Y.Doc(), yt = yd.getText('typst')
   const pp = new WebsocketProvider(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`, fileRoomName(docProject, path), yd, {})
   const f = { path, project: docProject, doc: tabHost(), ydoc: yd, ytext: yt, prov: pp, shadow: '', synced: false }
-  yt.observe((e, tx) => { if (tx.origin !== 'local') fileRemote(f, e) })
+  yt.observe((e, tx) => { if (tx.origin !== pp) f.edited = true; if (tx.origin !== 'local') fileRemote(f, e) })
   pp.awareness.on('change', () => { if (fileLive === f) renderPeers() })
   return new Promise(resolve => {
     const done = ok => {
@@ -48,7 +48,7 @@ function openFileLive(path) { // resolves with the synced room, null when it is 
     const timer = setTimeout(() => done(false), FILE_LIVE_WAIT)
     pp.on('synced', s => {
       if (s === true && !f.synced) { f.synced = true; f.shadow = yt.toString(); done(true) }
-      else if (s === true && f.dirty) { f.dirty = false; if (liveTab(f.path) && tabHost() === f.doc) $('save').textContent = t('docs.saved') } // back online: the offline edits went out with the resync
+      else if (s === true && f.dirty && roomFits(yt, path)) { f.dirty = false; if (liveTab(f.path) && tabHost() === f.doc) $('save').textContent = t('docs.saved') } // back online: the offline edits went out with the resync
     })
     pp.on('connection-close', e => {
       if (!f.synced && e?.code === 4403) done(false)
@@ -60,7 +60,8 @@ function fileLocal(changes, oldLen) { // own typing in the live tab -> its room
   const f = fileLive
   yPush(f.ydoc, f.ytext, f.shadow, changes, oldLen)
   f.shadow = getT()
-  if (!f.prov.wsconnected) { f.dirty = true; $('save').textContent = t('docs.offlineRetry') } // only in this tab's Y.Doc until the room is back
+  const fits = roomFits(f.ytext, f.path)
+  if (!f.prov.wsconnected || !fits) { f.dirty = true; $('save').textContent = t(fits ? 'docs.offlineRetry' : 'docs.maxKb') } // only in this tab's Y.Doc until the room is back, or when too large
 }
 function fileRemote(f, ev) { // a co-author's typing -> the editor (only while this tab shows that file)
   const v = f.ytext.toString()

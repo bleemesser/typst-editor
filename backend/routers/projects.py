@@ -15,7 +15,7 @@ from backend import config, db, deps, sync
 from backend.constants import MAX_TXT, ROWS_MAX
 from backend.routers import share
 from backend.schemas import Share
-from backend.services import notifications, project_files, projects, quota, tree
+from backend.services import agents, notifications, project_files, projects, quota, tree
 from backend.services.docfiles import safe_name
 from backend.services.sidebar import notify_sidebar
 
@@ -46,6 +46,7 @@ def get_project(project_id: str, req: Request, user: str = Depends(deps.me)) -> 
     try:
         p = projects.payload(con, project_id, user)
         p["members"] = ([dict(x) for x in con.execute("SELECT username,role FROM project_members WHERE project_id=?", (project_id,))] if p["role"] != "guest" else [])
+        p["agents"] = agents.members(con, project_id) if p["role"] != "guest" else []
         return p
     finally:
         con.close()
@@ -175,7 +176,7 @@ def create_document(project_id: str, b: ProjectDoc, req: Request, user: str = De
                         (did, owner, title, b.content, folder, project_id, now, now))
         except sqlite3.IntegrityError as e:
             raise HTTPException(409, "Document title already exists") from e
-        if user == owner:  # only the owner's own private templates may land in the shared library
+        if user == owner and not getattr(req.state, "no_templates", False):  # only the owner's own private templates may land in the shared library
             projects.attach_doc(con, did, project_id)
         tree.adopt_main(con, project_id, did)
     projects.notify(project_id)

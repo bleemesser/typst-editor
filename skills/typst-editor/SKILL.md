@@ -1,6 +1,6 @@
 ---
 name: typst-editor
-description: Work on the user's self-hosted Typst projects through MCP (ls, read, write, edit, move, delete, search, render, export, upload, comment, propose, inbox). Use for any document or project file in the typst-editor server.
+description: Work on the user's self-hosted Typst projects through MCP (ls, read, write, edit, move, delete, search, render, export, upload, comment, propose, inbox, capabilities, diff, history, snapshot, restore, review, merge, suggestion, fonts, library, git, share, zotero). Use for any document or project file in the typst-editor server.
 ---
 
 # Typst Editor (MCP)
@@ -33,11 +33,14 @@ If the server is not connected yet: ask the user for the server address (as reac
 
 ## Proposals
 
-In shared projects, for reviewer keys and keys in mode `propose`, `edit`/`write`/`move`/`delete` on documents and files do not change anything: they add to a **proposal package** that humans accept hunk by hunk.
+Check `capabilities(project)` first. Direct editors write live, including in shared projects. Reviewer keys and legacy proposal modes submit changes instead. Use `propose` explicitly for review even with direct rights.
 
-- Send related changes as **one package**: `propose(project, ops=[…], title)`, or pass `package=<id>` to every following call. Never one package per line.
+- Send related changes as **one package**: `propose(project, ops=[...], title)`, or pass `package=<id>` to every following call. Never one package per line.
 - Correct a package by adding to it, or remove it: `delete("/P/.proposals/<id>")`. Your own comments go with `comment(id, delete=true)`.
-- Nothing is applied before a human accepts it. `inbox` tells you the verdict (accepted, partly accepted, discarded).
+- Use the returned `package` ID with `ls`, `read`, `search`, `render`, `export` and subsequent edits. `render(package=[...])` previews compatibility. Fork with `propose(from_package=..., base_revision=..., ops=...)`.
+- Inspect `diff(path, after="package:...")`, then `review` a revision. Only when asked to accept it: `merge(dry_run=true, render_path=...)`, check the preview, then `merge` the same revision and selection. Use `suggestion` for standalone inline suggestions.
+- `history` lists versions. Use `snapshot` to save, `snapshot=<project version>` to inspect, `restore` for a recovery proposal. Document versions use `read(version=...)`.
+- `fonts` lists installed families. `library` previews a dependency copy before applying. `zotero` can retrieve bibliography data for proposals, while cite/link/sync write live. `git` manages the project mirror and `share` manages membership and invites. Never push, invite or sync as a side effect of a preview.
 
 ## Errors
 
@@ -51,4 +54,4 @@ In shared projects, for reviewer keys and keys in mode `propose`, `edit`/`write`
 | `rate_limited` / `busy` | wait `retry_after`, retry once |
 | `too_large` | text ≤ 200 KB, files ≤ 10 MB; use `upload` |
 
-`inbox(wait=25)` holds until a mention of `@<your key name>` or a review result arrives; `ack` what you handled.
+`inbox(wait=25)` waits for mentions, replies and review results. Use `@[Agent name](owner)` for unambiguous mentions. Only `ack` handled items.

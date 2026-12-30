@@ -138,17 +138,13 @@ function zoteroSettingsView() {
   link.title = t('zotero.createKeyLink'); link.setAttribute('aria-label', link.title)
   const field = el('div', 'vsSecret'), tools = el('span', 'vsTools')
   const inp = el('input')
-  inp.type = 'password'
-  inp.autocomplete = 'off'
   inp.id = label.htmlFor = 'zoteroApiKey'
   inp.placeholder = t('zotero.apiKeyPh')
   inp.dataset.settingField = 'zoteroApiKey'
   const eye = icoBtn('vsEye', ICO_EYE), clear = icoBtn('vsClear', ICO_X); eye.type = clear.type = 'button'
   clear.title = t('zotero.clearKey'); clear.setAttribute('aria-label', clear.title)
-  const show = on => { inp.type = on ? 'text' : 'password'; eye.innerHTML = on ? ICO_EYE_OFF : ICO_EYE; eye.title = t(on ? 'zotero.hideKey' : 'zotero.showKey'); eye.setAttribute('aria-label', eye.title); eye.setAttribute('aria-pressed', String(on)) }
-  eye.onclick = e => { e.stopPropagation(); show(inp.type === 'password'); inp.focus() } // the swapped icon leaves the DOM: the outside-click check would close the settings
+  const show = tokenVisibility(inp, eye, 'zotero.showKey', 'zotero.hideKey')
   clear.onclick = e => { e.stopPropagation(); inp.value = ''; show(false); inp.focus() }
-  show(false)
   tools.append(eye, clear); field.append(inp, tools)
   const btn = el('button', null, t('zotero.connect'))
   btn.type = 'button'

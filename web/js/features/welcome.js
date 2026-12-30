@@ -20,6 +20,7 @@ function wIco(name) { // a function, not a table: closeView() paints during boot
   sort: '<path d="M5 6.5L8 3.5l3 3M5 9.5l3 3 3-3"/>',
   up: '<path d="M5 9.5L8 6.5l3 3"/>',
   down: '<path d="M5 6.5l3 3 3-3"/>',
+  proposal: '<path d="M3 3h10v10H3zM5 6h6M5 9h3"/>',
   }[name]
 }
 function welcomeButton(label, icon, run, cls) {
@@ -128,11 +129,51 @@ function homeTable() {
   card.append(head, table)
   return card
 }
-function projectLanding(p) { // no main document: say so, list the .typ files that can become one
+function landingProposalState() {
+  if (!window.__landingProposals) window.__landingProposals = { pid: '', count: -1, list: null, loading: '' }
+  return window.__landingProposals
+}
+function loadLandingProposals(pid, count) {
+  const st = landingProposalState()
+  const key = pid + ':' + count
+  if (st.loading === key) return
+  st.loading = key
+  api('GET', '/api/projects/' + pid + '/proposals').then(r => {
+    if (st.loading !== key) return
+    st.pid = pid; st.count = count; st.list = r.packages || []; st.loading = ''
+    if (welcomeOn() && navState().landing === pid) paintWelcome()
+  }).catch(() => { if (st.loading === key) st.loading = '' })
+}
+function projectLandingProposals(p) {
+  const pending = typeof pendingProposals !== 'undefined' ? pendingProposals[p.id] || 0 : 0
+  if (!pending) return null
+  const st = landingProposalState()
+  if (st.pid !== p.id || st.count !== pending) loadLandingProposals(p.id, pending)
+  const list = st.pid === p.id && st.list ? st.list : null
+  const rows = list && list.length
+    ? list.map(pkg => welcomeRow(
+      welcomeIcon(wIco('proposal'), 14),
+      pkg.title,
+      typeof packageSummary === 'function' ? packageSummary(pkg) : '',
+      ago(pkg.updated_at),
+      () => openTopPackage({ project: p.id, id: pkg.id }),
+    ))
+    : [welcomeRow(
+      welcomeIcon(wIco('proposal'), 14),
+      typeof pendingText === 'function' ? pendingText(pending) : String(pending),
+      '',
+      '',
+      () => choosePackage(p.id, $('welcome').querySelector('#wPropH') || document.activeElement),
+    )]
+  return welcomeCard('wPropH', t('packages.choose'), rows)
+}
+function projectLanding(p) { // no main document: say so, list open proposals and the .typ files that can become one
   const inner = el('div', 'wInner')
   const head = el('div', 'wHead')
   head.append(el('h1', 'wTitle', p.title), el('p', 'wSub', t('nav.noMainLead')))
   inner.append(head)
+  const proposals = projectLandingProposals(p)
+  if (proposals) inner.append(proposals)
   const typ = navEntries(p).filter(e => /\.typ$/i.test(e.path)).sort((a, b) => navCmp(a.path, b.path))
   const rows = typ.map(e => {
     const line = el('div', 'wLine')

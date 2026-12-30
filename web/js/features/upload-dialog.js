@@ -71,11 +71,14 @@ async function uploadWithConflicts(p, files, folder = '') { // returns the saved
   if (saved.length) toast(saved.length === 1 ? t('files.uploadedOne', { name: saved[0] }) : t('files.uploadedMany', { n: saved.length }))
   return saved
 }
+let activeFilePicker = null // hold the detached input while the OS dialog is open so GC cannot collect it
 function pickFiles(multiple = true) { // the browser chooser as a promise ([] when dismissed)
   return new Promise(resolve => {
     const input = document.createElement('input'); input.type = 'file'; input.multiple = multiple
-    input.onchange = () => resolve([...input.files])
-    input.addEventListener('cancel', () => resolve([]))
+    activeFilePicker = input
+    const done = files => { if (activeFilePicker === input) activeFilePicker = null; resolve(files) }
+    input.onchange = () => done([...input.files])
+    input.addEventListener('cancel', () => done([]))
     input.click()
   })
 }

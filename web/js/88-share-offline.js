@@ -4,7 +4,7 @@ addEventListener('online', updOff); addEventListener('offline', updOff); updOff(
 addEventListener('online', () => { try { updConn() } catch (e) {} }) // repaint calmly, no toast
 addEventListener('offline', () => { try { updConn() } catch (e) {} }) // WS drops too: status flips to Offline at once
 // --- Share as popup next to comment button (not sidebar) ---
-let shares = [], shareProjectRole = '', shareN = 0, invN = 0, readTokN = 0
+let shares = [], shareAgents = [], shareProjectRole = '', shareN = 0, invN = 0, readTokN = 0
 async function loadShares() {
   const id = ++shareN, doc = docId, project = docProject
   let next
@@ -18,6 +18,7 @@ async function loadShares() {
     }
     if (id !== shareN || doc !== docId || project !== docProject) return
     shareProjectRole = project ? result.role : ''
+    shareAgents = result.agents || []
   } catch (e) {
     if (id === shareN && doc === docId) $('sharePop').replaceChildren(el('div', 'empty', t('common.requestFailed') + ': ' + e.message))
     return
@@ -72,6 +73,11 @@ function renderShares() {
     }
     div.append(rs, x); list.appendChild(div)
   })
+  for (const { name, owner } of shareAgents) {
+    const agent = el('div', 'shareAgent')
+    agent.appendChild(el('span', 'who', agentLabel(name, owner)))
+    list.appendChild(agent)
+  }
   p.appendChild(list)
   renderInviteLinks(p, project ? `/api/projects/${project}` : `/api/docs/${doc}`, !!project)
   renderReadLinks(p, doc)

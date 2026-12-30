@@ -22,14 +22,14 @@ import hashlib
 import posixpath
 import re
 from collections.abc import Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import HTTPException, Request
 
 from backend import db, deps, search, sync
 from backend.constants import MAX_TXT, TITLE_MAX
-from backend.services import apikeys, project_files, projects, quota, resources, trash, tree
+from backend.services import agents, apikeys, project_files, projects, quota, resources, trash, tree
 from backend.services import change_packages as packages
 from backend.services import snapshots as snapsvc
 
@@ -44,9 +44,12 @@ CONTEXT = 2  # lines around an ambiguous anchor
 @dataclass
 class Ctx:
     user: str
-    cap: str = "owner"  # key role: editor | reviewer (owner = web session)
-    author: str = ""  # key name, shown on comments and packages
+    cap: str = "owner"  # owner = web session
+    author: str = ""  # public name, legacy keys fall back to their label
     mode: str = "auto"  # key mode: auto | direct | propose
+    scope_project: str = ""  # key sees only this project ('' = all)
+    scope_folder: str = ""  # and changes only things inside this folder ('' = whole project)
+    key_created: str = ""  # packages older than the key belong to an earlier key of the same name
     key_id: str = ""  # the calling API key
 
 
@@ -92,7 +95,9 @@ def _segs(path: str) -> tuple[list[str], bool]:
     return segs, path.endswith("/") and bool(segs)
 
 
-def visible_projects(con, user: str) -> list[dict]:
+def visible_projects(con, ctx: Ctx | str) -> list[dict]:
+    user = ctx.user if isinstance(ctx, Ctx) else ctx
+    scope = ctx.scope_project if isinstance(ctx, Ctx) else ""
     rows = con.execute(
         "SELECT DISTINCT p.id,p.owner,p.title FROM projects p "
         "LEFT JOIN project_members m ON m.project_id=p.id AND m.username=? "
@@ -100,13 +105,16 @@ def visible_projects(con, user: str) -> list[dict]:
         "WHERE p.archived=0 AND (p.owner=? OR m.username IS NOT NULL OR (s.username IS NOT NULL AND d.trashed=0)) "
         "ORDER BY p.title", (user, user, user)).fetchall()
     return [{"id": r["id"], "owner": r["owner"], "title": r["title"],
-             "name": r["title"] if r["owner"] == user else f"{r['title']}@{r['owner']}"} for r in rows]
+             "name": r["title"] if r["owner"] == user else f"{r['title']}@{r['owner']}"} for r in rows
+            if not scope or r["id"] == scope]
 
 
 def _project(con, ctx: Ctx, seg: str) -> dict:
     low = seg.lower()
-    ps = visible_projects(con, ctx.user)
+    ps = visible_projects(con, replace(ctx, scope_project=""))
     hit = [p for p in ps if p["name"].lower() == low] or [p for p in ps if p["title"].lower() == low]
+    if ctx.scope_project:
+        hit = [p for p in hit if p["id"] == ctx.scope_project] if len(hit) == 1 else []
     if len(hit) == 1:
         return hit[0]
     if hit:
@@ -151,8 +159,77 @@ def _new_doc(base: dict, folder: str, name: str) -> dict:
     return {**base, "kind": "new_doc", "title": title, "folder": folder, "path": "/" + base["pname"] + "/" + tree.doc_path(folder, title)}
 
 
-def resolve(ctx: Ctx, path: str, create: bool = False) -> dict:
-    """Node for a path. With create=True a missing path yields kind new_* instead of 404."""
+def _home(node: dict) -> str | None:
+    """Folder a node lives in; None for the project itself and its proposals."""
+    kind = node["kind"]
+    if kind in ("doc", "new_doc"):
+        return node["folder"]
+    if kind in ("file", "new_file"):
+        return posixpath.dirname(node["name"])
+    if kind in ("folder", "new_folder"):
+        return posixpath.dirname(node["folder"])
+    return None
+
+
+def _one_project() -> HTTPException:
+    return err(403, "forbidden", "This key only works in one project", hint="ls / shows it")
+
+
+def _inside(ctx: Ctx, home: str | None) -> bool:
+    scope = ctx.scope_folder
+    return not scope or (home is not None and (home == scope or home.startswith(scope + "/")))
+
+
+def fence_refs(ctx: Ctx, node: dict, dest: dict, fix_refs: bool) -> None:
+    """A folder-scoped key may not rewrite references in texts outside its folder."""
+    if not (ctx.scope_folder and fix_refs and node["kind"] in ("doc", "file", "folder")):
+        return
+    from backend.routers.project_folders import _folder_moves, folder_path
+    stored = node.get("name") if node["kind"] == "file" else node["folder"] if node["kind"] == "folder" else None
+    if stored is not None and stored != (project_files.clean(stored, new=False) if node["kind"] == "file" else folder_path(stored, new=False)):
+        raise err(403, "forbidden", "This path has an old-style name that the move would clean first; rename it in the app, or move with fix_refs=false")
+    con = db.connect()
+    try:
+        if _project_role(con, ctx, node["project_id"]) == "guest":
+            if node["kind"] == "doc" and dest.get("folder", node["folder"]) == node["folder"]:
+                return
+            raise err(403, "forbidden", "Only project members can move this", hint="ask the owner to add you to the project")
+        if node["kind"] == "folder":
+            files, docs = _folder_moves(con, node["project_id"], node["folder"], dest["folder"])
+        elif node["kind"] == "file":
+            files, docs = {node["name"]: dest["name"]}, {}
+        else:
+            files, docs = {}, {node["doc_id"]: tree.doc_path(dest.get("folder", node["folder"]), dest.get("title", node["title"]))}
+        outside = sorted({c["in"] for c in project_files.ref_changes(con, node["project_id"], files, docs, with_dir=True) if not _inside(ctx, c["dir"])})
+    finally:
+        con.close()
+    if outside:
+        raise err(403, "forbidden", f"This move would rewrite references outside /{node['pname']}/{ctx.scope_folder}/",
+                  texts=[f"/{node['pname']}/{t}" for t in outside], hint="move with fix_refs=false and ask a human to fix those texts")
+
+
+def resolve(ctx: Ctx, path: str, create: bool = False, folder_only: bool = False) -> dict:
+    """Node for a path. With create=True a missing path yields kind new_* instead of 404.
+    A scoped key sees one project; outside its folder a node is read-only (fenced)."""
+    if not ctx.scope_project:
+        return _resolve(ctx, path, create, folder_only)
+    segs, _ = _segs(path)
+    if segs and segs[0] in (TPL, TRASH):
+        raise _one_project()
+    node = _resolve(ctx, path, create, folder_only)
+    if "project_id" not in node and node["kind"] != "root":
+        raise _one_project()
+    return _fence(ctx, node)
+
+
+def _fence(ctx: Ctx, node: dict) -> dict:
+    """Mark a node outside the key's folder as read-only."""
+    if ctx.scope_folder and "project_id" in node and not _inside(ctx, _home(node)):
+        return {**node, "role": apikeys.cap_min("reviewer", node["role"]), "fenced": f"/{node['pname']}/{ctx.scope_folder}/"}
+    return node
+
+
+def _resolve(ctx: Ctx, path: str, create: bool, folder_only: bool = False) -> dict:
     segs, slash = _segs(path)
     if not segs:
         return {"kind": "root", "path": "/"}
@@ -178,10 +255,10 @@ def resolve(ctx: Ctx, path: str, create: bool = False) -> dict:
         if rest[0] == PROP:
             return {**base, "kind": "proposals" if len(rest) == 1 else "proposal", "id": "/".join(rest[1:]), "path": _fmt(p, rest)}
         full = "/".join(rest)
-        hit = con.execute("SELECT path FROM project_files WHERE project_id=? AND path=? COLLATE NOCASE", (pid, full)).fetchone()
+        hit = None if folder_only else con.execute("SELECT path FROM project_files WHERE project_id=? AND path=? COLLATE NOCASE", (pid, full)).fetchone()
         if hit and (base["role"] != "guest" or hit[0] in (project_files.visible(con, pid, ctx.user) or set())):
             return {**base, "kind": "file", "name": hit[0], "path": _fmt(p, hit[0].split("/"))}
-        row = _doc_row(con, pid, "/".join(rest[:-1]), rest[-1])
+        row = None if folder_only else _doc_row(con, pid, "/".join(rest[:-1]), rest[-1])
         if row:
             role = apikeys.cap_min(ctx.cap, db.role_on(con, ctx.user, row["id"]) or "")
             if not role:
@@ -189,8 +266,8 @@ def resolve(ctx: Ctx, path: str, create: bool = False) -> dict:
             return {**base, "role": role, "doc_id": row["id"], "title": row["title"], "folder": row["folder"] or "",
                     "doc_owner": row["owner"], "kind": "doc", "path": _fmt(p, tree.doc_path(row["folder"] or "", row["title"]).split("/"))}
         is_folder = con.execute("SELECT 1 FROM project_folders WHERE project_id=? AND path=? UNION ALL SELECT 1 FROM docs WHERE project_id=? "
-                                "AND trashed=0 AND (folder=? OR folder LIKE ?) UNION ALL SELECT 1 FROM project_files WHERE project_id=? "
-                                "AND substr(path,1,?)=? LIMIT 1", (pid, full, pid, full, full + "/%", pid, len(full) + 1, full + "/")).fetchone()
+                                "AND trashed=0 AND (folder=? OR substr(folder,1,?)=?) UNION ALL SELECT 1 FROM project_files WHERE project_id=? "
+                                "AND substr(path,1,?)=? LIMIT 1", (pid, full, pid, full, len(full) + 1, full + "/", pid, len(full) + 1, full + "/")).fetchone()
         if slash or (is_folder and not create):
             if not (create or is_folder):
                 raise err(404, "not_found", f"No folder {full!r}")
@@ -228,19 +305,22 @@ def _template_node(ctx: Ctx, segs: list[str], create: bool) -> dict:
 # --- reading ----------------------------------------------------------------------------------
 
 def need_write(node: dict) -> None:
-    if node.get("role") not in ("owner", "editor"):
+    if node.get("fenced"):
+        raise err(403, "forbidden", f"This key may only change things inside {node['fenced']}",
+                  hint="read, search, render and comment work everywhere in the project")
+    if node.get("role") not in ("owner", "editor", "manager"):
         raise err(403, "forbidden", "Your key or role may only read, comment and propose")
 
 
-def need_own(ctx: Ctx, sql: str, args: tuple, what: str) -> None:
-    """Agents remove only their own proposals and comments; moderation stays in the web app."""
+def need_key_package(ctx: Ctx, project_id: str, package: str) -> None:
+    """A key touches only the packages it handed in itself unless permitted."""
     con = db.connect()
     try:
-        row = con.execute(sql, args).fetchone()
+        row = con.execute("SELECT author,author_name,created_at FROM suggestion_packages WHERE id=? AND project_id=?", (package, project_id)).fetchone()
     finally:
         con.close()
-    if row and row[0] != ctx.user:
-        raise err(403, "forbidden", f"Only your own {what} can be deleted")
+    if row and (row[0] != ctx.user or row[1] != ctx.author or row[2] < ctx.key_created):
+        raise err(403, "forbidden", "This key may only change its own proposals", hint="start a new package")
 
 
 def doc_text(doc_id: str) -> str:
@@ -258,6 +338,8 @@ def doc_text(doc_id: str) -> str:
 
 
 def read_bytes(node: dict, user: str = "") -> bytes:
+    if node.get("data") is not None:
+        return node["data"]
     kind = node["kind"]
     if kind == "doc":
         return doc_text(node["doc_id"]).encode()
@@ -287,13 +369,14 @@ LET = re.compile(r"^\s*#let\s+([\w-]+)")
 IMPORT = re.compile(r'#?(?:include|import|image|bibliography|csv|json|yaml|toml|xml|read)\s*\(?\s*"([^"\n]+)"')
 
 
-def outline(node: dict, text: str) -> dict:
+def outline(node: dict, text: str, paths: set[str] | None = None) -> dict:
     """Headings, labels, lets and imports (with the project file they resolve to) of a document."""
-    con = db.connect()
-    try:
-        paths = project_files.all_paths(con, node["project_id"])
-    finally:
-        con.close()
+    if paths is None:
+        con = db.connect()
+        try:
+            paths = project_files.all_paths(con, node["project_id"])
+        finally:
+            con.close()
     out: dict = {"headings": [], "labels": [], "lets": [], "imports": []}
     for n, line in enumerate(text.split("\n"), 1):
         if m := HEADING.match(line):
@@ -308,21 +391,25 @@ def outline(node: dict, text: str) -> dict:
     return out
 
 
-def open_comments(doc_id: str) -> list[dict]:
+def open_comments(doc_id: str, package: str = "") -> list[dict]:
     con = db.connect()
     try:
-        rows = con.execute("SELECT id,username,author,anchor,quote,text,parent_id,created_at FROM comments "
-                           "WHERE doc_id=? AND package_id='' AND path='' AND resolved=0 ORDER BY created_at", (doc_id,)).fetchall()
+        rows = con.execute("SELECT id,username,author,anchor,quote,text,parent_id,created_at,suggestion_status,suggestion_old,replacement FROM comments "
+                           "WHERE doc_id=? AND package_id=? AND path='' AND resolved=0 ORDER BY created_at", (doc_id, package)).fetchall()
     finally:
         con.close()
     threads: dict[str, dict] = {}
     for r in rows:
         who = r["author"] or r["username"]
         if not r["parent_id"]:
-            threads[r["id"]] = {"id": r["id"], "line": r["anchor"], "quote": r["quote"], "by": who, "text": r["text"], "replies": []}
+            threads[r["id"]] = {"id": r["id"], "line": r["anchor"], "quote": r["quote"], "by": who, "text": r["text"],
+                                "owner": r["username"], "agent": r["author"], "replies": []}
+            if r["suggestion_status"] == "pending":
+                threads[r["id"]]["suggestion"] = {"old": r["suggestion_old"], "new": r["replacement"]}
     for r in rows:
         if r["parent_id"] in threads:
-            threads[r["parent_id"]]["replies"].append({"id": r["id"], "by": r["author"] or r["username"], "text": r["text"]})
+            threads[r["parent_id"]]["replies"].append({"id": r["id"], "by": r["author"] or r["username"], "text": r["text"],
+                                                        "owner": r["username"], "agent": r["author"]})
     return list(threads.values())
 
 
@@ -332,17 +419,19 @@ def _window(text: str, offset: int, limit: int) -> tuple[str, int]:
     return "\n".join(sel), len(lines) - (1 if lines and lines[-1] == "" else 0)  # the newline that ends the last line starts no line
 
 
-def read(ctx: Ctx, path: str, offset: int = 1, limit: int = 0, want_outline: bool = False, snapshot: str = ""):
+def read(ctx: Ctx, path: str, offset: int = 1, limit: int = 0, want_outline: bool = False, snapshot: str = "", view: Any = None):
     if offset < 1 or limit < 0:
         raise err(400, "bad_request", "offset starts at 1, limit is 0 (all) or a line count")
-    node = resolve(ctx, path)
+    if view and snapshot:
+        raise err(400, "bad_request", "Choose one version")
+    node = view.resolve(path) if view else resolve(ctx, path)
     kind = node["kind"]
     if kind == "proposal":
         from backend.mcp_review import read_proposal
         return read_proposal(ctx, node)
     if kind == "file" and not is_text(node["name"]):
         data = read_bytes(node)
-        meta = {"path": node["path"], "binary": True, "size": len(data), "version": version(data)}
+        meta = {"path": node["path"], "binary": True, "size": len(data), "version": version(data), **(view.meta if view else {})}
         if posixpath.splitext(node["name"])[1].lower() in IMAGES:
             return meta, data
         if len(data) <= 128 * 1024:
@@ -365,7 +454,13 @@ def read(ctx: Ctx, path: str, offset: int = 1, limit: int = 0, want_outline: boo
         text = text_of(ctx, node)
     content, total = _window(text, offset, limit)
     out = {"path": node["path"], "kind": kind, "version": version(text), "total_lines": total, "content": content}
-    if kind == "doc" and not snapshot:
+    if view:
+        out.update(view.meta)
+        if kind == "doc" and "package" in view.meta:
+            out["comments"] = open_comments(node["doc_id"], view.meta["package"])
+        if want_outline:
+            out["outline"] = outline(node, text, set(view.nodes))
+    elif kind == "doc" and not snapshot:
         out["live"] = sync.room_text(node["doc_id"]) is not None
         out["comments"] = open_comments(node["doc_id"])
         if want_outline:
@@ -425,8 +520,9 @@ def ls(ctx: Ctx, path: str = "/", depth: int = 1, versions: bool = False) -> dic
     con = db.connect()
     try:
         if kind == "root":
-            items = [{"path": "/" + p["name"], "kind": "project", "role": _project_role(con, ctx, p["id"])} for p in visible_projects(con, ctx.user)]
-            items += [{"path": "/" + TPL, "kind": "templates"}, {"path": "/" + TRASH, "kind": "trash"}]
+            items = [{"path": "/" + p["name"], "kind": "project", "role": _project_role(con, ctx, p["id"])} for p in visible_projects(con, ctx)]
+            if not ctx.scope_project:
+                items += [{"path": "/" + TPL, "kind": "templates"}, {"path": "/" + TRASH, "kind": "trash"}]
             return {"path": "/", "entries": items}
         if kind == "templates":
             rows = con.execute("SELECT name,length(content) AS size,updated_at FROM templates WHERE owner=? ORDER BY name", (ctx.user,)).fetchall()
@@ -522,7 +618,7 @@ def set_doc(ctx: Ctx, doc_id: str, fn) -> tuple[str, str]:
     old, new = on_loop(sync.edit_doc(doc_id, guarded, ctx.user))
     if old != new:
         try:
-            snapsvc.auto_snap(doc_id, old, label=f"agent:{ctx.author or ctx.user}")
+            snapsvc.auto_snap(doc_id, old, label=agents.actor(ctx.user, ctx.author))
         except HTTPException:
             pass
     return old, new
@@ -586,12 +682,22 @@ def source(ctx: Ctx, content: str | None, content_base64: str, from_path: str) -
     return (content.encode() if content is not None else None), True
 
 
+def check_restore_target(node: dict, expected: str) -> None:
+    if expected and node["kind"].removeprefix("new_") != expected:
+        raise err(409, "conflict", "Restore would replace a different kind of entry", path=node["path"])
+
+
+def package_op(ctx: Ctx, path: str, package: str, op: str, **kwargs) -> dict:
+    from backend.mcp_view import project
+    return propose(ctx, project(ctx, path), {"op": op, "path": path, **kwargs}, package)
+
+
 async def write(ctx: Ctx, path: str, content: str | None = None, content_base64: str = "", from_path: str = "",
-                base_version: str = "", force: bool = False, package: str = "", main: bool = False) -> dict:
+                base_version: str = "", force: bool = False, package: str = "", main: bool = False, *, restore_kind: str = "") -> dict:
     """Create or overwrite a document, file, template, folder or project (see the write tool)."""
     if main and content is None and not content_base64 and not from_path:
         return await run_tool(_make_main, ctx, path)
-    out = await run_tool(_write, ctx, path, content, content_base64, from_path, base_version, force, package)
+    out = await run_tool(_write, ctx, path, content, content_base64, from_path, base_version, force, package, restore_kind)
     if main and "proposal" not in out:
         out = {**out, **await run_tool(_make_main, ctx, out.get("path", path))}
     return out
@@ -612,9 +718,23 @@ def _make_main(ctx: Ctx, path: str) -> dict:
 
 
 def _write(ctx: Ctx, path: str, content: str | None, content_base64: str, from_path: str,
-           base_version: str, force: bool, package: str) -> dict:
-    data, as_text = source(ctx, content, content_base64, from_path)
+           base_version: str, force: bool, package: str, restore_kind: str = "") -> dict:
+    data: bytes | None
+    if package and from_path:
+        from backend.mcp_view import View, project
+        if content is not None or content_base64:
+            raise err(400, "bad_request", "Choose content or copy_from")
+        view = View(ctx, path, package)
+        if project(ctx, from_path)["project_id"] != view.pid:
+            raise err(400, "bad_path", "Package copies stay in one project")
+        original = view.resolve(from_path)
+        data, as_text = read_bytes(original), original["kind"] == "doc" or is_text(original["name"])
+    else:
+        data, as_text = source(ctx, content, content_base64, from_path)
+    if package:
+        return package_op(ctx, path, package, "write", data=data, text=as_text, base_version=base_version, restore_kind=restore_kind)
     node = resolve(ctx, path, create=True)
+    check_restore_target(node, restore_kind)
     kind = node["kind"]
     created = kind.startswith("new_")
     if kind == "new_project":
@@ -626,12 +746,14 @@ def _write(ctx: Ctx, path: str, content: str | None, content_base64: str, from_p
         need_write(node)
         _no_proposal(ctx, node, "A folder", "write a document or file into it instead; its folder comes with the proposal")
         from backend.routers.project_folders import FolderPath, create_folder
-        create_folder(node["project_id"], FolderPath(path=node["folder"]), fake_request(ctx.user), ctx.user)
+        req = fake_request(ctx.user)
+        req.state.folder_floor = ctx.scope_folder
+        create_folder(node["project_id"], FolderPath(path=node["folder"]), req, ctx.user)
         return {"path": node["path"], "created": True}
     if kind not in ("doc", "new_doc", "file", "new_file", "template", "new_template"):
         raise err(400, "bad_path", f"{node['path']} cannot be written", hint="name a document, file, template or folder")
     if _proposing(ctx, node):
-        return propose(ctx, node, {"op": "write", "path": path, "node": node, "data": data, "text": as_text, "base_version": base_version}, package)
+        return propose(ctx, node, {"op": "write", "path": path, "node": node, "data": data, "text": as_text, "base_version": base_version, "restore_kind": restore_kind}, package)
     need_write(node)
     data = b"" if data is None else data
 
@@ -654,7 +776,9 @@ def _write(ctx: Ctx, path: str, content: str | None, content_base64: str, from_p
     text = data.decode("utf-8", errors="replace")
     if kind == "new_doc":
         from backend.routers.projects import ProjectDoc, create_document
-        r = create_document(node["project_id"], ProjectDoc(title=node["title"], folder=node["folder"], content=text), fake_request(ctx.user), ctx.user)
+        req = fake_request(ctx.user)
+        req.state.no_templates = bool(ctx.scope_project)
+        r = create_document(node["project_id"], ProjectDoc(title=node["title"], folder=node["folder"], content=text), req, ctx.user)
         return {"path": node["path"], "id": r["id"], "created": True, "version": version(text)}
     if kind == "doc":
         set_doc(ctx, node["doc_id"], replaced)
@@ -666,6 +790,8 @@ def _write(ctx: Ctx, path: str, content: str | None, content_base64: str, from_p
 
 
 def edit(ctx: Ctx, path: str, edits: list[dict], base_version: str = "", package: str = "") -> dict:
+    if package:
+        return package_op(ctx, path, package, "edit", edits=edits, base_version=base_version)
     node = resolve(ctx, path)
     if node["kind"] not in ("doc", "file", "template"):
         raise err(400, "bad_path", f"{node['path']} is not an editable text")
@@ -724,9 +850,10 @@ def _dest(ctx: Ctx, node: dict, to: str) -> dict:
     if node["kind"] == "doc" and dest["kind"] == "new_file" and dest["name"].lower().endswith(tree.DOC_SUFFIX):
         base = {k: dest[k] for k in ("project_id", "owner", "pname", "role")}
         folder, title = tree.split_doc_path(dest["name"])
-        return _new_doc(base, folder, title)
-    if node["kind"] == "doc" and dest["kind"] == "doc" and dest["doc_id"] == node["doc_id"] and dest["path"] != node["path"]:
-        return _new_doc({k: dest[k] for k in ("project_id", "owner", "pname", "role")}, *tree.split_doc_path("/".join(_segs(to)[0][1:])))
+        return _fence(ctx, _new_doc(base, folder, title))
+    if node["kind"] == "doc" and dest["kind"] == "doc" and dest["doc_id"] == node["doc_id"] and dest["path"].casefold() == node["path"].casefold() and dest["path"] != node["path"]:
+        base = {k: dest[k] for k in ("project_id", "owner", "pname", "role")}
+        return _fence(ctx, _new_doc(base, *tree.split_doc_path("/".join(_segs(to)[0][1:]))))
     return dest
 
 
@@ -759,6 +886,8 @@ def move_ops(ctx: Ctx, path: str, to: str, fix_refs: bool = True) -> list[dict]:
 
 
 def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str = "") -> dict:
+    if package:
+        return package_op(ctx, path, package, "move", to=to, fix_refs=fix_refs)
     from backend.routers import projects as rp
     from backend.routers import templates as rt
     from backend.routers.project_folders import FolderRename, rename_folder
@@ -770,6 +899,8 @@ def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str = "")
         need_write({"role": ctx.cap})
         return _restore(ctx, node)
     dest = _dest(ctx, node, to)
+    if dest.get("fenced"):
+        need_write(dest)
     if dest["kind"] in ("doc", "file", "template", "project"):
         raise err(409, "exists", f"{dest['path']} already exists")
     req = fake_request(ctx.user)
@@ -791,15 +922,20 @@ def move(ctx: Ctx, path: str, to: str, fix_refs: bool = True, package: str = "")
             raise err(400, "bad_path", "A folder moves to another folder of the same project; end both paths with /")
         need_write(node)
         _no_proposal(ctx, node, "A folder move", "move the documents and files inside it one by one; each move becomes part of your proposal")
-        r = on_loop(rename_folder(node["project_id"], FolderRename(path=node["folder"], target=dest["folder"]), req, ctx.user))
+        fence_refs(ctx, node, dest, fix_refs)
+        req.state.folder_floor = ctx.scope_folder
+        r = on_loop(rename_folder(node["project_id"], FolderRename(path=node["folder"], target=dest["folder"], fix_refs=fix_refs), req, ctx.user))
         return {"path": dest["path"], "updated_references": r["updated_references"]}
     _need_typ(node, dest)
     _check_move(node, dest)
     if _proposing(ctx, node):
+        if node.get("fenced"):
+            need_write(node)
         from backend import mcp_review
 
-        return mcp_review.propose(ctx, node["project_id"], move_ops(ctx, path, to, fix_refs), package=package)
+        return mcp_review.propose(ctx, node["project_id"], [{"op": "move", "path": path, "to": to, "fix_refs": fix_refs}])
     need_write(node)
+    fence_refs(ctx, node, dest, fix_refs)
     if kind == "doc":
         r = on_loop(project_files.move_doc(node["project_id"], node["doc_id"], tree.doc_path(dest["folder"], dest["title"]), ctx.user,
                                            force=True, fix_refs=fix_refs))
@@ -845,7 +981,26 @@ def _folder_deletes(ctx: Ctx, node: dict) -> list[dict]:
     return [{"op": "delete", "path": top + p} for p in paths]
 
 
+def _package_delete(ctx: Ctx, path: str, package: str) -> dict:
+    """Add a delete to a proposal; a folder expands to its entries in the proposed tree."""
+    from backend import mcp_review
+    from backend.mcp_view import View
+
+    segs, slash = _segs(path)
+    view = View(ctx, path, package)
+    if len(segs) > 1 and (slash or not view.lookup(path)):
+        prefix = "/".join(segs[1:]).casefold() + "/"
+        ops = [{"op": "delete", "path": n["path"]} for p, n in view.nodes.items() if p.casefold().startswith(prefix)]
+        if ops:
+            return mcp_review.propose(ctx, view.pid, ops, package=package)
+        if slash:
+            raise err(404, "not_found", f"{path} holds no documents or files in this proposal")
+    return package_op(ctx, path, package, "delete")
+
+
 def delete(ctx: Ctx, path: str, package: str = "") -> dict:
+    if package:
+        return _package_delete(ctx, path, package)
     from backend.routers import projects as rp
     from backend.routers import templates as rt
     from backend.routers.change_packages import delete_package
@@ -855,11 +1010,13 @@ def delete(ctx: Ctx, path: str, package: str = "") -> dict:
     node = resolve(ctx, path, create=path.endswith("/") and path != "/")
     kind, req = node["kind"], fake_request(ctx.user)
     if kind == "proposal":
-        need_own(ctx, "SELECT author FROM suggestion_packages WHERE id=? AND project_id=?", (node["id"], node["project_id"]), "proposals")
+        need_key_package(ctx, node["project_id"], node["id"])
         delete_package(node["project_id"], node["id"], req, ctx.user)
         return {"deleted": node["path"], "note": "proposals are removed for good"}
     if kind == "new_folder":
         raise err(404, "not_found", f"No folder {node['path']!r}")
+    if node.get("fenced"):
+        need_write(node)
     if kind == "folder" and _proposing(ctx, node):
         from backend import mcp_review
 
@@ -909,9 +1066,9 @@ def find(ctx: Ctx, query: str, path: str = "/", kind: str = "") -> dict:
         files_dir = deps.get_files_dir()
         entries = search.content_visible(ctx.user, q, con, files_dir, sync.room_text)
         named = search.search_visible(ctx.user, q, con, files_dir, sync.room_text)
-        names = {p["id"]: p["name"] for p in visible_projects(con, ctx.user)}
+        names = {p["id"]: p["name"] for p in visible_projects(con, ctx)}
         marks = ",".join("?" * len(names))
-        docs = {r["id"]: r for r in con.execute(f"SELECT id,title,folder,project_id FROM docs WHERE project_id IN ({marks})", tuple(names))}
+        docs = {r["id"]: r for r in con.execute(f"SELECT id,title,folder,project_id FROM docs WHERE project_id IN ({marks})", tuple(names))} if names else {}
 
         def doc_path(doc_id: str) -> str:
             d = docs.get(doc_id)

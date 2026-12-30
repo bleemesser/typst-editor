@@ -1009,9 +1009,11 @@ async function projectSettings(p) { // the main document: the default file and t
   if (!await ask(t('files.settingsHead', { project: p.title }), { noInput: true, body, ok: t('common.save') })) return
   if (sel.value !== mainPathOf(fresh)) await setMainPath(p, sel.value)
 }
-function projectMenuList(p) { // project-level actions: download, share, settings, rename, trash
+function projectMenuList(p) { // project-level actions: proposals, download, share, settings, rename, trash
   const owner = p.role === 'owner'
+  const pending = typeof pendingProposals !== 'undefined' ? pendingProposals[p.id] || 0 : 0
   return menuTidy([
+    pending > 0 && typeof choosePackage === 'function' && { label: t('packages.choose') + ' (' + pending + ')', run: menuRun(() => choosePackage(p.id, $('projMenu'))) },
     { label: t('menu.dlZip'), run: menuRun(() => downloadProjectZip(p)) },
     owner && { label: t('files.shareProject'), run: menuRun(() => shareProject(p)) },
     projectEditable(p) && { label: t('files.projectSettings'), run: menuRun(() => projectSettings(p)) },

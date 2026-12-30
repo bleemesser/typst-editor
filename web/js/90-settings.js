@@ -162,8 +162,38 @@ function settingHelp(id, label, href, linkText, ...texts) { // "?" next to a sec
   box.append(btn, card)
   return box
 }
+function tokenVisibility(input, eye, showLabel, hideLabel) {
+  // password managers pair type=password with nearby text fields even with autocomplete off
+  input.type = 'text'
+  input.spellcheck = false
+  input.autocapitalize = 'off'
+  input.setAttribute('autocorrect', 'off')
+  const show = on => {
+    if (CSS.supports('-webkit-text-security', 'disc')) input.style.webkitTextSecurity = on ? 'none' : 'disc'
+    else { input.type = on ? 'text' : 'password'; input.autocomplete = 'new-password' }
+    eye.innerHTML = on ? ICO_EYE_OFF : ICO_EYE
+    eye.title = t(on ? hideLabel : showLabel)
+    eye.setAttribute('aria-label', eye.title)
+    eye.setAttribute('aria-pressed', String(on))
+  }
+  eye.onclick = e => { e.stopPropagation(); show(eye.getAttribute('aria-pressed') !== 'true'); input.focus() }
+  show(false)
+  return show
+}
 function renderSettings() {
   const p = $('setPop')
+  if (!p || p.style.display === 'none') return // never keep hidden password inputs in the DOM
+  const mkForm = cls => { const f = el('form', cls); f.autocomplete = 'off'; f.onsubmit = e => e.preventDefault(); return f }
+  const allowPwFill = inp => { inp.removeAttribute('data-lpignore'); inp.removeAttribute('data-1p-ignore'); inp.removeAttribute('data-bwignore'); return inp }
+  const accountForm = () => {
+    const form = mkForm('accountForm')
+    if (hasPassword) {
+      const login = allowPwFill(el('input'))
+      login.type = 'hidden'; login.name = login.autocomplete = 'username'; login.value = user
+      form.appendChild(login)
+    }
+    return form
+  }
   const fieldValues = new Map([...p.querySelectorAll('[data-setting-field]')].map(input => [input.dataset.settingField, input.value]))
   const prevContent = p.querySelector('.setContent')
   const prevCat = p.querySelector('.setView.active')?.dataset.category
@@ -201,23 +231,22 @@ function renderSettings() {
   })
   rail.appendChild(nav); layout.append(rail, content); p.appendChild(layout)
   put('shortcuts', typeof shortcutSettingsView === 'function' ? shortcutSettingsView() : el('div')) // feature file: never break settings if it is not loaded
-  const gr = el('div', 'gitForm')
-  const ge = keepField(el('input'), 'gitEmail'); ge.type = 'text'; ge.inputMode = 'email'; ge.name = 'git-email'; ge.autocomplete = 'email'; ge.maxLength = 254; ge.placeholder = t('settings.gitEmailPh')
+  const gr = mkForm('gitForm')
+  const ge = keepField(el('input'), 'gitEmail'); ge.type = 'text'; ge.inputMode = 'email'; ge.name = 'git-email'; ge.maxLength = 254; ge.placeholder = t('settings.gitEmailPh')
   const gitField = el('div', 'accountField'), geLb = el('label', null, t('settings.gitEmail'))
   ge.id = geLb.htmlFor = 'gitEmail'; gitField.append(geLb, ge)
   const gitTokField = el('div', 'accountField')
   const gitTokLb = el('label', null, t('settings.gitToken'))
   const gitTokWrap = el('div', 'vsSecret'), gitTokTools = el('span', 'vsTools')
-  const gt = keepField(el('input'), 'gitToken'); gt.type = 'password'; gt.autocomplete = 'off'; gt.maxLength = 500; gt.id = gitTokLb.htmlFor = 'gitToken'
+  const gt = keepField(el('input'), 'gitToken'); gt.maxLength = 500; gt.id = gitTokLb.htmlFor = 'gitToken'
   const gEye = icoBtn('vsEye', ICO_EYE), gClear = icoBtn('vsClear', ICO_X); gEye.type = gClear.type = 'button'
   gClear.title = t('history.tokenClear'); gClear.setAttribute('aria-label', gClear.title)
   const gok = el('button', null, t('common.save')); gok.type = 'button' // one button for email and token: saves whatever changed
   const emailDirty = () => ge.value.trim() !== gitEmailSaved
   const tokenDirty = () => !!gt.value.trim() || gitTokenForget
-  const showGitTok = on => { gt.type = on ? 'text' : 'password'; gEye.innerHTML = on ? ICO_EYE_OFF : ICO_EYE; gEye.title = t(on ? 'history.tokenHide' : 'history.tokenShow'); gEye.setAttribute('aria-label', gEye.title); gEye.setAttribute('aria-pressed', String(on)) }
+  const showGitTok = tokenVisibility(gt, gEye, 'history.tokenShow', 'history.tokenHide')
   const paintGit = () => { const saved = gitHasToken && !gitTokenForget; gEye.hidden = !gt.value; gClear.hidden = !gt.value && !saved; gt.placeholder = saved ? t('history.setTokenKept') : ''; gok.disabled = gitSaving || (!emailDirty() && !tokenDirty()) }
   ge._paint = gt._paint = paintGit
-  gEye.onclick = e => { e.stopPropagation(); showGitTok(gt.type === 'password'); gt.focus() }
   gClear.onclick = e => { e.stopPropagation(); if (gitHasToken) gitTokenForget = true; gt.value = ''; showGitTok(false); paintGit(); gt.focus() }
   ge.oninput = gt.oninput = paintGit
   gok.onclick = () => {
@@ -234,7 +263,7 @@ function renderSettings() {
     })
   }
   ge.onkeydown = gt.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); gok.click() } }
-  showGitTok(false); paintGit()
+  paintGit()
   gitTokTools.append(gEye, gClear); gitTokWrap.append(gt, gitTokTools); gitTokField.append(gitTokLb, gitTokWrap)
   gr.append(gitField, gitTokField, gok)
   const gitHelp = settingHelp('gitHelpCard', t('settings.gitAbout'), 'https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens', t('settings.gitTokenLink'), t('settings.gitAboutText'), t('settings.gitAboutEmail'), t('settings.gitAboutToken'))
@@ -334,9 +363,9 @@ function renderSettings() {
     meter.appendChild(fill); storage.replaceChildren(summary, meter)
     if (d.storage.migration_allowance) storage.appendChild(el('div', 'storageMeta', t('settings.storageAllowance', { amount: mib(d.storage.migration_allowance) })))
   }).catch(e => { if (storage.isConnected) settingsError(e.message) })
-  const nr = el('div', 'accountForm')
+  const nr = accountForm()
   const nn = keepField(el('input'), 'newName'); nn.name = 'profile-label'; nn.autocomplete = 'off'; nn.readOnly = true; nn.onfocus = () => { nn.readOnly = false }; nn.placeholder = t('settings.namePlaceholder'); nn.setAttribute('aria-label', t('settings.newName'))
-  const npw = keepField(el('input'), 'nameCurrentPassword'); npw.type = 'password'; npw.name = 'current-password-name-change'; npw.autocomplete = 'current-password'; npw.placeholder = t('settings.currentPasswordPlaceholder'); npw.setAttribute('aria-label', t('settings.confirmWithPassword'))
+  const npw = allowPwFill(keepField(el('input'), 'nameCurrentPassword')); npw.type = 'password'; npw.name = 'current-password-name-change'; npw.autocomplete = 'current-password'; npw.placeholder = t('settings.currentPasswordPlaceholder'); npw.setAttribute('aria-label', t('settings.confirmWithPassword'))
   const nameField = el('label', 'accountField'); nameField.append(el('span', null, t('settings.newName')), nn)
   const namePasswordField = el('label', 'accountField'); namePasswordField.append(el('span', null, t('settings.confirmWithPassword')), npw)
   const nok = el('button', null, t('settings.changeName'))
@@ -347,9 +376,9 @@ function renderSettings() {
   if (hasPassword) nr.append(nameField, namePasswordField, nok); else nr.append(nameField, nok)
   put('account', grp(t('settings.nameGroup'), sec(nr)))
   if (hasPassword) {
-    const pr = el('div', 'accountForm')
-    const po = keepField(el('input'), 'passwordCurrentPassword'); po.type = 'password'; po.name = 'current-password-change'; po.autocomplete = 'current-password'; po.placeholder = t('settings.currentPasswordPlaceholder'); po.setAttribute('aria-label', t('settings.confirmCurrentPassword'))
-    const pn = keepField(el('input'), 'newPassword'); pn.type = 'password'; pn.name = 'account-next-secret'; pn.autocomplete = 'off'; pn.readOnly = true; pn.onfocus = () => { pn.readOnly = false }; pn.placeholder = t('settings.newPw'); pn.setAttribute('aria-label', t('settings.newPw'))
+    const pr = accountForm()
+    const po = allowPwFill(keepField(el('input'), 'passwordCurrentPassword')); po.type = 'password'; po.name = 'current-password-change'; po.autocomplete = 'current-password'; po.placeholder = t('settings.currentPasswordPlaceholder'); po.setAttribute('aria-label', t('settings.confirmCurrentPassword'))
+    const pn = keepField(el('input'), 'newPassword'); pn.type = 'password'; pn.name = 'account-next-secret'; pn.autocomplete = 'new-password'; pn.readOnly = true; pn.onfocus = () => { pn.readOnly = false }; pn.placeholder = t('settings.newPw'); pn.setAttribute('aria-label', t('settings.newPw'))
     const oldPasswordField = el('label', 'accountField'); oldPasswordField.append(el('span', null, t('settings.confirmCurrentPassword')), po)
     const newPasswordField = el('label', 'accountField'); newPasswordField.append(el('span', null, t('settings.newPw')), pn)
     const pok = el('button', null, t('settings.changePassword'))
@@ -373,34 +402,71 @@ function renderSettings() {
   const keySecs = []
   const ksec = (...kids) => sec(...kids)
   const kn = keepField(el('input'), 'keyName'); kn.placeholder = t('settings.keyName'); kn.maxLength = 40; kn.setAttribute('aria-label', t('settings.keyName'))
-  const roleOpts = [['editor', t('common.roleEditor')], ['reviewer', t('common.roleReviewer')]]
-  const modeOpts = [['auto', t('settings.modeAuto')], ['direct', t('settings.modeDirect')], ['propose', t('settings.modePropose')]]
-  const expOpts = [['', t('settings.noExpiry')], ['30', t('settings.expDays', { n: 30 })], ['90', t('settings.expDays', { n: 90 })], ['365', t('settings.expDays', { n: 365 })]]
+  const hook = keepField(el('input', 'keyHook'), 'keyHook'); hook.placeholder = t('settings.agentHook'); hook.setAttribute('aria-label', hook.placeholder)
+  if (CSS.supports('-webkit-text-security', 'disc')) hook.style.webkitTextSecurity = 'disc'
+  else { hook.type = 'password'; hook.autocomplete = 'new-password' }
+  const roleOpts = [['reader', t('settings.keyRead')], ['reviewer', t('settings.keyCanReview')], ['editor', t('settings.keyCanEdit')], ['manager', t('settings.keyManage')]]
+  const rights = role => ({ role, mode: ['reader', 'reviewer'].includes(role) ? 'propose' : 'direct' })
   const keySel = (opts, val, label) => {
     const s = el('select'); s.setAttribute('aria-label', label)
     opts.forEach(([v, lab]) => { const o = el('option', null, lab); o.value = v; if (v === val) o.selected = true; s.appendChild(o) })
     return s
   }
-  const rs = keepField(keySel(roleOpts, 'editor', t('common.roleAria')), 'keyRole')
-  const ms = keepField(keySel(modeOpts, 'auto', t('settings.keyModeAria')), 'keyMode'); ms.title = t('settings.keyMode')
-  const es = keepField(keySel(expOpts, '', t('settings.expiry')), 'keyExpiry')
-  const cb = el('button', null, t('common.create')); cb.type = 'button'
+  const pickPill = (key, val, label, labels, items) => {
+    const b = el('button', 'keyPick'); b.type = 'button'; b.value = val; keepField(b, key)
+    b.setAttribute('aria-haspopup', 'menu'); b.setAttribute('aria-expanded', 'false'); b.dataset.sideMenu = ''
+    const paint = (text = labels[b.value], hint = text) => { b.textContent = text; b.title = hint; b.setAttribute('aria-label', `${label}: ${text}`) }
+    const set = v => { b.value = v; paint() }
+    b.sideMenuItems = () => items(b.value, set)
+    set(b.value in labels ? b.value : val)
+    return b
+  }
+  const flat = (key, val, label, opts) => pickPill(key, val, label, Object.fromEntries(opts), (cur, set) => opts.map(([v, l]) => ({ label: l, checked: v === cur, run: () => set(v) })))
+  const rs = flat('keyRole', 'reviewer', t('common.roleAria'), roleOpts)
+  const es = flat('keyExpiry', '', t('settings.expiry'), [['', t('settings.keyExpNever')], ...[30, 90, 365].map(n => [String(n), t('settings.keyExpIn', { n })])])
+  const scopes = projects.map(p => {
+    const path = '/' + (p.owner === user ? p.title : `${p.title}@${p.owner}`), label = p.owner === user ? p.title : `${p.title} (${p.owner})`
+    return { path, label, folders: [...navFolders(p)].sort(navCmp) }
+  })
+  const scopeLabels = { '': t('settings.keyScopeAny') }
+  for (const s of scopes) {
+    scopeLabels[s.path] = t('settings.keyScopeOnly', { path: s.label })
+    for (const f of s.folders) scopeLabels[`${s.path}/${f}/`] = t('settings.keyScopeOnly', { path: [s.label, ...f.split('/')].join(' / ') })
+  }
+  const sc = pickPill('keyScope', '', t('settings.keyScope'), scopeLabels, (cur, set) => [
+    { label: t('settings.keyScopeAny'), checked: !cur, run: () => set('') },
+    ...(scopes.length ? [{ sep: true }] : []),
+    ...scopes.map(s => !s.folders.length ? { label: s.label, checked: cur === s.path, run: () => set(s.path) } : {
+      label: s.label, checked: cur === s.path || cur.startsWith(s.path + '/'),
+      submenu: () => [{ label: t('settings.keyScopeWhole'), checked: cur === s.path, run: () => set(s.path) }, { sep: true },
+        ...s.folders.map(f => ({ label: f.split('/').join(' / '), checked: cur === `${s.path}/${f}/`, run: () => set(`${s.path}/${f}/`) }))],
+    }),
+  ])
+  kn.classList.add('keyGrow'); sc.classList.add('keyShrink')
+  const cb = el('button', 'keyCreateBtn', t('settings.keyCreate')); cb.type = 'button'; cb.title = t('settings.keyCreateFull'); cb.setAttribute('aria-label', cb.title)
   cb.onclick = e => {
     e.stopPropagation() // sync renderSettings below detaches e.target: without this the document outside-click closer hides setPop
     if (cb.disabled) return
     if (!kn.value.trim()) { settingsError(t('settings.needKeyName')); return }
     cb.disabled = true
-    api('POST', '/api/keys', { name: kn.value.trim(), role: rs.value, mode: ms.value, expires_in_days: es.value ? +es.value : null })
+    api('POST', '/api/keys', { name: kn.value.trim(), agent_name: kn.value.trim(), webhook: hook.value.trim(), ...rights(rs.value), expires_in_days: es.value ? +es.value : null, scope: sc.value })
       .then(d => { // no refetch: one POST per create, list updates locally (was POST+GET, 2 keys-bucket hits)
         lastKeySecret = d.key
-        kn.value = ''; rs.value = 'editor'; ms.value = 'auto'; es.value = ''
-        apiKeys = [...(apiKeys || []), { id: d.id, name: d.name, prefix: d.prefix, role: d.role, mode: d.mode, expires_at: d.expires_at || '', last_used: '', created_at: '' }]
+        kn.value = ''; hook.value = ''; rs.value = 'reviewer'; es.value = ''; sc.value = ''
+        apiKeys = [...(apiKeys || []), { id: d.id, name: d.name, agent_name: d.agent_name || d.name, prefix: d.prefix, role: d.role, mode: d.mode, expires_at: d.expires_at || '', last_used: '', created_at: '', scope: d.scope || '' }]
       })
       .catch(e => settingsError(e.message)).finally(() => { renderSettings(); showKeySecret() })
   }
-  kn.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); cb.click() } }
-  const cr = el('div', 'keyCreateRow'); cr.append(kn, rs, ms, es, cb)
-  const createSec = ksec(cr); createSec.classList.add('keyCreateSec'); keySecs.push(createSec)
+  kn.onkeydown = hook.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); cb.click() } }
+  const fields = { name: kn, role: rs, scope: sc, expiry: es }
+  const cr = el('div', 'keyCreateRow')
+  for (const tpl of [t('settings.keyLine1'), t('settings.keyLine2')]) {
+    const line = el('div', 'keyLine')
+    tpl.split(/\{(\w+)\}/).forEach((part, i) => { if (i % 2) line.append(fields[part]); else if (part.trim()) line.append(el('span', null, part.trim())) })
+    cr.appendChild(line)
+  }
+  cr.appendChild(cb)
+  const createSec = ksec(cr, hook); createSec.classList.add('keyCreateSec'); keySecs.push(createSec)
   if (apiKeys === null) {
     keySecs.push(ksec(el('div', null, apiKeysLoading ? t('settings.loading') : '')))
     if (!apiKeysLoading) loadKeys()
@@ -409,24 +475,23 @@ function renderSettings() {
     const rows = apiKeys.map(k => {
       const r = el('div', 'keyRow')
       const left = el('div', 'keyMain')
-      const nm = el('span', 'keyName', k.name); nm.title = k.name
+      const nm = el('span', 'keyName', k.agent_name || k.name); nm.title = k.name
       const pc = keyHint(k); pc.title = k.prefix ? `tpe_${k.prefix}…` : ''
-      const meta = el('span', 'val keyMeta'); meta.append(pc, el('span', null, '· ' + (k.expires_at ? t('settings.expires', { date: shortD(k.expires_at) }) : t('settings.neverExpires'))))
+      const sp = el('span', null, '· ' + (k.scope ? k.scope.replace(/^\/|\/$/g, '').split('/').join(' / ') : t('settings.keyScopeAll'))); sp.title = t('settings.keyScopeHint')
+      const meta = el('span', 'val keyMeta'); meta.append(pc, sp)
+      if (k.expires_at) meta.append(el('span', null, '· ' + t('settings.expires', { date: shortD(k.expires_at) })))
       left.append(nm, meta)
-      const inPlace = (sel, field, msg) => { // role and mode change in place: PATCH keeps the secret alive
-        sel.onchange = () => {
-          const v = sel.value
-          sel.disabled = true
-          api('PATCH', '/api/keys/' + encodeURIComponent(k.id), { [field]: v })
-            .then(d => { k[field] = d[field] || v; toast(t(msg)) })
-            .catch(e => { sel.value = k[field] || (field === 'mode' ? 'auto' : 'editor'); settingsError(e.message) })
-            .finally(() => { sel.disabled = false })
-        }
-        return sel
+      const legacy = k.role === 'editor' && k.mode !== 'direct'
+      const opts = legacy ? [...roleOpts, ['legacy', t(k.mode === 'auto' ? 'settings.keyApplyAuto' : 'settings.keyApplyPropose')]] : roleOpts
+      const rsel = keySel(opts, legacy ? 'legacy' : k.role, t('settings.roleForKey', { name: k.name }))
+      rsel.className = 'keyRoleSel'
+      rsel.onchange = () => {
+        rsel.disabled = true
+        api('PATCH', '/api/keys/' + encodeURIComponent(k.id), rights(rsel.value))
+          .then(d => { Object.assign(k, d); toast(t('settings.roleChanged')); renderSettings() })
+          .catch(e => { rsel.value = legacy ? 'legacy' : k.role; settingsError(e.message) })
+          .finally(() => { rsel.disabled = false })
       }
-      const rsel = inPlace(keySel(roleOpts, k.role, t('settings.roleForKey', { name: k.name })), 'role', 'settings.roleChanged')
-      const msel = inPlace(keySel(modeOpts, k.mode || 'auto', t('settings.modeForKey', { name: k.name })), 'mode', 'settings.modeChanged')
-      rsel.className = 'keyRoleSel'; msel.className = 'keyModeSel'; msel.title = t('settings.keyMode')
       const rb = el('button', 'btnSecondary', t('settings.revokeKey'))
       rb.onclick = () => {
         if (rb.disabled) return; rb.disabled = true
@@ -435,7 +500,7 @@ function renderSettings() {
             if (lastKeySecret) lastKeySecret = '' }) // revoked secret is dead: forget it
           .catch(e => settingsError(e.message)).finally(() => renderSettings())
       }
-      r.append(left, rsel, msel, rb)
+      r.append(left, rsel, rb)
       return r
     })
     const ra = el('button', 'btnSecondary', t('settings.revokeAllKeys')); ra.type = 'button'
@@ -498,8 +563,8 @@ function renderSettings() {
     sSecs.push(sec(...srows))
   }
   put('sessions', grp(t('settings.sessions'), ...sSecs))
-  const dr = el('div', 'accountForm accountDeleteForm')
-  const dpw = keepField(el('input'), 'deleteCurrentPassword'); dpw.type = 'password'; dpw.name = 'current-password-delete-account'; dpw.autocomplete = 'current-password'; dpw.placeholder = t('settings.currentPasswordPlaceholder'); dpw.setAttribute('aria-label', t('settings.confirmWithPassword'))
+  const dr = accountForm(); dr.classList.add('accountDeleteForm')
+  const dpw = allowPwFill(keepField(el('input'), 'deleteCurrentPassword')); dpw.type = 'password'; dpw.name = 'current-password-delete-account'; dpw.autocomplete = 'current-password'; dpw.placeholder = t('settings.currentPasswordPlaceholder'); dpw.setAttribute('aria-label', t('settings.confirmWithPassword'))
   const deletePasswordField = el('label', 'accountField'); deletePasswordField.append(el('span', null, t('settings.confirmWithPassword')), dpw)
   const db = el('button', 'btnDanger', t('settings.deleteAccount'))
   db.onclick = async () => {
@@ -533,7 +598,7 @@ new MutationObserver(() => {
     window.closeMenu?.(false)
     try { scResetRecordingState() } catch (e) {}
     try { scQuery = ''; scQueryIsCombo = false } catch (e) {} // next open starts with the full shortcut list
-    $('setPop').querySelectorAll('input[type="password"], [data-setting-field="gitToken"], [data-setting-field="zoteroApiKey"]').forEach(input => { input.value = '' })
+    $('setPop').querySelectorAll('input[type="password"], [data-setting-field="gitToken"], [data-setting-field="zoteroApiKey"], .keyHook').forEach(input => { input.value = '' })
     gitTokenForget = false
   }
 }).observe($('setPop'), { attributes: true, attributeFilter: ['style'] })

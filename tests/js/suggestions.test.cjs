@@ -310,7 +310,7 @@ test('cards label comments and keep dismissal in the trash action for editors', 
   vm.runInContext(sync.slice(sync.indexOf('function diffSpan'), sync.indexOf('const diffMap')), c)
   vm.runInContext(code.slice(0, code.indexOf('async function decideSuggestion')), c)
   const comments = fs.readFileSync('web/js/70-comments-popovers.js', 'utf8')
-  vm.runInContext(comments.slice(comments.indexOf('function commentProposal'), comments.indexOf('async function loadComments')), c)
+  vm.runInContext(comments.slice(comments.indexOf('function agentLabel'), comments.indexOf('async function loadComments')), c)
   const walk = root => [root, ...root.children.flatMap(walk)]
   const th = { id: 's', username: 'author', created_at: '', replies: [], text: '', quote: '', suggestion_status: 'pending', suggestion_old: 'abc', replacement: 'axc', a: 0 }
   const card = c.threadCard(th)
@@ -335,7 +335,7 @@ test('owner dismisses pending suggestions via reject, reviewer gets no broken de
     vm.runInContext(sync.slice(sync.indexOf('function diffSpan'), sync.indexOf('const diffMap')), c)
     vm.runInContext(code.slice(0, code.indexOf('async function decideSuggestion')), c)
     const comments = fs.readFileSync('web/js/70-comments-popovers.js', 'utf8')
-    vm.runInContext(comments.slice(comments.indexOf('function commentProposal'), comments.indexOf('async function loadComments')), c)
+    vm.runInContext(comments.slice(comments.indexOf('function agentLabel'), comments.indexOf('async function loadComments')), c)
     return c
   }
   const walk = root => [root, ...root.children.flatMap(walk)]

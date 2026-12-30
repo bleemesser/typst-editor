@@ -244,8 +244,8 @@ def max_size(path: str) -> int:
     return MAX_TXT if is_text(path) else UPLOAD_MAX
 
 
-def put(con: sqlite3.Connection, project_id: str, path: str, data: bytes, backups: Backups) -> str:
-    """Write one file inside the caller's transaction (no permission or quota check); backups keeps the old bytes for undo()."""
+def put_metadata(con: sqlite3.Connection, project_id: str, path: str, data: bytes) -> str:
+    """Validate and record one file's metadata without writing bytes to disk."""
     if len(data) > max_size(path):
         raise HTTPException(413, "File too large (text 200 KB, .bib 2 MB, other files 10 MB)")
     row = con.execute("SELECT path FROM project_files WHERE project_id=? AND path=? COLLATE NOCASE", (project_id, path)).fetchone()
@@ -265,6 +265,12 @@ def put(con: sqlite3.Connection, project_id: str, path: str, data: bytes, backup
     con.execute("INSERT INTO project_files(project_id,path,size,mtime,type,version,updated_at) VALUES (?,?,?,?,?,?,?) "
                 "ON CONFLICT(project_id,path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,version=excluded.version,updated_at=excluded.updated_at",
                 (project_id, path, len(data), time.time(), file_type(path), v, db.now_iso()))
+    return v
+
+
+def put(con: sqlite3.Connection, project_id: str, path: str, data: bytes, backups: Backups) -> str:
+    """Write one file inside the caller's transaction (no permission or quota check); backups keeps the old bytes for undo()."""
+    v = put_metadata(con, project_id, path, data)
     backups.setdefault((project_id, path), _old(project_id, path))
     store.put(project_id, path, data)
     if path.lower().endswith(".bib"):
@@ -273,12 +279,17 @@ def put(con: sqlite3.Connection, project_id: str, path: str, data: bytes, backup
     return v
 
 
-def remove(con: sqlite3.Connection, project_id: str, path: str, backups: Backups) -> bytes:
-    """Delete one file inside the caller's transaction; returns its bytes."""
-    data = read(project_id, path)
+def remove_metadata(con: sqlite3.Connection, project_id: str, path: str) -> None:
+    """Remove one file's database metadata without deleting disk bytes."""
     con.execute("DELETE FROM project_files WHERE project_id=? AND path=?", (project_id, path))
     con.execute("DELETE FROM zotero_links WHERE project_id=? AND path=?", (project_id, path))
     con.execute("DELETE FROM file_rooms WHERE project_id=? AND path=?", (project_id, path))
+
+
+def remove(con: sqlite3.Connection, project_id: str, path: str, backups: Backups) -> bytes:
+    """Delete one file inside the caller's transaction; returns its bytes."""
+    data = read(project_id, path)
+    remove_metadata(con, project_id, path)
     backups.setdefault((project_id, path), _old(project_id, path))  # disk bytes: read() may serve a live room's text
     store.delete(project_id, path)
     db.after_commit(con, lambda: sync.retire_file_room(project_id, path))
@@ -454,11 +465,12 @@ def _target(path: str, target: str) -> str:
     return t
 
 
-def ref_changes(con: sqlite3.Connection, project_id: str, moves: dict[str, str], doc_moves: dict[str, str] | None = None) -> list[dict]:
+def ref_changes(con: sqlite3.Connection, project_id: str, moves: dict[str, str], doc_moves: dict[str, str] | None = None,
+                extra: frozenset[str] = frozenset(), with_dir: bool = False) -> list[dict]:
     """What moving files (`moves`, old -> new path) and documents (`doc_moves`, id -> new path) rewrites:
     {"in": text, "old": quoted ref, "new": quoted ref afterwards} for every quoted reference that changes."""
     doc_moves = doc_moves or {}
-    paths = all_paths(con, project_id)
+    paths = all_paths(con, project_id) | extra
     docs = tree.live_docs(con, project_id)
     every = {**moves, **{tree.doc_path(d["folder"], d["title"]): doc_moves[d["id"]] for d in docs if d["id"] in doc_moves}}
     texts_in = [(tree.doc_path(d["folder"], d["title"]), d["folder"], posixpath.dirname(doc_moves.get(d["id"], tree.doc_path(d["folder"], d["title"]))),
@@ -468,7 +480,7 @@ def ref_changes(con: sqlite3.Connection, project_id: str, moves: dict[str, str],
     for name, old_base, new_base, text in texts_in:
         for m in resources.REF_RE.finditer(text):
             new = relocate_refs(m.group(0), old_base, new_base, every, paths)[1:-1]
-            if new != m.group(1) and (change := {"in": name, "old": m.group(1), "new": new}) not in out:
+            if new != m.group(1) and (change := {"in": name, "old": m.group(1), "new": new, **({"dir": old_base} if with_dir else {})}) not in out:
                 out.append(change)
     return out
 

@@ -1,6 +1,7 @@
 services:
   app:
-    image: ghcr.io/fl-grtg/typst-editor:main
+    image: &image ghcr.io/fl-grtg/typst-editor:main
+    depends_on: [compiler]
     container_name: typst-editor
     restart: unless-stopped
     stop_grace_period: 15s
@@ -11,17 +12,56 @@ services:
       DATA_DIR: /app/data
       HOST: 0.0.0.0
       PORT: 8978
+      TYPST_SOCKET: /run/typst/compiler.sock
     ports:
       - "127.0.0.1:8978:8978"
     volumes:
       - typst-data:/app/data
+      - compiler-socket:/run/typst:ro,nocopy
+      - compiler-assets:/app/compiler-assets
       # Optional: mount custom server-wide fonts (.ttf/.otf/.ttc/.otc)
       # - ./fonts:/usr/local/fonts:ro
-    logging:
+    logging: &logging
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
 
+  compiler:
+    image: *image
+    entrypoint: ["uvicorn", "backend.compiler:app", "--uds", "/run/typst/compiler.sock", "--no-access-log"]
+    restart: unless-stopped
+    environment:
+      DATA_DIR: /var/cache/typst
+      FONTS_DIR: /app/compiler-assets/fonts
+      TYPST_PACKAGE_PATH: /app/compiler-assets/packages
+    networks: [packages]
+    volumes:
+      - compiler-socket:/run/typst:nocopy
+      - compiler-assets:/app/compiler-assets:ro
+      - compiler-cache:/var/cache/typst
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 100
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; httpx.Client(transport=httpx.HTTPTransport(uds='/run/typst/compiler.sock')).get('http://compiler/healthz').raise_for_status()"]
+      start_period: 30s
+      interval: 30s
+      timeout: 5s
+    logging: *logging
+
+networks:
+  packages:
+
 volumes:
   typst-data:
+  compiler-assets:
+  compiler-cache:
+  compiler-socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=999,gid=999,mode=0700,size=1m

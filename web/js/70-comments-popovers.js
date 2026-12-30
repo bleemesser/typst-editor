@@ -153,6 +153,12 @@ const el = (tag, cls, text) => {
   const d = document.createElement(tag)
   if (cls) d.className = cls
   if (text !== undefined) d.textContent = text
+  if (tag === 'input' || tag === 'textarea') {
+    d.autocomplete = 'off'
+    d.setAttribute('data-lpignore', 'true')
+    d.setAttribute('data-1p-ignore', 'true')
+    d.setAttribute('data-bwignore', 'true')
+  }
   return d
 }
 function kb(row, fn) { // rows via keyboard: Tab in, Enter/Space opens (minis via :focus-within)
@@ -653,6 +659,12 @@ function newBox() {
   row.append(inp, ok); box.append(row)
   return box
 }
+function agentLabel(name, owner) {
+  return name ? t('settings.agentBy', { name, owner }) : owner
+}
+function commentAuthor(c) {
+  return agentLabel(c.author, c.username) || '?'
+}
 function commentProposal() { // the session that collects comment changes: a draft, or the author's own open proposal
   const s = window.changeSession
   return s && !s.original && (!s.package || s.package.author === user && s.package.open) ? s : null
@@ -722,11 +734,12 @@ function threadCard(th) {
   const current = () => doc === docId && epoch === openN && proposal === commentProposal()
   const d = el('div', 'th')
   const hd = el('div', 'hd')
-  const author = th.author || th.username || '?'
+  const author = commentAuthor(th)
   const av = el('span', 'av', author.slice(0, 1).toUpperCase()); av.style.background = colOf(th.username || author); av.setAttribute('aria-hidden', 'true')
   if (th.username) paintAvatar(av, th.username, colOf(th.username))
   const meta = el('span', 'hdMeta')
   const nm = el('b', 'nm', author)
+  if (th.author) nm.classList.add('agentName')
   meta.append(nm, el('span', 'tm', ago(th.created_at)))
   const acts = el('span', 'acts')
   hd.append(av, meta, acts)
@@ -789,11 +802,12 @@ function threadCard(th) {
   }
   th.replies.forEach(r => {
     const rd = el('div', 'rp'), rh = el('div', 'hd')
-    const rAuthor = r.author || r.username || '?'
+    const rAuthor = commentAuthor(r)
     const rav = el('span', 'av', rAuthor.slice(0, 1).toUpperCase()); rav.style.background = colOf(r.username || rAuthor); rav.setAttribute('aria-hidden', 'true')
     if (r.username) paintAvatar(rav, r.username, colOf(r.username))
     const rMeta = el('span', 'hdMeta')
     const rn = el('b', 'nm', rAuthor)
+    if (r.author) rn.classList.add('agentName')
     rMeta.append(rn, el('span', 'tm', ago(r.created_at)))
     const rActs = el('span', 'acts')
     if (r._proposedDelete || r._proposedEdit) rMeta.appendChild(el('span', 'thTag resolvedTag', t(r._proposedDelete ? 'comments.proposedDelete' : 'comments.proposedEdit')))
@@ -917,7 +931,7 @@ function renderCommentsList() {
   p.replaceChildren()
   const visible = threads.filter(x => !x._deleted)
   const top = el('div', 'sTop')
-  const authors = [...new Set(visible.map(x => x.author || x.username).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+  const authors = [...new Set(visible.map(commentAuthor))].sort((a, b) => a.localeCompare(b))
   if (cListAuthor && !authors.includes(cListAuthor)) cListAuthor = ''
   top.append(el('b', null, t('comments.listTitle')))
   if (authors.length > 1) {
@@ -942,7 +956,7 @@ function renderCommentsList() {
   })
   p.appendChild(tabs)
   const shown = visible
-    .filter(x => (cListFilter === 'all' || (cListFilter === 'open' ? !x.resolved : !!x.resolved)) && (!cListAuthor || (x.author || x.username) === cListAuthor))
+    .filter(x => (cListFilter === 'all' || (cListFilter === 'open' ? !x.resolved : !!x.resolved)) && (!cListAuthor || commentAuthor(x) === cListAuthor))
     .sort((a, b) => (a.anchor - b.anchor) || String(a.created_at || '').localeCompare(String(b.created_at || '')))
   if (!shown.length) { p.appendChild(el('div', 'histEmpty', t('comments.emptyFilter'))); return }
   const list = el('div', 'cList')
@@ -954,7 +968,7 @@ function renderCommentsList() {
       : '<span class="cRowDot" aria-hidden="true"></span>'
     const main = el('div', 'cRowMain')
     const head = el('div', 'cRowMeta')
-    head.append(el('b', null, th.author || th.username), el('span', 'cRowSep', '·'), el('span', 'cRowLn', t('comments.lineHead', { n: th.anchor })), el('span', 'tm', ago(th.created_at)))
+    head.append(el('b', null, commentAuthor(th)), el('span', 'cRowSep', '·'), el('span', 'cRowLn', t('comments.lineHead', { n: th.anchor })), el('span', 'tm', ago(th.created_at)))
     main.appendChild(head)
     const sKey = { pending: 'comments.suggestionpending', accepted: 'comments.suggestionaccepted', rejected: 'comments.suggestionrejected' }[th.suggestion_status]
     main.appendChild(el('div', 'cRowT', th.text || (sKey ? t(sKey) : '')))

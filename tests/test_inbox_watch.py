@@ -291,3 +291,26 @@ def test_a_proposal_reply_to_a_live_thread_never_reaches_document_only_guests(c)
     r = c.post(f'/api/docs/{did}/comments', json={'anchor': 1, 'parent_id': root, 'package_id': package, 'text': 'secret plan'})
     assert r.status_code == 200, r.text
     assert [n for n in _inbox(c, 'guest')['items'] if 'secret' in (n.get('snippet') or n.get('text') or str(n))] == []
+
+
+def test_mentioning_own_agent_delivers_to_key_without_self_notification(c):
+    did, _ = _project(c)
+    k1 = c.post('/api/keys', json={'name': 'claude', 'role': 'reviewer'}).json()['id']
+    k2 = c.post('/api/keys', json={'name': 'internal', 'agent_name': 'Math helper', 'role': 'reviewer'}).json()['id']
+    assert c.post(f'/api/docs/{did}/comments', json={'anchor': 1, 'text': '@claude @[Math helper](alice) check'}).is_success
+    assert _inbox(c, 'alice')['items'] == []
+    with db.tx() as con:
+        keys = {r[0] for r in con.execute('SELECT key_id FROM agent_inbox')}
+    assert keys == {k1, k2}
+    login(c, 'bob')
+    assert c.post(f'/api/docs/{did}/comments', json={'anchor': 1, 'text': '@[Math helper](alice) @claude please review'}).is_success
+    alice_items = [i for i in _inbox(c, 'alice')['items'] if i['type'] == 'mention']
+    assert not alice_items
+    with db.tx() as con:
+        assert con.execute('SELECT COUNT(*) FROM agent_inbox').fetchone()[0] == 2
+    long_text = '@alice ' + ('word ' * 25) + '@[Math helper](alice) please check'
+    login(c, 'bob')
+    c.post(f'/api/docs/{did}/comments', json={'anchor': 1, 'text': long_text})
+    latest = [i for i in _inbox(c, 'alice')['items'] if i['type'] == 'mention'][0]['text']
+    assert '@[Math helper](alice)' in latest or '@[' not in latest
+

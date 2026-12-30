@@ -96,13 +96,13 @@ function tabEnsureOpen() { // scope switch loads that project's tabs; the active
     const stored = tabStoreRead()[scope]
     openTabs = Array.isArray(stored) ? stored.filter(x => typeof x === 'string') : []
   }
-  const cur = tabAbs(activeFile)
-  if (!openTabs.includes(cur)) {
+  const cur = (docId || activeFile) ? tabAbs(activeFile) : ''
+  if (cur && !openTabs.includes(cur)) {
     const at = openTabs.indexOf(tabPrev)
     openTabs.splice(at < 0 ? openTabs.length : at + 1, 0, cur)
     tabStoreSave()
   }
-  tabPrev = cur
+  if (cur) tabPrev = cur
 }
 function tabRemap(scope, fn) { // renamed or moved entries keep their tab: rewrite the stored keys (memory too when it is the open project)
   const all = tabStoreRead(), list = (scope === openTabsScope ? openTabs : all[scope]) || []
@@ -138,7 +138,7 @@ async function closeTab(k) { // closing only hides the tab; the file stays in th
   if (k === activeFile) {
     const i = items.indexOf(k), next = items[i - 1] ?? items[i + 1]
     if (next === undefined) { // last tab: back to the empty view
-      if (!await flushTab()) return
+      if (!await flushTab() || !stashRooms()) return
       openTabs = openTabs.filter(x => x !== a); tabStoreSave(); tabSig = ''; closeView(); return
     }
     if (!await switchTab(next)) return
@@ -150,7 +150,7 @@ async function closeOtherTabs(k) {
   openTabs = openTabs.filter(x => x === tabAbs(k)); tabStoreSave(); tabSig = ''; paintTabs()
 }
 async function closeAllTabs() {
-  if (!await flushTab()) return
+  if (!await flushTab() || !stashRooms()) return
   openTabs = []; tabStoreSave(); tabSig = ''; closeView()
 }
 function tabRun(fn) { return () => Promise.resolve().then(fn).catch(e => toast(e.message)) }
@@ -200,7 +200,7 @@ function paintTabs() {
   if (!tabHost() || tplName || openedTrashed) { bar.style.display = 'none'; tabSig = ''; return }
   tabEnsureOpen()
   let items = tabItems()
-  if (activeFile && !items.includes(activeFile)) { closeFileLive(); activeFile = ''; tabDirty = false; setT(shadow); gutter(); refreshHl(); paintOutline(); tabEnsureOpen(); items = tabItems() } // deleted/removed: back to main, editor must show main again (else file text leaks into main)
+  if (activeFile && !items.includes(activeFile)) { closeFileLive(); activeFile = ''; tabDirty = false; if (docId) { setT(shadow); gutter(); refreshHl(); paintOutline(); tabEnsureOpen(); items = tabItems() } } // deleted/removed: back to main, editor must show main again (else file text leaks into main)
   const canEdit = docRole !== 'reviewer'
   const labels = typeof projects !== 'undefined' ? (x => x ? projectEntries(x).documents.map(d => d.id + ':' + d.title).join('|') : '')(projects.find(p => p.id === docProject)) : ''
   const proposalState = [...(window.changeSession?.files.values() || [])].map(f => [f.kind, f.doc_id, f.path, f.action, f.target].join(':')).join('|')
@@ -215,7 +215,7 @@ function paintTabs() {
     const entry = projectTabEntry(k), main = !entry.name
     const document = typeof projects !== 'undefined' && (x => x && projectEntries(x).documents.find(d => d.id === entry.document))(projects.find(p => p.id === docProject))
     const proposed = window.changeSession?.files.get(['document', entry.document, ''].join(':'))
-    const title = (!window.changeSession?.original && proposed?.target) || document?.title || (typeof docTitle !== 'undefined' && docTitle) || $('title').textContent
+    const title = ((proposed?.action === 'add' || !window.changeSession?.original) && proposed?.target) || document?.title || (typeof docTitle !== 'undefined' && docTitle) || $('title').textContent
     const on = k === activeFile, nm = main ? title.replace(/\.typ$/i, '') + '.typ' : entry.name
     const staged = window.changeSession?.files.get(main ? ['document', entry.document, ''].join(':') : ['file', '', entry.name].join(':'))
     const deleted = staged?.action === 'delete'
@@ -284,7 +284,7 @@ async function switchTab(name, nosave, preserveView = false) { // true = switche
   }
   if (name === activeFile || !tabHost() || !name && !docId) { tabSeq++; return true } // a click back on the shown tab cancels a pending switch
   const my = ++tabSeq, dk = tabHost(), epoch = openN
-  if (!nosave && !await flushTab(true)) return false // save failed: stay on the dirty tab, nothing discarded
+  if (!nosave && (!await flushTab(true) || !stashFileLive(fileLive))) return false // save failed: stay on the dirty tab, nothing discarded
   if (my !== tabSeq || dk !== tabHost()) return false // superseded meanwhile
   clearTimeout(fileT) // old tab's pending timer must not fire into the new tab
   if (nosave) tabDirty = false // delete path: old text is gone by design
@@ -328,14 +328,15 @@ async function switchTab(name, nosave, preserveView = false) { // true = switche
   pushPresence(); renderPeers(); pushTabActive()
   return true
 }
-async function openFileOnly(p, path) { // a project file with no document to preview it: editor and tabs only
+async function openFileOnly(p, path = '') { // a project file with no document to preview it: editor and tabs only
   if (window.suggestionDraft && !await leaveSuggestionDraft()) return false
   const n = ++openN
-  if (!await flushTpl() || n !== openN || !await flushTab(true) || n !== openN) return false
+  if (!await flushTpl() || n !== openN || !await flushTab(true) || n !== openN || !stashRooms()) return false
   autoCloseDrawer()
   leaveDoc()
   hidePops()
   docId = ''; tplName = ''; docTitle = ''; docRole = p.role || ''; docProject = p.id; docFolder = ''
+  if (typeof setNavProject === 'function') setNavProject(p.id)
   ydoc = new Y.Doc(); ytext = ydoc.getText('typst') // local only: the edit path needs a text, file tabs never write into it
   synced = true; window.__docSynced = true; shadow = ''
   $('title').classList.remove('is-empty'); $('role').textContent = ''; $('role').onclick = null; $('roBanner').style.display = 'none'
@@ -346,29 +347,22 @@ async function openFileOnly(p, path) { // a project file with no document to pre
   if (document.body.classList.contains('read')) setView('split')
   setT(''); gutter(); paintOutline(); paintSuggestionControls()
   if (!await loadProjectFiles(true) || n !== openN) return false
-  return switchTab(path)
+  return path ? switchTab(path) : true
 }
 function pushTabActive() { // te:active for the shell: what the editor shows now
   dispatchEvent(new CustomEvent('te:active', { detail: { project: docProject, path: activeFile || docEntryPath(), docId } }))
 }
 function docEntryPath() { return docId ? docMain().slice(1) : '' }
-function offerFileStash(dk, name) { // unsent pagehide copy vs fresh server text: user decides (mirror of the the document text stash flow)
-  let o = null
-  try {
-    const raw = localStorage.getItem(fileStashKey(dk, name))
-    if (!raw) return
-    o = JSON.parse(raw)
-  } catch (e) { return }
-  if (!o || typeof o.c !== 'string' || !(Date.now() - o.t < 86400000)) {
-    try { localStorage.removeItem(fileStashKey(dk, name)) } catch (e) {}
-    return
-  }
-  if (o.c === getT()) return
+function offerFileStash(dk, name) { // unsent pagehide copy vs fresh server text: user decides (mirror of the document text stash flow)
+  const key = fileStashKey(dk, name), o = liveTab(name) ? draftFor(key, fileLive.ydoc, fileLive.ytext) : readDraft(key)
+  if (!o || o.c === getT()) return
   toast(t('presentation.fileStashFound'), () => {
     if (activeFile !== name || tabHost() !== dk || window.changeSession || window.suggestionDraft) return
+    if (o.update && liveTab(name) && tabCanEdit(name)) { Y.applyUpdate(fileLive.ydoc, draftBytes(o)); return } // merges with what others typed
     const cur = getT(), { a, b } = diffSpan(cur, o.c)
     cm.dispatch({ changes: { from: a, to: cur.length - b, insert: o.c.slice(a, o.c.length - b) } }) // a normal edit: a live room gets it through its Y.Doc, a plain file through the versioned save
     if (!liveTab(name)) tabDirty = true // a read-only tab keeps it as its local draft
+    if (!liveTab(name) || tabCanEdit(name)) dropDraft(key, o.c) // restored: leaving stashes unsaved text again
   }, t('docs.restore'), 15000)
 }
 async function flushTab(allowStash = false) {
@@ -384,7 +378,7 @@ async function flushTab(allowStash = false) {
     if (await askPick(t('projects.readonlyDraft'), [[t('projects.keepDraftLeave'), ''], [t('projects.stay'), '']]) !== 0) return false
     if (tabHost() !== dk || activeFile !== key || openN !== epoch) return false
     try {
-      const stash = JSON.stringify({ t: Date.now(), c: getT(), version: tabVersions.get(key) })
+      const stash = JSON.stringify({ t: Date.now(), user, c: getT(), version: tabVersions.get(key) })
       localStorage.setItem(fileStashKey(dk, key), stash)
       if (localStorage.getItem(fileStashKey(dk, key)) !== stash) return false
     } catch (e) { toast(t('projects.draftStorageFailed')); return false }
@@ -402,7 +396,7 @@ async function flushTab(allowStash = false) {
     if (row) { row.version = result.version; row.size = bytes.length }
     if (epoch !== openN) return false
     if (activeFile === key && getT() === text) {
-      try { localStorage.removeItem(fileStashKey(dk, key)) } catch (e) {}
+      dropDraft(fileStashKey(dk, key), text)
       tabDirty = false
       fileCache.set(key, { version: result.version, bytes }) // the saved text is the server state: no refetch
       $('save').textContent = t('docs.saved')
@@ -654,7 +648,7 @@ function paintNoMain(on) { // a project file open without any document: the prev
   if (!on) { if (shown) shown.remove(); return }
   const p = typeof projects !== 'undefined' ? projects.find(x => x.id === docProject) : null
   const main = p?.main_path || ''
-  const offer = !main && !!p && projectEditable(p) && /\.typ$/i.test(activeFile)
+  const offer = !main && !!p && projectEditable(p) && !window.changeSession && !activeFile.startsWith('@') && /\.typ$/i.test(activeFile)
   const key = docProject + '\u0001' + activeFile + '\u0001' + offer + '\u0001' + main
   if (shown?.dataset.key === key) return
   const box = el('div', 'pvNoMain'); box.dataset.key = key; box.setAttribute('role', 'status')

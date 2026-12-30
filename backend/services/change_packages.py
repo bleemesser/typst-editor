@@ -50,12 +50,14 @@ def snapshot(con, project: str, file: dict, frozen: dict[str, tuple[bytes, str]]
         raise HTTPException(400, "Invalid proposal file kind")
     if kind == "document":
         row = con.execute(
-            "SELECT content FROM docs WHERE id=? AND project_id=? AND trashed=0", (document, project)
+            "SELECT content,title FROM docs WHERE id=? AND project_id=? AND trashed=0", (document, project)
         ).fetchone()
         if not row:
             if file["action"] == "add" and not con.execute("SELECT 1 FROM docs WHERE id=?", (document,)).fetchone():
                 return None
             raise HTTPException(404, "Document gone")
+        if file["action"] == "rename" and row["title"] != file["original_title"]:
+            raise HTTPException(409, "Original document title changed")
         if frozen is not None and document in frozen:
             return frozen[document][1]
         live = sync.room_text(document)
@@ -130,7 +132,7 @@ def apply_changes(text: str, changes: list[dict], base: str | None = None) -> st
     return text
 
 
-def rebased(text: str, changes: list[dict], base: str) -> list[dict]:
+def rebase_changes(text: str, changes: list[dict], base: str) -> list[dict]:
     """The changes with at pointing into text (a new base that took other edits since base)."""
     return [{**c, "at": at} for c, at in zip(changes, locate(text, changes, base), strict=True)]
 
@@ -305,7 +307,7 @@ def rejected(package: str) -> bool:
 
 
 def save(user: str, project: str, title: str, files: list[dict], package: str = "", revision: int = 0, author_name: str = "",
-         *, comments: list[dict] | None = None) -> dict:
+         *, comments: list[dict] | None = None, rebased: bool = False) -> dict:
     posted = []
     with _named_lock("packages:" + project):
         # Phase 1 (no write tx): snapshots, validation and serialization run
@@ -336,10 +338,6 @@ def save(user: str, project: str, title: str, files: list[dict], package: str = 
                 identities.add(key(file))
                 check_mirror(con, project, file)
                 original = snapshot(con, project, file)
-                if file["kind"] == "document" and file["action"] == "rename":
-                    title_row = con.execute("SELECT title FROM docs WHERE id=?", (file["doc_id"],)).fetchone()
-                    if title_row[0] != file["original_title"]:
-                        raise HTTPException(409, "Original document title changed")
                 if file["action"] == "add" and original is not None:
                     raise HTTPException(409, "Added filename already exists")
                 if not previous and original != file.get("base"):
@@ -351,7 +349,7 @@ def save(user: str, project: str, title: str, files: list[dict], package: str = 
                                 raise HTTPException(409, "Original passage changed; insertion already applied")
                         try:
                             file["content"] = apply_changes(original, file["changes"], file["base"])
-                            file["changes"] = rebased(original, file["changes"], file["base"])
+                            file["changes"] = rebase_changes(original, file["changes"], file["base"])
                         except HTTPException as error:
                             if error.status_code == 400:
                                 raise HTTPException(409, "Original passage changed; proposal passages overlap") from error
@@ -360,7 +358,8 @@ def save(user: str, project: str, title: str, files: list[dict], package: str = 
                     else:
                         raise HTTPException(409, "Original file changed; refresh the draft")
                 previous_file = next((old for old in previous["files"] if key(old) == key(file)), None) if previous else None
-                if previous and file.get("base") != (previous_file.get("base") if previous_file else original):
+                expected = previous_file.get("base") if previous_file else original
+                if previous and file.get("base") != expected and not (rebased and file.get("base") == original):
                     raise HTTPException(409, "Proposal original cannot be replaced; rebase the draft")
                 file.setdefault("id", db.new_id("pf_"))
                 if file["id"] in file_ids:
@@ -444,8 +443,9 @@ def save(user: str, project: str, title: str, files: list[dict], package: str = 
     projects.notify(project)
     from backend.services import notifications
     if previous and user != previous["author"] and units(files) < units(previous["files"]):
-        notifications.notify_reviewed(project, user, previous["author"], package, previous["title"], REJECTED)
-    notifications.notify_proposal(project, user, result["id"], title)
+        notifications.notify_reviewed(project, user, previous["author"], package, previous["title"], REJECTED,
+                                      previous["author_name"], previous["created_at"])
+    notifications.notify_proposal(project, user, result["id"], title, author_name.strip()[:40])
     for doc_id, text, cid in posted:
         notifications.notify_mentions(doc_id, user, text, cid)
     return result
@@ -483,6 +483,8 @@ def dependencies(con, project: str, pending: list[dict], writes: list[tuple[dict
             available.discard(identity)
             texts.pop(identity, None)
         if content is not None:
+            if file["kind"] == "document" and file.get("folder") is not None:
+                folders[file["doc_id"]] = file["folder"]
             target = (file["kind"], file.get("doc_id", ""), file["path"] if file["kind"] == "document" else file.get("target", file["path"]))
             available.add(target)
             if not file.get("binary"):
@@ -575,9 +577,20 @@ def csv_cell_content(base: str, proposed: str, row: int, column: int, delimiter:
     return proposed if compact(values(content)) == compact(new) else content
 
 
+def _pending_modify(file: dict, content: str, changes: list[dict]) -> dict:
+    pending = {**file, "action": "modify", "base": content, "changes": changes}
+    if file["kind"] == "file" and file["action"] == "rename":
+        pending["path"] = file["target"]
+    for field in ("target", "folder", "original_title", "initial_content"):
+        pending.pop(field, None)
+    if not changes and not file.get("binary"):
+        pending["changes"] = [{"id": db.new_id("pc_"), "old_string": content, "new_string": file["content"]}]
+    return pending
+
+
 def accept(
     user: str, project: str, package: str, revision: int, file_id: str = "", change_id: str = "", cell: dict | None = None,
-    field_edit: dict | None = None, include_dependencies: bool = False
+    field_edit: dict | None = None, include_dependencies: bool = False, *, dry_run: bool = False, reviewer_name: str = ""
 ) -> tuple[dict, list, list[str]]:
     updates = []
     deleted_documents: list[str] = []
@@ -586,7 +599,7 @@ def accept(
         locks.enter_context(_named_lock("packages:" + project))
         con = db.connect()
         try:
-            projects.require(con, project, user, edit=True)
+            projects.require(con, project, user, edit=True, note=not dry_run)
             preliminary = get(con, project, package)
         finally:
             con.close()
@@ -605,7 +618,7 @@ def accept(
         closing: list[sync.Room] = []
         try:
             with db.tx() as con:
-                projects.require(con, project, user, edit=True)
+                projects.require(con, project, user, edit=True, note=not dry_run)
                 owner = con.execute("SELECT owner FROM projects WHERE id=?", (project,)).fetchone()[0]
                 proposal = get(con, project, package)
                 if proposal["revision"] != revision:
@@ -641,20 +654,15 @@ def accept(
                                 raise HTTPException(409, "Change is no longer pending")
                             content = apply_changes(current or "", selected, file.get("base")) if selected else current
                             if content != file["content"]:
-                                pending_content = {**file, "action": "modify", "path": file["path"] if file["kind"] == "document" else file["target"], "base": content}
-                                pending_content.pop("target", None)
                                 rest = [c for c in file.get("changes", []) if c not in selected]
-                                pending_content["changes"] = (rebased(content or "", rest, file["base"]) if rest else []) or ([] if file.get("binary") else [
-                                    {"id": db.new_id("pc_"), "old_string": content, "new_string": file["content"]}])
-                                remaining.append(pending_content)
+                                remaining.append(_pending_modify(file, content or "", rebase_changes(content or "", rest, file["base"]) if rest else []))
                             accepted += 1
                         elif structural_only and file["action"] == "add":
                             if current is not None:
                                 raise HTTPException(409, "Added filename already exists")
                             content = file.get("initial_content", file["content"])
                             if content != file["content"]:
-                                remaining.append({**file, "action": "modify", "base": content, "changes": [] if file.get("binary") else [
-                                    {"id": db.new_id("pc_"), "old_string": content, "new_string": file["content"]}]})
+                                remaining.append(_pending_modify(file, content or "", []))
                             accepted += 1
                         elif file["id"] == file_id and (cell is not None or field_edit is not None):
                             extensions = (".bib",) if field_edit else (".csv", ".tsv")
@@ -668,7 +676,7 @@ def accept(
                                 assert cell is not None
                                 content = csv_cell_content(current or "", file["content"], cell["row"], cell["column"], "\t" if file["path"].lower().endswith(".tsv") else ",")
                             if content != file["content"]:
-                                remaining.append({**file, "action": "modify", "base": content, "changes": [{"id": db.new_id("pc_"), "old_string": content, "new_string": file["content"]}]})
+                                remaining.append(_pending_modify(file, content, []))
                             accepted += 1
                         elif file["action"] == "modify" and not file.get("binary"):
                             selected = [c for c in file["changes"] if selected_ids is None or c["id"] in selected_ids]
@@ -693,7 +701,7 @@ def accept(
                             rest = [c for c in file["changes"] if c not in selected]
                             if rest:
                                 try:
-                                    moved = rebased(content, rest, file["base"])
+                                    moved = rebase_changes(content, rest, file["base"])
                                     proposed = apply_changes(content, moved, content)
                                 except HTTPException:
                                     # an unselected sibling no longer fits the accepted text: it stays against its base for correction
@@ -707,6 +715,8 @@ def accept(
                                 raise HTTPException(409, "Original file changed")
                             content = None if file["action"] == "delete" else file["content"]
                             accepted += 1
+                        if dry_run:
+                            file["preview_base"] = current
                         writes.append((file, content))
                     if not writes and not stale_marked and not proposal["files"] and not file_id:
                         if not proposal["open"]:
@@ -733,14 +743,16 @@ def accept(
                                 extended = True
                     if not extended:
                         raise HTTPException(409, "Dependent proposal changed; refresh the package")
-                writes.sort(key=lambda item: item[0]['kind'] == 'document' and item[0]['action'] == 'delete')
+                if dry_run:
+                    # exercise SQLite constraints and quota accounting without publishing bytes or room updates
+                    con.execute("SAVEPOINT preview")
                 for file, content in writes:
                     check_mirror(con, project, file)
                     original = snapshot(con, project, file, frozen)
                     binary = file.get("binary")
                     if data_size(content, bool(binary)) > (10 * 1024 * 1024 if binary else _text_max(file)):
                         raise HTTPException(413, "Accepted file too large")
-                    if file["action"] == "delete" and file["kind"] != "document":
+                    if file["action"] == "delete" and file["kind"] != "document" and not dry_run:
                         payload = base64.b64decode(original or "") if binary else (original or "").encode()
                         trash.archive(con, owner, "file", file["path"], payload, project_id=project)
                     name = file["target"] if file["action"] == "rename" or file["kind"] == "document" and file["action"] == "add" else file["path"]
@@ -764,10 +776,11 @@ def accept(
                                 project_files.note_doc_save(con, file["doc_id"], "", content or "", frozenset({user}))
                                 tree.adopt_main(con, project, file["doc_id"])
                                 continue
-                            if not current or current["title"] != file["original_title"]:
-                                raise HTTPException(409, "Original document title changed")
                             con.execute("UPDATE docs SET title=?,folder=? WHERE id=?", (name, folder, file["doc_id"]))
                         if file["action"] == "delete":
+                            if dry_run:
+                                con.execute("UPDATE docs SET trashed=1,updated_at=? WHERE id=?", (db.now_iso(), file["doc_id"]))
+                                continue
                             room = pinned[file["doc_id"]]
                             with room.doc_lock:  # from here the room takes no edit: it would be lost with the trashed row
                                 room.trashing = True
@@ -779,6 +792,9 @@ def accept(
                             continue
                         if len((content or "").encode()) > MAX_TXT:
                             raise HTTPException(413, "Document too large")
+                        if dry_run:
+                            con.execute("UPDATE docs SET content=?,updated_at=? WHERE id=?", (content, db.now_iso(), file["doc_id"]))
+                            continue
                         if file["doc_id"] not in doc_before:
                             doc_before[file["doc_id"]] = original or ""
                         room = pinned[file["doc_id"]]
@@ -799,11 +815,18 @@ def accept(
                         if file["action"] == "rename" and name.lower().endswith(".bib"):  # a renamed Zotero link moves along
                             con.execute("UPDATE zotero_links SET path=? WHERE project_id=? AND path=?", (name, project, file["path"]))
                         if file["action"] in ("delete", "rename"):
-                            project_files.remove(con, project, file["path"], backups)
+                            if dry_run:
+                                project_files.remove_metadata(con, project, file["path"])
+                            else:
+                                project_files.remove(con, project, file["path"], backups)
                         if file["action"] == "rename":
                             project_files.remap_guest_refs(con, project, {file["path"]: name})
                         if content is not None:
-                            project_files.put(con, project, name, base64.b64decode(content) if binary else content.encode(), backups)
+                            data = base64.b64decode(content) if binary else content.encode()
+                            if dry_run:
+                                project_files.put_metadata(con, project, name, data)
+                            else:
+                                project_files.put(con, project, name, data, backups)
                 con.execute(
                     "UPDATE suggestion_packages SET files=?,revision=revision+1,accepted=accepted+?,updated_at=? WHERE id=?",
                     (encode(remaining), accepted, db.now_iso(), package),
@@ -814,6 +837,10 @@ def accept(
                 comment_docs = {d for d in _comment_change_docs(con, package) if d not in open_docs and (not file_id or d in accepted_docs)}
                 apply_comment_changes(con, package, comment_docs)
                 quota.check_quota(owner, 0, con)
+                if dry_run:
+                    con.execute("ROLLBACK TO preview")
+                    return {"revision": revision, "stale": stale_marked, "selected": accepted,
+                            "files": [{**f, "content": content} for f, content in writes]}, [], []
                 result = get(con, project, package)
         except Exception:
             project_files.undo(backups)
@@ -836,5 +863,6 @@ def accept(
     for doc_id in comment_docs:
         emit_doc(doc_id, "comment", exclude=user)
     verdict = PARTLY_REJECTED if rejected(package) else "partly accepted" if result["open"] else "accepted"
-    notifications.notify_reviewed(project, user, proposal["author"], package, proposal["title"], verdict)
+    notifications.notify_reviewed(project, user, proposal["author"], package, proposal["title"], verdict,
+                                  proposal["author_name"], proposal["created_at"], reviewer_name)
     return result, updates, deleted_documents

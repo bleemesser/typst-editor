@@ -20,7 +20,7 @@ test('closing a live tab never force-saves its Yjs snapshot over the room', () =
   const calls = [], handlers = {}
   const c = vm.createContext({ tplName: '',  handlers, fetch: (url, o) => calls.push([url, o]), addEventListener: (ev, fn) => { handlers[ev] = fn },
     prov: { wsconnected: true }, synced: true, ydoc: {}, ytext: { toString: () => 'live text' }, docId: 'd1', docRole: 'owner', openedTrashed: false,
-    tplName: '', tplDirty: false, tabDirty: false, activeFile: '', fileLive: null, localStorage: { removeItem() {} }, lsSet() {},
+    tplName: '', tplDirty: false, tabDirty: false, activeFile: '', fileLive: null, stashMain() {}, stashFileLive() {},
     $: () => ({ textContent: 'Saving…' }), t: k => k })
   vm.runInContext(between(login, "addEventListener('pagehide'", 'function oidcErrMsg'), c)
   handlers.pagehide()
@@ -133,13 +133,13 @@ test('proposal navigation follows click order, not the order the preflights answ
 test('the document stash restore only writes into the document editor', () => {
   const src = docs.slice(docs.indexOf("toast(t('docs.stashFound'), async"), docs.indexOf("toast(t('docs.stashRestored'))"))
   assert.match(src, /activeFile && !await switchTab\(''\)/)
-  assert.match(src, /activeFile \|\| window\.changeSession \|\| window\.suggestionDraft\) return/)
+  assert.match(src, /activeFile \|\| docRole === 'reviewer' \|\| window\.changeSession \|\| window\.suggestionDraft\) return/)
 })
 
 test('a module stash never lands in a proposal that shows the same path', () => {
   const toasts = [], saves = []
   const c = vm.createContext({ tplName: '',  activeFile: 'a.typ', docId: 'd', window: { changeSession: {} }, tabDirty: false, Date, getT: () => 'server',
-    localStorage: { getItem: () => JSON.stringify({ t: Date.now(), c: 'server plus' }), removeItem() {} }, toast: (m, fn) => toasts.push(fn), t: k => k,
+    toast: (m, fn) => toasts.push(fn), t: k => k, liveTab: () => false, readDraft: () => ({ c: 'server plus' }),
     fileStashKey: (d, k) => d + k, setT() { saves.push('setT') }, queueFileSave() { saves.push('save') }, queueRender() {} })
   vm.runInContext(fn(files, 'function offerFileStash('), c)
   c.offerFileStash('d', 'a.typ')
@@ -172,27 +172,17 @@ test('a proposal notification stays unread when its proposal did not open', asyn
   assert.deepEqual(opened.posts, ['/api/notifications/n5/read'])
 })
 
-test('closing a connected tab stashes text the socket has not sent yet', () => {
-  const stash = {}, handlers = {}
-  const c = vm.createContext({ tplName: '',  handlers, fetch() {}, addEventListener: (ev, fn) => { handlers[ev] = fn },
-    prov: { wsconnected: true, ws: { bufferedAmount: 12 } }, synced: true, ydoc: {}, ytext: { toString: () => 'last words' }, docId: 'd1', docRole: 'owner', openedTrashed: false,
-    tplName: '', tplDirty: false, tabDirty: false, activeFile: '', fileLive: null, localStorage: { removeItem() {} }, lsSet: (k, v) => { stash[k] = JSON.parse(v).c },
-    $: () => ({ textContent: 'docs.saved' }), t: k => k })
-  vm.runInContext(between(login, "addEventListener('pagehide'", 'function oidcErrMsg'), c)
-  handlers.pagehide()
-  assert.deepEqual(stash, { 'typst-pending-d1': 'last words' })
-})
-
 const live = read('web/js/features/file-live.js')
 const liveCtx = extra => {
   const stash = {}, handlers = {}, save = { textContent: '' }
-  const prov = { wsconnected: true, on: (ev, fn) => { handlers[ev] = fn }, awareness: { on() {} }, destroy() {} }
-  const c = vm.createContext({ tplName: '',  stash, handlers, save, TEXT_EXT: /\.typ$/, docProject: 'p', docId: 'd', activeFile: 'a.typ', window: {}, fileLive: null, mainThreads: null,
+  const prov = { wsconnected: true, synced: true, on: (ev, fn) => { handlers[ev] = fn }, awareness: { on() {} }, destroy() {} }
+  const c = vm.createContext({ tplName: '',  stash, handlers, save, TEXT_EXT: /\.typ$/, docProject: 'p', docId: 'd', activeFile: 'a.typ', window: {}, fileLive: null, mainThreads: null, navigator: { onLine: true }, addEventListener() {},
     location: { protocol: 'http:', host: 'h' }, setTimeout: () => 0, clearTimeout() {}, t: k => k, $: () => save, text: 'abc',
-    Y: { Doc: class { getText() { return { observe() {}, toString: () => c.text } } destroy() {} } }, WebsocketProvider: function () { return prov },
-    yPush() {}, getT: () => c.text, renderPeers() {}, closePop() {}, loadComments: async () => {}, lsSet: (k, v) => { stash[k] = JSON.parse(v).c },
+    Y: { Doc: class { getText() { return { observe: fn => { c.typed = () => fn({}, { origin: 'local' }) }, toString: () => c.text } } destroy() {} } }, WebsocketProvider: function () { return prov },
+    yPush() { c.typed() }, getT: () => c.text, renderPeers() {}, closePop() {}, loadComments: async () => {}, TextEncoder,
     fileStashKey: (d, k) => d + '/' + k, ...extra })
-  vm.runInContext(live, c)
+  vm.runInContext(read('web/js/features/drafts.js') + live, c)
+  c.stashRoom = (key, _yd, yt) => { stash[key] = yt.toString(); return true }
   return { c, prov, handlers, save, stash }
 }
 
@@ -225,7 +215,7 @@ test('a live module that resyncs after offline typing is clean again and not sta
 test('restoring a module stash is a normal editor edit (the live room gets it), never a REST save around the room', () => {
   const dispatched = [], toasts = []
   const c = vm.createContext({ tplName: '',  activeFile: 'a.typ', docId: 'd', window: {}, tabDirty: false, text: 'server', Date,
-    localStorage: { getItem: () => JSON.stringify({ t: Date.now(), c: 'server plus' }), removeItem() {} },
+    draftFor: () => ({ c: 'server plus' }), fileLive: {}, tabCanEdit: () => true, dropDraft() {},
     getT: () => c.text, liveTab: () => true, toast: (m, fn) => toasts.push(fn), t: k => k, fileStashKey: (d, k) => d + k,
     cm: { dispatch: tr => dispatched.push(tr) }, queueFileSave: () => { throw new Error('no REST save for a live tab') } })
   vm.runInContext(read('web/js/40-editor-sync.js').split('const deltaMap')[0] + fn(files, 'function offerFileStash('), c)
@@ -257,7 +247,7 @@ test('a tab switch keeps the old room until it commits, and a click back on the 
   let release
   const room = { path: 'b.typ', ytext: { toString: () => 'B live' }, shadow: '' }
   const c = vm.createContext({ tplName: '',  window: {}, docId: 'd', openN: 1, tabSeq: 0, activeFile: 'a.typ', tabDirty: false, fileT: 0, lastFiles: [{ path: 'b.typ' }],
-    TEXT_EXT: /\.typ$/, fileLive: { path: 'a.typ' }, clearTimeout() {}, flushTab: async () => true, tabSaveState() {}, saveDocScroll() {},
+    TEXT_EXT: /\.typ$/, fileLive: { path: 'a.typ' }, clearTimeout() {}, flushTab: async () => true, stashFileLive: () => true, tabSaveState() {}, saveDocScroll() {},
     loadProjectFiles: async () => {}, canFileLive: () => true, openFileLive: () => new Promise(r => { release = () => r(room) }),
     closeFileLive: () => order.push('close'), dropFileLive: r => order.push('drop ' + r.path), setT() { order.push('setT') } })
   vm.runInContext(src, c)

@@ -190,6 +190,8 @@
 #pop .hd .acts .ib:hover { background: var(--hover); color: var(--text); }
 #pop .hd .acts .ib.danger:hover { background: var(--danger-soft); color: var(--danger); }
 #pop .nm { font-weight: 600; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#pop .nm.agentName, #sharePop #shares .shareAgent .who, .mbox button { white-space: normal; overflow-wrap: anywhere; }
+.mbox { max-width: min(300px, calc(100vw - 16px)); }
 #pop .tm { font-size: 11.5px; color: var(--faint); flex: none; }
 #pop .hdMeta .thTag { display: none; }
 #pop .hdMeta .resolvedTag { display: inline-flex; }
@@ -260,6 +262,7 @@ body.settings-open::before {
 }
 /* ask() dialogs must sit above the settings panel (otherwise both are centered and the panel covers the dialog) */
 body.settings-open #modal { z-index: 302; }
+body.settings-open :is(#menu, #submenu) { z-index: 303; }
 #setPop {
   position: fixed; z-index: 301; left: 50% !important; right: auto !important; top: 50% !important;
   transform: translate(-50%, -50%); width: min(960px, calc(100vw - 32px)) !important;
@@ -362,17 +365,25 @@ body.settings-open #modal { z-index: 302; }
 #setPop .storageMeterFill.over { background: var(--danger); }
 #setPop .storageMeta { color: var(--sub); font-size: 11.5px; line-height: 1.45; }
 #setPop .setView .row { flex-wrap: wrap; }
-#setPop .keyCreateRow { display: grid; grid-template-columns: minmax(120px, 1fr) repeat(3, minmax(0, 120px)) 88px; align-items: center; gap: 8px; }
-#setPop .keyCreateRow > input, #setPop .keyCreateRow > select { box-sizing: border-box; width: 100%; max-width: none; min-width: 0; height: 32px; }
-#setPop .keyCreateRow > button { width: 100%; height: 32px; white-space: nowrap; }
+#setPop .keyCreateRow { display: grid; grid-template-columns: minmax(0, 440px) auto; justify-content: space-between; gap: 6px 16px; align-items: center; }
+#setPop .keyLine { grid-column: 1; display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--sub); font-size: 13px; white-space: nowrap; }
+#setPop .keyLine > span { flex: none; }
+#setPop .keyLine > :is(input, .keyPick) { flex: none; box-sizing: border-box; width: auto; min-width: 0; max-width: none; height: 26px; min-height: 0; margin: 0; padding: 0 8px; overflow: hidden; border: 0; border-radius: var(--r-xs); background: var(--hover); box-shadow: none; color: var(--ink); font: inherit; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+#setPop .keyLine > input { min-width: 10ch; cursor: text; }
+#setPop .keyLine > .keyGrow { flex: 1 1 auto; text-align: left; }
+#setPop .keyLine > .keyShrink { flex: 0 1 auto; min-width: 8ch; }
+#setPop .keyLine > :is(input, .keyPick):is(:hover, :focus-visible, [aria-expanded="true"]):not(:disabled) { background: var(--press); outline: 0; box-shadow: none; }
+#setPop .keyLine > .keyPick:disabled { opacity: .55; cursor: default; }
+#setPop .keyCreateRow > .keyCreateBtn { grid-column: 2; grid-row: 1 / 3; align-self: stretch; display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 88px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--r-sm); background: var(--ink); color: var(--on-ink); box-shadow: none; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+#setPop .keyCreateRow > .keyCreateBtn:not(:disabled):hover { background: var(--ink); color: var(--on-ink); filter: opacity(.86); }
 #setPop .setView .keyCreateSec { padding-bottom: 12px; }
-#setPop .keyRow { display: grid; grid-template-columns: minmax(0, 1fr) 120px 120px 88px; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--line); }
+#setPop .keyRow { display: grid; grid-template-columns: minmax(0, 1fr) 150px 88px; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--line); }
 #setPop .keyRow:first-child { border-top: 0; }
 #setPop .keyRow > select { box-sizing: border-box; width: 100%; max-width: none; height: 28px; min-height: 0; padding-top: 2px; padding-bottom: 2px; font-size: 12px; }
 #setPop .keyRow > button { white-space: nowrap; }
 #setPop .keyMain { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
 #setPop .keyName { overflow: hidden; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-#setPop .keyMeta { display: flex; flex-wrap: wrap; gap: 0 6px; min-width: 0; font-size: 12px; text-align: left; }
+#setPop .keyMeta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; min-width: 0; font-size: 12px; text-align: left; }
 #setPop .keyMeta code { font-size: 11.5px; }
 #setPop .setView .settingRow { min-height: 32px; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 14px; } /* switches are 20px: keep every row on the same 32px rhythm as steppers and selects */
 #setPop .setView .settingRow > label { flex: 1; min-width: 0; }
@@ -414,8 +425,8 @@ body.settings-open #modal { z-index: 302; }
 #setPop .gitForm .accountField input { box-sizing: border-box; height: 32px; max-width: none; }
 #setPop .gitForm .vsSecret { margin: 0; }
 #setPop .gitForm > button { width: 100%; height: 32px; }
-#setPop .accountForm > button, #setPop .setKeyRow > button, #setPop .keyCreateRow > button, #setPop .gitForm > button { justify-self: start; white-space: nowrap; min-height: 30px; padding: 5px 12px; border: 1px solid transparent; border-radius: var(--r-sm); background: var(--ink); color: var(--on-ink); box-shadow: none; font-size: 12.5px; font-weight: 600; }
-#setPop .accountForm > button:not(.btnDanger):not(:disabled):hover, #setPop .setKeyRow > button:not(:disabled):hover, #setPop .keyCreateRow > button:not(:disabled):hover, #setPop .gitForm > button:not(:disabled):hover { background: var(--ink); color: var(--on-ink); filter: opacity(.86); }
+#setPop .accountForm > button, #setPop .setKeyRow > button, #setPop .gitForm > button { justify-self: start; white-space: nowrap; min-height: 30px; padding: 5px 12px; border: 1px solid transparent; border-radius: var(--r-sm); background: var(--ink); color: var(--on-ink); box-shadow: none; font-size: 12.5px; font-weight: 600; }
+#setPop .accountForm > button:not(.btnDanger):not(:disabled):hover, #setPop .setKeyRow > button:not(:disabled):hover, #setPop .gitForm > button:not(:disabled):hover { background: var(--ink); color: var(--on-ink); filter: opacity(.86); }
 #setPop .accountForm > button.btnDanger { color: var(--danger); background: var(--danger-soft); }
 #setPop .accountForm > button.btnDanger:not(:disabled):hover { color: var(--danger); background: var(--danger-soft); filter: brightness(.96); }
 #setPop .accountDeleteForm { grid-template-columns: minmax(0, 250px) auto; }
@@ -449,8 +460,7 @@ body.settings-open #modal { z-index: 302; }
   #setPop .shortcutMain { flex-wrap: wrap; gap: 6px 10px; }
   #setPop .shortcutLabel { flex: 1 1 100%; }
   #setPop .shortcutKeys { margin-right: auto; }
-  #setPop .keyCreateRow, #setPop .keyRow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #setPop .keyCreateRow > input { grid-column: 1 / -1; }
+  #setPop .keyRow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #setPop .keyRow > button { grid-column: 2; grid-row: 1; justify-self: end; }
   #setPop .keyRow > select { grid-row: 2; }
   #setPop .gitForm { grid-template-columns: minmax(0, 1fr); }

@@ -298,16 +298,19 @@ test('late proposal activation cannot blank a newly selected document', async ()
   assert.equal(resets, 0)
 })
 
-test('proposal picker displays the key name with an account-name fallback', async () => {
+test('proposal picker attributes agents to their owners and keeps human names', async () => {
+  const comments = fs.readFileSync('web/js/70-comments-popovers.js', 'utf8')
   let items = []
   const row = { change_count: 1, comment_changes: 1, open: true, accepted: 0, updated_at: '2026-01-01T00:00:00Z' }
   const c = vm.createContext({ docProject: 'p', packageLoad: 0, window: {},
     api: async () => ({ packages: [{ ...row, author: 'alice', author_name: 'Review Bot' }, { ...row, author: 'bob', author_name: '', open: false }] }),
-    t: (key, args) => key + (args ? ':' + args.n : ''), pickPop: async (_title, list) => { items = list; return null }, reviewButton: null,
+    t: (key, args) => key === 'settings.agentBy' ? `${args.name} · Agent of ${args.owner}` : key + (args ? ':' + args.n : ''),
+    pickPop: async (_title, list) => { items = list; return null }, reviewButton: null,
     toast: message => { throw Error(message) } })
+  vm.runInContext(comments.slice(comments.indexOf('function agentLabel'), comments.indexOf('function commentProposal')), c)
   vm.runInContext(packages.slice(packages.indexOf('function packageSummary'), packages.indexOf('// topbar chip opener')), c)
   await c.choosePackage()
-  assert.match(items[0][1], /^Review Bot · comments\.draftCountMany:2 · /) // already on the original: no entry for it
+  assert.match(items[0][1], /^Review Bot · Agent of alice · comments\.draftCountMany:2 · /) // already on the original: no entry for it
   assert.match(items[1][1], /^bob · .* · comments\.completedPackage$/)
   c.window.changeSession = { original: false, package: { id: 'x' } }
   await c.choosePackage()
@@ -315,4 +318,71 @@ test('proposal picker displays the key name with an account-name fallback', asyn
   c.window.changeSession.original = true
   await c.choosePackage()
   assert.equal(items.length, 2)
+})
+
+test('openTopPackage opens a proposal in a project that has no documents yet', async () => {
+  const started = [], openedHost = []
+  const c = vm.createContext({
+    window: {}, docProject: '', lastOwn: [], lastShared: [],
+    projects: [{ id: 'p_empty', title: 'Empty', role: 'owner' }],
+    t: k => k, toast: m => { throw Error(m) }, sidebar: async () => {},
+    endChangeSession: async () => true, packageOpen: p => !!p?.open,
+    openFileOnly: async (proj, path) => { openedHost.push([proj.id, path]); c.docProject = proj.id; return true },
+    startChangeSession: async (proposal, pid) => { started.push([proposal.id, pid]); c.window.changeSession = { package: proposal } },
+    api: async (_m, url) => ({ id: url.split('/').pop(), open: true, files: [{ id: 'f1', kind: 'document', doc_id: 'd_new', action: 'add', target: 'Draft' }] }),
+  })
+  vm.runInContext(packages.slice(packages.indexOf('// topbar chip opener - entry'), packages.indexOf('window.openTopPackage = openTopPackage') + 'window.openTopPackage = openTopPackage'.length), c)
+  assert.equal(await c.openTopPackage({ project: 'p_empty', id: 'sp_1' }), true)
+  assert.deepEqual(openedHost, [['p_empty', '']])
+  assert.deepEqual(started, [['sp_1', 'p_empty']])
+})
+
+test('accepting an added document in an empty project opens the newly created document', async () => {
+  const c = context()
+  const opened = [], ended = []
+  c.docId = ''
+  c.session.package = { id: 'sp_new', revision: 1, open: true }
+  c.session.commentRanges = new Map()
+  Object.assign(c, {
+    saveSessionCorrections: async () => true, cm: { dispatch: () => {} }, editableComp: { reconfigure: () => {} }, editMode: () => {},
+    paintFileExtras: () => {}, paintSuggestionControls: () => {}, sessionUrl: () => '/proposals/sp_new', loadProjectFiles: async () => true,
+    api: async () => ({ id: 'sp_new', files: [], revision: 2, open: false }), threads: [], invalidateCommentCache: () => {},
+    fileCache: new Map(), closePop: () => {}, openDoc: async id => opened.push(id),
+    endChangeSession: async (...args) => { ended.push(args); c.window.changeSession = null },
+    toast: m => { throw Error(m) },
+  })
+  vm.runInContext(packages.slice(packages.indexOf('async function acceptSessionSelection'), packages.indexOf('async function deleteSelectedPackage')), c)
+  await c.acceptSessionSelection()
+  assert.deepEqual(ended, [[true, true, '', true]])
+  assert.deepEqual(opened, ['d_new'])
+})
+
+test('closing a proposal in an empty project returns to the project landing view', async () => {
+  const c = context()
+  const landed = []
+  c.docId = ''
+  Object.assign(c, {
+    projects: [{ id: 'p_test', title: 'Empty' }],
+    openProjectOnly: async pid => landed.push(pid),
+    closePop() {}, sessionStashTimer: 0, clearTimeout: () => {}, packageDraft: async () => {}, sessionStashKey: () => 'draft',
+    localStorage: { removeItem: () => {} }, fileCache: new Map(), paintSuggestionControls: () => {}, sidebar: async () => {},
+  })
+  vm.runInContext(packages.slice(packages.indexOf('async function endChangeSession'), packages.indexOf('async function choosePackage')), c)
+  assert.equal(await c.endChangeSession(true), true)
+  assert.deepEqual(landed, ['p_test'])
+})
+
+test('a proposal list that arrives after leaving the project stays closed', async () => {
+  let release, shown = 0
+  const c = vm.createContext({ docProject: 'a', packageLoad: 0, window: {}, reviewButton: null, t: k => k,
+    api: () => new Promise(resolve => { release = resolve }), pickPop: async () => { shown++; return null }, toast: message => { throw Error(message) } })
+  vm.runInContext(packages.slice(packages.indexOf('function packageSummary'), packages.indexOf('// topbar chip opener')), c)
+  for (const [target, expected] of [[undefined, 0], ['a', 1]]) {
+    c.docProject = 'a'
+    const pending = c.choosePackage(target)
+    c.docProject = 'b'
+    release({ packages: [] })
+    await pending
+    assert.equal(shown, expected)
+  }
 })

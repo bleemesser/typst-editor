@@ -105,6 +105,8 @@ def test_version_settings_are_for_the_owner_and_hide_the_token(c, monkeypatch):
     kept = c.put(f"/api/projects/{pid}/versioning", json=_settings(remote="https://example.org/repo.git")).json()
     assert kept["has_token"] and not kept["push"]  # no token in the body keeps the stored one
     assert c.put(f"/api/projects/{pid}/versioning", json=_settings(remote="https://example.org/other.git")).json()["has_token"]
+    assert c.put(f"/api/projects/{pid}/versioning", json=_settings(remote="https://EXAMPLE.ORG:443/third.git")).json()["has_token"]
+    assert not c.put(f"/api/projects/{pid}/versioning", json=_settings(remote="https://example.org:8443/third.git")).json()["has_token"]
     assert not c.put(f"/api/projects/{pid}/versioning", json=_settings(remote="https://evil.example/repo.git", push=True)).json()["has_token"]
     assert not c.put(f"/api/projects/{pid}/versioning", json=_settings(token="")).json()["has_token"]
     assert c.put(f"/api/projects/{pid}/versioning", json=_settings(branch="../main")).status_code == 400
